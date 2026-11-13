@@ -105,3 +105,5 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-agent.ps1
 | 日誌出現 `cannot reach server` | Tailscale 沒連線（未開 Run unattended？）或 Pi 離線 |
 | 登入後才有心跳 | Tailscale 沒有開 Run unattended |
 | 一般帳號打不開 `agent.env` | 正常：只有 SYSTEM 和 Administrators 能讀 |
+| 「上次執行結果」是 `0x800710E0`（十進位 2147946720） | 正常：看門狗觸發時 Agent 仍在執行，依「不要啟動新的執行個體」被略過。Agent 本身沒有重啟 |
+| 工作管理員裡有兩個 `python.exe` | 正常：venv 的 `python.exe` 是啟動器，會再啟動真正的 Python，兩個合計約 35 MB |
