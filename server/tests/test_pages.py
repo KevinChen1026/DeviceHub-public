@@ -49,3 +49,13 @@ def test_user_login_is_escaped(tmp_path):
         html = test_client.get("/").text
     assert "<b>dev</b>" not in html
     assert "&lt;b&gt;dev&lt;/b&gt;" in html
+
+
+@pytest.mark.parametrize("path", ["css/style.css", "js/core.js"])
+def test_static_files_are_revalidated_after_an_update(client, path):
+    response = client.get(f"/static/{path}")
+    assert response.headers["cache-control"] == "no-cache"
+    # Unchanged files are still answered from the browser cache.
+    again = client.get(f"/static/{path}", headers={"If-None-Match": response.headers["etag"]})
+    assert again.status_code == 304
+    assert again.headers["cache-control"] == "no-cache"

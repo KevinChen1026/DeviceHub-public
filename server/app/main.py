@@ -22,6 +22,20 @@ from app.web import router as web_router
 log = logging.getLogger(__name__)
 
 
+class RevalidatedStaticFiles(StaticFiles):
+    """Static files the browser must revalidate before reuse.
+
+    File names carry no version, so without this a browser keeps using a cached
+    stylesheet or script after an update and draws new pages with old assets.
+    `no-cache` still allows caching: unchanged files cost one 304 round trip.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 async def _flush_loop(app: FastAPI) -> None:
     interval = app.state.settings.flush_interval_s
     while True:
@@ -64,7 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(agent.router)
     app.include_router(devices.router)
     app.include_router(web_router)
-    app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
+    app.mount("/static", RevalidatedStaticFiles(directory=APP_DIR / "static"), name="static")
     return app
 
 
