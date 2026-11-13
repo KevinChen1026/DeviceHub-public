@@ -1323,6 +1323,7 @@ devicehub/
 │
 ├── scripts/
 │   ├── pi_check.sh              # Phase 0 環境檢查
+│   ├── update-devicehub.sh      # 在 Pi 上更新並重啟服務
 │   └── backup_db.sh
 │
 ├── docs/

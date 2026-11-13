@@ -11,10 +11,12 @@ Phase 1 的專案骨架：一條從頭到尾打通的最小流程。
 ```
 Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶體狀態 ──每 60 秒──▶ SQLite
                                            │
-                                           └──▶ Dashboard（每 15 秒輪詢）
+                                           └──▶ Dashboard（每 5 秒輪詢）
 ```
 
-尚未包含：部署到 Pi、Tailscale 身分驗證的實機驗證、狀態判斷矩陣、WOL、歷史資料、備份。
+伺服器已部署在 Pi 上（systemd + `tailscale serve`），部署與更新方式見 [docs/deployment.md](docs/deployment.md)。
+
+尚未包含：Agent 開機啟動、狀態判斷矩陣、WOL、歷史資料、備份。
 
 ## 專案結構
 
@@ -24,7 +26,9 @@ Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶�
 | `server/` | FastAPI 後端、Alembic migration、Dashboard、管理指令 |
 | `agents/windows/` | Windows Agent：蒐集 CPU／RAM 並定期回報 |
 | `power_bot/` | 目前使用中的 Discord 電源控制 Bot（Phase 3 才整合） |
-| `scripts/` | 環境檢查等輔助腳本 |
+| `deploy/` | 部署用檔案（systemd 服務檔） |
+| `scripts/` | 在 Pi 上執行的腳本：環境檢查、更新版本 |
+| `docs/` | 文件：[部署到 Raspberry Pi](docs/deployment.md) |
 
 三個 Python 套件由 [uv](https://docs.astral.sh/uv/) workspace 管理，共用一份 `uv.lock`。
 

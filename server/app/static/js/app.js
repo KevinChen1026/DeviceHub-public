@@ -1,6 +1,9 @@
 "use strict";
 
-const POLL_MS = 15000;
+// Shorter than the agent heartbeat interval (15s). With equal periods the page
+// always sampled the same point of the heartbeat cycle, so "N 秒前" swung between
+// a fixed offset and offset + 15 instead of 0 and 15.
+const POLL_MS = 5000;
 const STATUS_LABEL = { ok: "正常", timeout: "回報逾時", unknown: "尚未回報" };
 
 const tbody = document.getElementById("devices");

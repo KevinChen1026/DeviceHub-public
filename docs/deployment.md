@@ -142,9 +142,13 @@ uv run devicehub-agent
 
 ## 更新版本
 
+在筆電上 commit 並 push 之後，在 Pi 上執行：
+
 ```bash
-cd ~/devicehub && git pull && uv sync --package devicehub-server --locked && sudo systemctl restart devicehub-api
+~/devicehub/scripts/update-devicehub.sh
 ```
+
+這個腳本會依序執行 `git pull --ff-only`、`uv sync --package devicehub-server --locked`、重啟 `devicehub-api`，最後確認服務狀態與 `/health`。任何一步失敗就會停止。
 
 資料庫 schema 會在服務啟動時自動升級。
 
