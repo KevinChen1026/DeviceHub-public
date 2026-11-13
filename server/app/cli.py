@@ -8,6 +8,7 @@ uv run devicehub-admin revoke-token dh_AbCdEfG
 
 import argparse
 import sys
+from datetime import datetime
 
 from sqlalchemy import select
 
@@ -23,6 +24,11 @@ DEVICE_TYPES = ("desktop", "laptop", "nas", "raspberry_pi")
 def _fail(message: str) -> int:
     print(f"error: {message}", file=sys.stderr)
     return 1
+
+
+def _local_time(value: datetime) -> str:
+    """Times are stored in UTC (plan 9.0); show them in the machine's local timezone."""
+    return value.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
 
 def add_device(session, args) -> int:
@@ -84,7 +90,7 @@ def list_all(session, _args) -> int:
     print("Tokens:")
     for token in tokens:
         state = "revoked" if token.revoked_at else "active"
-        used = token.last_used_at.isoformat(timespec="seconds") if token.last_used_at else "never"
+        used = _local_time(token.last_used_at) if token.last_used_at else "never"
         print(f"  {token.token_prefix}...  {token.name}  {state}  last used: {used}")
     if not tokens:
         print("  (none)")
