@@ -2,7 +2,7 @@
 
 ## 個人跨設備管理平台 --- 專案前期規劃書
 
-> 文件版本：1.3\
+> 文件版本：1.4\
 > 規劃階段：前期需求與系統設計\
 > 主要開發語言：Python\
 > 核心部署設備：Raspberry Pi 5\
@@ -16,6 +16,7 @@
 | 1.1  | 2026-11-13 | 修正 WOL 與 Agent 啟動時機、補齊資料模型、將驗證與 WOL 納入 MVP、統一優先級與 Phase、定義 Agent 拉取模式、網路可達性判斷、狀態矩陣、Discord 權限與遷移、備份與中央伺服器自我監控、技術選型；統一專案名稱為 DeviceHub |
 | 1.2  | 2026-11-13 | 納入現有 `power_bot`：電源操作改採 SSH forced command 通道、探測埠改為 22、新增睡眠／取消關機／強制關機與 AwaitingConfirmation 狀態、WOL 逾時依實測值、定義 power_bot 遷移步驟 |
 | 1.3  | 2026-11-13 | 依 Pi 檢查結果確定 Python 3.13 與 microSD 現況；新增 4.4 儲存寫入策略（心跳只進記憶體、每 60 秒批次寫入）與 Log2RAM／雲端資料庫／NAS 資料庫的評估結論 |
+| 1.4  | 2026-11-13 | 10.1 寫入 Windows Agent 開機啟動的實際做法（工作排程器、看門狗觸發、ProgramData 權限）；Phase 0 新增 Tailscale「Run unattended」 |
 
 ------------------------------------------------------------------------
 
@@ -1048,8 +1049,15 @@ Agent 與服務（Discord Bot）的身分憑證。
 
 執行方式：
 
--   **開發期間：** 以一般 Python 程式在主控台執行，方便除錯。
--   **部署（Phase 1 結束前完成）：** 以工作排程器「系統啟動時」觸發並以 SYSTEM 身分執行，或包成 Windows 服務。**不能採用「使用者登入時」啟動**，否則 WOL 喚醒後停在登入畫面時 Agent 不會回報。
+-   **開發期間：** 以一般 Python 程式在主控台執行（`uv run devicehub-agent`），方便除錯。
+-   **部署：** 以 `deploy/windows/install-agent.ps1` 安裝為工作排程器工作 `\DeviceHub\DeviceHub Agent`（安裝與驗收步驟見 `docs/agent-windows.md`）：
+    -   「系統啟動時」觸發，以 SYSTEM 身分執行。**不能採用「使用者登入時」啟動**，否則 WOL 喚醒後停在登入畫面時 Agent 不會回報。
+    -   另設每 5 分鐘的重複觸發作為看門狗（`MultipleInstances=IgnoreNew`）：工作排程器的「失敗時重新啟動」在程序以錯誤結束時不會觸發。
+    -   使用電池時也執行；執行時間上限設為無限制（預設 3 天會強制結束）。
+    -   程式安裝在 `C:\ProgramData\DeviceHub\`，使用獨立的 Python 3.13 與依 `uv.lock` 建立的 venv，與開發環境分開。整個目錄移除繼承權限，只有 SYSTEM 與 Administrators 可寫入（避免一般使用者放入檔案讓 SYSTEM 執行）。
+    -   設定檔 `agent.env` 只有 SYSTEM 與 Administrators 可讀；日誌寫入 `logs\agent.log` 並輪替。
+    -   選擇工作排程器而非 Windows 服務：不需第三方工具（NSSM）或 pywin32；Phase 2 的休眠通知可用 `PowerRegisterSuspendResumeNotification`，不需要服務。
+-   **Tailscale 必須開啟「Run unattended」**，否則沒有使用者登入時 Tailscale 不會連線，Agent 連不到 Pi。
 -   Agent 不開放任何監聽埠。
 
 連線失敗處理：
@@ -1360,6 +1368,7 @@ Pi 5：
 -   [ ] 確認各設備的 Tailscale 名稱、IP 與 ACL 存取權限。
 -   [ ] 確認 Pi 5 可以使用 `tailscale serve` 提供 HTTPS。
 -   [ ] 確認桌機 Agent 可以連線至 Pi 5。
+-   [ ] 桌機與筆電的 Tailscale 開啟「Run unattended」（未登入時仍保持連線，見 10.1）。
 
 桌機與 WOL：
 

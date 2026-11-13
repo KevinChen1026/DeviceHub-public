@@ -1,14 +1,26 @@
-"""Agent entry point: `uv run devicehub-agent`."""
+"""Agent entry point.
 
+Development:  uv run devicehub-agent
+Installed:    python -m devicehub_agent --env-file <agent.env> --log-file <agent.log>
+              (started at boot as SYSTEM by deploy/windows/install-agent.ps1)
+"""
+
+import argparse
 import logging
 import sys
 import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from devicehub_agent import __version__, collector
-from devicehub_agent.config import AgentSettings
+from devicehub_agent.config import AgentSettings, load_settings, resolve_env_file
 from devicehub_agent.reporter import Reporter, ReportError, next_delay
 
 log = logging.getLogger("devicehub_agent")
+
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUP_COUNT = 5
 
 
 def run(settings: AgentSettings) -> None:
@@ -38,11 +50,40 @@ def run(settings: AgentSettings) -> None:
         reporter.close()
 
 
-def main() -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    settings = AgentSettings()
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="devicehub-agent", description="DeviceHub agent")
+    parser.add_argument("--env-file", help="settings file (default: agents/windows/.env)")
+    parser.add_argument("--log-file", help="also write a rotating log to this file")
+    return parser.parse_args(argv)
+
+
+def setup_logging(log_file: str | None) -> None:
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file:
+        path = Path(log_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            RotatingFileHandler(
+                path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8"
+            )
+        )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=handlers, force=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    setup_logging(args.log_file)
+
+    env_file = resolve_env_file(args.env_file)
+    if args.env_file and not env_file.is_file():
+        # An explicit path that does not exist is a broken install, not "use defaults".
+        log.error("settings file not found: %s", env_file)
+        return 2
+    log.info("settings file: %s", env_file if env_file.is_file() else "(none, environment only)")
+
+    settings = load_settings(env_file)
     if not settings.token:
-        log.error("DEVICEHUB_AGENT_TOKEN is not set; see agents/windows/.env.example")
+        log.error("DEVICEHUB_AGENT_TOKEN is not set (settings file: %s)", env_file)
         return 2
     try:
         run(settings)
