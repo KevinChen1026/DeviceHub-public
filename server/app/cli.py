@@ -1,0 +1,126 @@
+"""Administration commands: devices and API tokens.
+
+uv run devicehub-admin add-device KEVIN-LAPTOP --type laptop
+uv run devicehub-admin issue-token KEVIN-LAPTOP
+uv run devicehub-admin list
+uv run devicehub-admin revoke-token dh_AbCdEfG
+"""
+
+import argparse
+import sys
+
+from sqlalchemy import select
+
+from app.config import Settings
+from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
+from app.core.timeutil import utcnow
+from app.database import make_engine, make_session_factory, run_migrations
+from app.models import TOKEN_TYPE_AGENT, ApiToken, Device
+
+DEVICE_TYPES = ("desktop", "laptop", "nas", "raspberry_pi")
+
+
+def _fail(message: str) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    return 1
+
+
+def add_device(session, args) -> int:
+    if session.scalar(select(Device).where(Device.name == args.name)):
+        return _fail(f"device {args.name!r} already exists")
+    session.add(Device(name=args.name, device_type=args.type))
+    session.commit()
+    print(f"added device {args.name!r} ({args.type})")
+    return 0
+
+
+def issue_token(session, args) -> int:
+    device = session.scalar(select(Device).where(Device.name == args.device))
+    if device is None:
+        return _fail(f"device {args.device!r} not found; run add-device first")
+    token = generate_token()
+    session.add(
+        ApiToken(
+            token_type=TOKEN_TYPE_AGENT,
+            device_id=device.id,
+            name=f"agent:{device.name}",
+            token_hash=hash_token(token),
+            token_prefix=token[:TOKEN_PREFIX_LENGTH],
+        )
+    )
+    session.commit()
+    print(f"agent token for {device.name!r} (shown once, store it in the agent's .env):")
+    print(token)
+    return 0
+
+
+def revoke_token(session, args) -> int:
+    matches = session.scalars(
+        select(ApiToken).where(
+            ApiToken.token_prefix.startswith(args.prefix, autoescape=True),
+            ApiToken.revoked_at.is_(None),
+        )
+    ).all()
+    if not matches:
+        return _fail(f"no active token starts with {args.prefix!r}")
+    if len(matches) > 1:
+        return _fail(f"{len(matches)} tokens start with {args.prefix!r}; use a longer prefix")
+    matches[0].revoked_at = utcnow()
+    session.commit()
+    print(f"revoked {matches[0].name} ({matches[0].token_prefix}...)")
+    return 0
+
+
+def list_all(session, _args) -> int:
+    devices = session.scalars(select(Device).order_by(Device.name)).all()
+    print("Devices:")
+    for device in devices:
+        flag = "" if device.enabled else " [disabled]"
+        print(f"  {device.id:>3}  {device.name}  ({device.device_type}){flag}")
+    if not devices:
+        print("  (none)")
+
+    tokens = session.scalars(select(ApiToken).order_by(ApiToken.id)).all()
+    print("Tokens:")
+    for token in tokens:
+        state = "revoked" if token.revoked_at else "active"
+        used = token.last_used_at.isoformat(timespec="seconds") if token.last_used_at else "never"
+        print(f"  {token.token_prefix}...  {token.name}  {state}  last used: {used}")
+    if not tokens:
+        print("  (none)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="devicehub-admin", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("add-device", help="register a device")
+    p.add_argument("name")
+    p.add_argument("--type", required=True, choices=DEVICE_TYPES)
+    p.set_defaults(func=add_device)
+
+    p = sub.add_parser("issue-token", help="issue an agent token for a device")
+    p.add_argument("device")
+    p.set_defaults(func=issue_token)
+
+    p = sub.add_parser("revoke-token", help="revoke a token by its prefix")
+    p.add_argument("prefix")
+    p.set_defaults(func=revoke_token)
+
+    p = sub.add_parser("list", help="list devices and tokens")
+    p.set_defaults(func=list_all)
+
+    args = parser.parse_args(argv)
+    settings = Settings()
+    run_migrations(settings.database_url)
+    engine = make_engine(settings.database_url)
+    try:
+        with make_session_factory(engine)() as session:
+            return args.func(session, args)
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

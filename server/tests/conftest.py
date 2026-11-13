@@ -1,0 +1,86 @@
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
+from app.main import create_app
+from app.models import TOKEN_TYPE_AGENT, ApiToken, Device
+from devicehub_shared import PROTOCOL_VERSION
+
+DEV_USER = "dev@example.com"
+
+
+def make_settings(tmp_path, **overrides) -> Settings:
+    values = {
+        "db_path": tmp_path / "test.db",
+        "dev_user": DEV_USER,
+        # Long enough that the background flush never fires during a test.
+        "flush_interval_s": 3600,
+    }
+    values.update(overrides)
+    # _env_file=None: tests must not pick up the developer's real .env.
+    return Settings(_env_file=None, **values)
+
+
+@pytest.fixture
+def client(tmp_path):
+    with TestClient(create_app(make_settings(tmp_path))) as test_client:
+        yield test_client
+
+
+class Admin:
+    """Creates devices and tokens directly in the test database."""
+
+    def __init__(self, client: TestClient) -> None:
+        self._session_factory = client.app.state.session_factory
+
+    def add_device(self, name: str, device_type: str = "laptop", enabled: bool = True) -> int:
+        with self._session_factory.begin() as session:
+            device = Device(name=name, device_type=device_type, enabled=enabled)
+            session.add(device)
+            session.flush()
+            return device.id
+
+    def issue_token(self, device_id: int | None, token_type: str = TOKEN_TYPE_AGENT, **fields):
+        token = generate_token()
+        with self._session_factory.begin() as session:
+            session.add(
+                ApiToken(
+                    token_type=token_type,
+                    device_id=device_id,
+                    name="test",
+                    token_hash=hash_token(token),
+                    token_prefix=token[:TOKEN_PREFIX_LENGTH],
+                    **fields,
+                )
+            )
+        return token
+
+
+@pytest.fixture
+def admin(client) -> Admin:
+    return Admin(client)
+
+
+def heartbeat_body(**overrides) -> dict:
+    body = {
+        "protocol_version": PROTOCOL_VERSION,
+        "agent_version": "0.1.0",
+        "hostname": "TEST-HOST",
+        "os_name": "Windows",
+        "os_version": "11",
+        "collected_at": datetime.now(UTC).isoformat(),
+        "metrics": {
+            "cpu_percent": 12.5,
+            "ram_used_bytes": 4 * 1024**3,
+            "ram_total_bytes": 16 * 1024**3,
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
