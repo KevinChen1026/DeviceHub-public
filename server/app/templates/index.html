@@ -1,40 +1,19 @@
-<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DeviceHub</title>
-  <link rel="stylesheet" href="{{ url_for('static', path='css/style.css') }}">
-</head>
-<body>
-  <header>
-    <h1>DeviceHub</h1>
-    <span class="user">{{ user }}</span>
-  </header>
+{% extends "base.html" %}
+{% from "_macros.html" import page_head, connection_banner, empty %}
 
-  <main>
-    <p id="notice" class="notice" hidden></p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>設備</th>
-            <th>類型</th>
-            <th>Agent</th>
-            <th>CPU</th>
-            <th>RAM</th>
-            <th>最後回報</th>
-            <th>Agent 版本</th>
-          </tr>
-        </thead>
-        <tbody id="devices">
-          <tr><td colspan="7" class="muted">載入中…</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="muted small">每 5 秒自動更新 · <span id="updated">尚未更新</span></p>
-  </main>
+{% block content %}
+{{ page_head(page.title, user, live=true) }}
+{{ connection_banner() }}
 
-  <script src="{{ url_for('static', path='js/app.js') }}"></script>
-</body>
-</html>
+<section class="card-grid" id="devices" aria-label="設備"></section>
+
+<div id="empty" hidden>
+  {% call empty("尚未註冊任何設備") %}
+  <span>在 Pi 上用 <code>devicehub-admin add-device</code> 新增設備，再安裝 Agent。</span>
+  {% endcall %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', path='js/overview.js') }}"></script>
+{% endblock %}

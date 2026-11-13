@@ -1,0 +1,127 @@
+// Shared by every live page: polling /api/devices, formatting, and the bits of
+// the shell (update time, refresh button, connection state) that follow it.
+
+// Shorter than the agent heartbeat interval (15s). With equal periods the page
+// always sampled the same point of the heartbeat cycle, so "N 秒前" swung between
+// a fixed offset and offset + 15 instead of 0 and 15.
+const POLL_MS = 5000;
+
+export const STATUS_LABEL = { ok: "回報正常", timeout: "回報逾時", unknown: "尚未回報" };
+
+export const TYPE_LABEL = {
+  desktop: "桌機",
+  laptop: "筆電",
+  nas: "NAS",
+  raspberry_pi: "Raspberry Pi",
+};
+
+/** Create an element. `props` are assigned as properties; children may be strings. */
+export function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  node.append(...children.filter((child) => child !== null && child !== undefined));
+  return node;
+}
+
+export function formatAge(seconds) {
+  if (seconds === null) return "—";
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)} 分鐘前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小時前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+
+export function formatGb(bytes) {
+  return (bytes / 1024 ** 3).toFixed(1);
+}
+
+export function ramPercent(device) {
+  if (device.ram_used_bytes === null || !device.ram_total_bytes) return null;
+  return (device.ram_used_bytes / device.ram_total_bytes) * 100;
+}
+
+export function statusPill(status) {
+  return el("span", { className: `pill ${status}` }, STATUS_LABEL[status] ?? status);
+}
+
+/**
+ * A "N 秒前" label that keeps counting between polls. `seconds` is the age the
+ * server reported; the shared ticker adds the time elapsed since the fetch.
+ */
+export function ageLabel(seconds) {
+  const node = el("span", { className: "num" }, formatAge(seconds));
+  if (seconds !== null) node.dataset.age = String(seconds);
+  return node;
+}
+
+/** "1 回報逾時" coloured by status, for the page summary line. */
+export function summarize(devices) {
+  const count = (status) => devices.filter((d) => d.agent_status === status).length;
+  const parts = [`${devices.length} 台設備`];
+  for (const status of ["ok", "timeout", "unknown"]) {
+    const n = count(status);
+    if (n === 0 && status !== "ok") continue;
+    parts.push(" · ", el("span", { className: status }, `${n} ${STATUS_LABEL[status]}`));
+  }
+  return parts;
+}
+
+/**
+ * Poll the device list and call `render(devices)` after every successful fetch.
+ * On failure the last render stays on screen and its ages keep counting, so
+ * staleness is visible instead of being replaced by an empty page.
+ */
+export function startPolling(render) {
+  const summary = document.getElementById("summary");
+  const updated = document.getElementById("updated");
+  const refresh = document.getElementById("refresh");
+  const notice = document.getElementById("notice");
+  const noticeText = document.getElementById("notice-text");
+  const serverDot = document.getElementById("server-dot");
+  const serverText = document.getElementById("server-text");
+
+  let fetchedAt = 0;
+  let inFlight = false;
+
+  function setConnection(ok, message = "") {
+    notice.hidden = ok;
+    noticeText.textContent = message;
+    serverDot.className = ok ? "dot ok" : "dot timeout";
+    serverText.textContent = ok ? "中央伺服器正常" : "無法連線到伺服器";
+  }
+
+  function tick() {
+    if (!fetchedAt) return;
+    const elapsed = (Date.now() - fetchedAt) / 1000;
+    for (const node of document.querySelectorAll("[data-age]")) {
+      node.textContent = formatAge(Number(node.dataset.age) + elapsed);
+    }
+  }
+
+  async function poll() {
+    if (inFlight) return;
+    inFlight = true;
+    refresh.disabled = true;
+    try {
+      const response = await fetch("/api/devices", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const { devices } = await response.json();
+      fetchedAt = Date.now();
+      summary.replaceChildren(...summarize(devices));
+      render(devices);
+      updated.textContent = new Date().toLocaleTimeString("zh-TW", { hour12: false });
+      setConnection(true);
+    } catch (error) {
+      setConnection(false, `無法連線到 DeviceHub 伺服器（${error.message}），顯示的是最後取得的資料。`);
+    } finally {
+      inFlight = false;
+      refresh.disabled = false;
+    }
+  }
+
+  refresh.addEventListener("click", poll);
+  poll();
+  setInterval(poll, POLL_MS);
+  setInterval(tick, 1000);
+}

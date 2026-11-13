@@ -1,0 +1,32 @@
+{#- Shared page pieces. Device data itself is drawn by static/js. -#}
+{%- from "_icons.html" import icon -%}
+
+{#- Title block plus the "last updated / refresh / who am I" tools. -#}
+{%- macro page_head(title, user, live=false, summary="") -%}
+<header class="page-head">
+  <div class="page-title">
+    <h1>{{ title }}</h1>
+    {% if live -%}
+    <p id="summary">載入中…</p>
+    {%- elif summary -%}
+    <p>{{ summary }}</p>
+    {%- endif %}
+  </div>
+  <div class="page-tools">
+    {% if live -%}
+    <span><span class="num" id="updated">—</span> 更新 · 每 5 秒</span>
+    <button type="button" class="icon-button" id="refresh" aria-label="立即重新整理">{{ icon("refresh", 16) }}</button>
+    {%- endif %}
+    <span class="chip" title="經 Tailscale 驗證的身分">{{ icon("lock", 14) }}<span>{{ user }}</span></span>
+  </div>
+</header>
+{%- endmacro -%}
+
+{#- Shown above stale data when the server cannot be reached. -#}
+{%- macro connection_banner() -%}
+<p class="banner" id="notice" role="status" hidden>{{ icon("warning") }}<span id="notice-text"></span></p>
+{%- endmacro -%}
+
+{%- macro empty(title) -%}
+<div class="empty"><strong>{{ title }}</strong>{{ caller() }}</div>
+{%- endmacro -%}

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_head, empty %}
+
+{#- A page whose data does not exist yet. It says what will appear and what it waits on. -#}
+{% block content %}
+{{ page_head(page.title, user) }}
+
+{% call empty("這一頁還沒開放") %}
+<span>{{ page.pending }}</span>
+{% endcall %}
+{% endblock %}

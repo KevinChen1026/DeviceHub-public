@@ -1,0 +1,42 @@
+{%- from "_icons.html" import icon -%}
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0f1113">
+  <title>{{ page.title }} · DeviceHub</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='css/style.css') }}">
+</head>
+<body>
+<div class="app">
+  <nav class="sidebar" aria-label="主選單">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">DH</span>DeviceHub</a>
+
+    <div class="nav-group">
+      {% for item in nav -%}
+      <a class="nav-item{% if item.wide_only %} is-wide-only{% endif %}" href="{{ item.path }}"
+         {%- if item.key == page.key %} aria-current="page"{% endif %}>{{ icon(item.key) }}{{ item.title }}</a>
+      {% endfor %}
+    </div>
+
+    <div class="nav-group is-later">
+      <span class="nav-heading">之後開放</span>
+      <span class="nav-item is-later">{{ icon("automation") }}自動化</span>
+      <span class="nav-item is-later">{{ icon("services") }}服務</span>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="server-state"><span class="dot ok" id="server-dot" aria-hidden="true"></span><span id="server-text">中央伺服器正常</span></div>
+      <div class="num faint">v{{ version }}</div>
+    </div>
+  </nav>
+
+  <main class="content">
+    {% block content %}{% endblock %}
+  </main>
+</div>
+{% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,5 +1,10 @@
-"""Server-rendered dashboard pages."""
+"""Server-rendered dashboard pages.
 
+Every page extends `base.html` (sidebar + content). Pages only render the
+frame; device data is fetched by the page's script from `/api/devices`.
+"""
+
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -15,6 +20,62 @@ templates = Jinja2Templates(directory=APP_DIR / "templates")
 router = APIRouter(include_in_schema=False)
 
 
-@router.get("/", response_class=HTMLResponse)
-def index(request: Request, user: Annotated[str, Depends(require_user)]) -> HTMLResponse:
-    return templates.TemplateResponse(request, "index.html", {"user": user})
+@dataclass(frozen=True)
+class Page:
+    key: str  # also the icon name in templates/_icons.html
+    path: str
+    title: str
+    template: str = "placeholder.html"
+    # Placeholder pages: what will show up here and what it is waiting for.
+    pending: str = ""
+    # Left out of the bottom tab bar on small screens, which fits five items.
+    wide_only: bool = False
+
+
+# Sidebar order.
+PAGES = (
+    Page("overview", "/", "總覽", template="index.html"),
+    Page("devices", "/devices", "設備", template="devices.html"),
+    Page(
+        "tasks",
+        "/tasks",
+        "任務",
+        pending="喚醒、睡眠、關機的執行紀錄會顯示在這裡。等電源控制接進伺服器後開放。",
+    ),
+    Page(
+        "events",
+        "/events",
+        "事件",
+        pending="設備離線、容量超過門檻這類異常會顯示在這裡。等狀態判定完成後開放。",
+    ),
+    Page(
+        "history",
+        "/history",
+        "歷史",
+        pending="CPU、記憶體等指標的歷史圖表會顯示在這裡。等伺服器開始儲存指標後開放。",
+        wide_only=True,
+    ),
+    Page(
+        "settings",
+        "/settings",
+        "設定",
+        pending=(
+            "設備、通知與資料保存的設定會顯示在這裡。"
+            "目前請在 Pi 上用 devicehub-admin 管理設備與 Token。"
+        ),
+    ),
+)
+
+
+def _add_page(page: Page) -> None:
+    def view(request: Request, user: Annotated[str, Depends(require_user)]) -> HTMLResponse:
+        context = {"user": user, "page": page, "nav": PAGES, "version": request.app.version}
+        return templates.TemplateResponse(request, page.template, context)
+
+    router.add_api_route(
+        page.path, view, methods=["GET"], response_class=HTMLResponse, name=page.key
+    )
+
+
+for _page in PAGES:
+    _add_page(_page)
