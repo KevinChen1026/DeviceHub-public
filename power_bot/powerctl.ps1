@@ -1,0 +1,205 @@
+<#
+    powerctl.ps1 — 桌機端電源控制 dispatcher
+
+    由 sshd 透過 authorized_keys 的 forced command 呼叫，指令內容從
+    $env:SSH_ORIGINAL_COMMAND 讀取。白名單以外的一律拒絕。
+
+    安裝方式見檔案最下方的說明區塊。
+
+    允許的指令：
+        ping            - 連通性測試，不動電源（驗證 forced command 有沒有接對）
+        sleep           - 進入睡眠
+        shutdown        - 優雅關機，有未存檔資料的程式可以擋下來
+        shutdown-force  - 強制關機，未存檔資料會遺失（graceful 被擋時的逃生出口）
+        abort           - 取消倒數中的關機
+#>
+
+$ErrorActionPreference = 'Stop'
+
+# ------------------------------------------------------------
+# 設定
+# ------------------------------------------------------------
+
+$LogFile = 'C:\powerctl\powerctl.log'
+
+# 延遲幾秒才真的動電源。目的是讓 ssh 有時間把 exit code 送回 Pi，
+# 否則連線會在回應送出前就被切斷，bot 端會誤判成執行失敗。
+$ActionDelaySeconds = 3
+
+# 優雅關機給應用程式反應的秒數。太短的話 Windows 來不及跑完
+# WM_QUERYENDSESSION 流程，會直接卡在「應用程式阻止關機」畫面。
+$ShutdownGraceSeconds = 20
+
+
+# ------------------------------------------------------------
+# 稽核記錄
+# ------------------------------------------------------------
+
+function Write-AuditLog {
+    param([string]$Message)
+
+    # 記錄失敗不能影響指令本身，整段包起來吞掉例外
+    try {
+        # 來源字串可能含控制字元，清掉避免偽造 log 行
+        $safe = ($Message -replace '[\x00-\x1f]', ' ')
+        if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) + '...' }
+
+        $line = '{0}  {1}  {2}' -f `
+            (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
+            ($env:SSH_CLIENT -replace '[\x00-\x1f]', ' '),
+            $safe
+
+        Add-Content -Path $LogFile -Value $line -Encoding utf8
+    } catch { }
+}
+
+function Deny {
+    param([string]$Reason)
+    Write-AuditLog "DENIED  $Reason"
+    [Console]::Error.WriteLine('denied')
+    exit 1
+}
+
+# 執行原生指令並吞掉 stdout/stderr，只留下 $LASTEXITCODE。
+#
+# 必要性：shutdown.exe 有些情況會寫 stderr（例如 /a 但沒有待處理的關機），
+# PowerShell 5.1 會把原生指令的 stderr 包成 NativeCommandError，在
+# $ErrorActionPreference = 'Stop' 之下變成終止性錯誤，腳本會死在那一行、
+# 來不及回傳 exit 0，bot 端就誤判成執行失敗。用 cmd 先把輸出導掉，
+# PowerShell 就只會看到結束碼。
+function Invoke-Quiet {
+    param([Parameter(Mandatory)][string]$CommandLine)
+    cmd.exe /c "$CommandLine >nul 2>&1"
+}
+
+# 把動作丟到獨立行程延遲執行，讓本腳本可以立刻回傳 exit 0
+function Invoke-Detached {
+    param([string]$Command)
+    $line = 'powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds {0}; {1}"' -f `
+        $ActionDelaySeconds, $Command
+    $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
+        -Arguments @{ CommandLine = $line }
+    if ($result.ReturnValue -ne 0) {
+        throw "Win32_Process.Create failed rc=$($result.ReturnValue)"
+    }
+}
+
+
+# ------------------------------------------------------------
+# 主流程
+# ------------------------------------------------------------
+
+$raw = $env:SSH_ORIGINAL_COMMAND
+
+# 空的代表對方試圖開互動式 shell，而不是執行指令
+if ([string]::IsNullOrWhiteSpace($raw)) {
+    Deny 'empty command (interactive login attempt)'
+}
+
+$cmd = $raw.Trim().ToLowerInvariant()
+
+switch -CaseSensitive ($cmd) {
+
+    'ping' {
+        Write-AuditLog 'ping'
+        Write-Output 'ok'
+        exit 0
+    }
+
+    'sleep' {
+        Write-AuditLog 'sleep'
+        # 注意：若系統啟用了休眠，SetSuspendState 會變成休眠(S4)而不是睡眠(S3)。
+        # 要真的睡眠請先在桌機執行： powercfg /hibernate off
+        Invoke-Detached 'rundll32.exe powrprof.dll,SetSuspendState 0,1,0'
+        Write-Output 'ok'
+        exit 0
+    }
+
+    'shutdown' {
+        Write-AuditLog 'shutdown (graceful)'
+        # 不加 /f：有未存檔資料的程式可以擋下來，避免遠端誤關造成資料遺失。
+        # 被擋住時機器會停在「應用程式阻止關機」畫面，bot 輪詢會發現主機
+        # 仍在線並提供「強制關機」升級選項，對應下面的 shutdown-force。
+        Invoke-Quiet "shutdown.exe /s /t $ShutdownGraceSeconds"
+        if ($LASTEXITCODE -ne 0) {
+            Write-AuditLog "shutdown failed rc=$LASTEXITCODE"
+            [Console]::Error.WriteLine("shutdown failed rc=$LASTEXITCODE")
+            exit 1
+        }
+        Write-Output 'ok'
+        exit 0
+    }
+
+    'shutdown-force' {
+        Write-AuditLog 'shutdown (FORCED)'
+        # 逃生出口：強制結束所有程式，未存檔的資料會遺失。
+        # 只在 graceful 被擋下之後、由使用者在 Discord 明確點擊才會送出。
+        # 先取消可能還掛著的優雅關機倒數，否則這次會被「已有關機排程」擋掉。
+        # 沒有待處理關機時 /a 會回 1116，屬正常情況，忽略。
+        Invoke-Quiet 'shutdown.exe /a'
+        Invoke-Quiet "shutdown.exe /s /f /t $ActionDelaySeconds"
+        if ($LASTEXITCODE -ne 0) {
+            Write-AuditLog "shutdown-force failed rc=$LASTEXITCODE"
+            [Console]::Error.WriteLine("shutdown-force failed rc=$LASTEXITCODE")
+            exit 1
+        }
+        Write-Output 'ok'
+        exit 0
+    }
+
+    'abort' {
+        Write-AuditLog 'abort'
+        # 取消倒數中的關機。誤送 /shutdown 時來得及反悔。
+        Invoke-Quiet 'shutdown.exe /a'
+        # 1116 = 本來就沒有待處理的關機，對呼叫端來說一樣是「現在沒有關機排程」
+        if ($LASTEXITCODE -eq 0) { Write-Output 'ok' } else { Write-Output 'ok (nothing pending)' }
+        exit 0
+    }
+
+    default {
+        Deny $raw
+    }
+}
+
+
+<#
+============================================================
+安裝說明
+============================================================
+
+1. 關掉休眠，否則 sleep 會變成休眠：
+
+       powercfg /hibernate off
+
+2. 把 Pi 的公鑰加到 authorized_keys，前面掛上 forced command。
+
+   ⚠ 重要：如果 kevin 這個帳號是「系統管理員」，Windows 的 sshd
+   讀的不是 ~/.ssh/authorized_keys，而是：
+
+       C:\ProgramData\ssh\administrators_authorized_keys
+
+   放錯檔案會出現「金鑰明明對卻一直要密碼」的症狀。
+
+   內容為單獨一行（`ssh-ed25519 AAAA...` 換成 Pi 的實際公鑰）：
+
+       command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\powerctl\powerctl.ps1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,no-pty ssh-ed25519 AAAA... powerbot@pi5
+
+3. 若用的是 administrators_authorized_keys，必須修正該檔 ACL，
+   否則 sshd 會因權限過寬而拒絕使用它：
+
+       icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r
+       icacls C:\ProgramData\ssh\administrators_authorized_keys /grant "Administrators:F" /grant "SYSTEM:F"
+
+4. 從 Pi 上驗證（依序）：
+
+       ssh kevin@192.168.0.124 ping        → 應回 ok
+       ssh kevin@192.168.0.124 whoami      → 應回 denied 且 exit code 1
+       ssh kevin@192.168.0.124             → 應回 denied，不給 shell
+       ssh kevin@192.168.0.124 sleep       → 應回 ok，數秒後桌機睡著
+
+5. bot 端對應把 SLEEP_CMD 改成字串 "sleep"（不再是整串 rundll32 指令）。
+
+6. 若要 /shutdown 之後還能用 WoL 喚醒，記得在桌機處理 S5 喚醒：
+   BIOS 開啟 Wake on Magic Packet、網卡內容的電源管理允許喚醒，
+   並關閉快速啟動（powercfg /hibernate off 已順帶處理掉快速啟動）。
+#>

@@ -1,0 +1,36 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Databases and backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+backups/
+
+# Logs
+*.log
+
+# Environment check output (contains IPs and tailnet names)
+pi_check.txt
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

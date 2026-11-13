@@ -1,0 +1,9 @@
+* text=auto
+
+# Runs on the Raspberry Pi: must stay LF
+*.sh   text eol=lf
+*.py   text eol=lf
+*.service text eol=lf
+
+# Windows-only scripts
+*.ps1  text eol=crlf
