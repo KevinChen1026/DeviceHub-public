@@ -1,6 +1,7 @@
 """Administration commands: devices and API tokens.
 
 uv run devicehub-admin add-device KEVIN-LAPTOP --type laptop
+uv run devicehub-admin set-device KEVIN-DESKTOP --address 192.168.1.20 --probe-port 22
 uv run devicehub-admin issue-token KEVIN-LAPTOP
 uv run devicehub-admin list
 uv run devicehub-admin revoke-token dh_AbCdEfG
@@ -14,6 +15,7 @@ from sqlalchemy import select
 
 from app.config import Settings
 from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
+from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
 from app.database import make_engine, make_session_factory, run_migrations
 from app.models import TOKEN_TYPE_AGENT, ApiToken, Device
@@ -34,10 +36,56 @@ def _local_time(value: datetime) -> str:
 def add_device(session, args) -> int:
     if session.scalar(select(Device).where(Device.name == args.name)):
         return _fail(f"device {args.name!r} already exists")
-    session.add(Device(name=args.name, device_type=args.type))
+    device = Device(name=args.name, device_type=args.type)
+    _apply_probe_options(device, args)
+    session.add(device)
     session.commit()
-    print(f"added device {args.name!r} ({args.type})")
+    print(f"added device {args.name!r} ({args.type}), {_probe_summary(device)}")
     return 0
+
+
+def set_device(session, args) -> int:
+    device = session.scalar(select(Device).where(Device.name == args.name))
+    if device is None:
+        return _fail(f"device {args.name!r} not found")
+    if args.address is None and args.probe_port is None:
+        return _fail("nothing to change; pass --address and/or --probe-port")
+    _apply_probe_options(device, args)
+    session.commit()
+    print(f"updated {device.name!r}: {_probe_summary(device)}")
+    return 0
+
+
+def _apply_probe_options(device: Device, args) -> None:
+    # An empty address or port 0 clears the value, which turns the probe off.
+    if args.address is not None:
+        device.tailscale_address = args.address or None
+    if args.probe_port is not None:
+        device.probe_port = args.probe_port or None
+
+
+def _probe_summary(device: Device) -> str:
+    host = probe_host(device)
+    return f"probe {host}:{device.probe_port}" if host else "no reachability probe"
+
+
+def _port(value: str) -> int:
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 0 and 65535")
+    return port
+
+
+def _add_probe_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--address",
+        help="MagicDNS name or IP the server probes for reachability (empty to clear)",
+    )
+    parser.add_argument(
+        "--probe-port",
+        type=_port,
+        help="TCP port to probe, e.g. 22 for sshd or 5000 for DSM (0 to clear)",
+    )
 
 
 def issue_token(session, args) -> int:
@@ -82,7 +130,8 @@ def list_all(session, _args) -> int:
     print("Devices:")
     for device in devices:
         flag = "" if device.enabled else " [disabled]"
-        print(f"  {device.id:>3}  {device.name}  ({device.device_type}){flag}")
+        probe = _probe_summary(device)
+        print(f"  {device.id:>3}  {device.name}  ({device.device_type}){flag}  {probe}")
     if not devices:
         print("  (none)")
 
@@ -104,7 +153,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("add-device", help="register a device")
     p.add_argument("name")
     p.add_argument("--type", required=True, choices=DEVICE_TYPES)
+    _add_probe_options(p)
     p.set_defaults(func=add_device)
+
+    p = sub.add_parser("set-device", help="change how a device is probed")
+    p.add_argument("name")
+    _add_probe_options(p)
+    p.set_defaults(func=set_device)
 
     p = sub.add_parser("issue-token", help="issue an agent token for a device")
     p.add_argument("device")

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import agent, devices, health
 from app.config import Settings
+from app.core.monitor import monitor_loop
 from app.core.state import StateStore
 from app.database import make_engine, make_session_factory, run_migrations
 from app.web import APP_DIR
@@ -54,13 +55,16 @@ async def _lifespan(app: FastAPI):
     app.state.store = StateStore()
     app.state.store.load(app.state.session_factory)
 
-    flusher = asyncio.create_task(_flush_loop(app))
+    tasks = [
+        asyncio.create_task(_flush_loop(app)),
+        asyncio.create_task(monitor_loop(app.state)),
+    ]
     try:
         yield
     finally:
-        flusher.cancel()
-        with suppress(asyncio.CancelledError):
-            await flusher
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         # Persist whatever arrived since the last tick before shutting down.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)

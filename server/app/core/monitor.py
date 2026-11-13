@@ -1,0 +1,76 @@
+"""Periodic reachability checks and status evaluation (plan 2.2, 5.3).
+
+Windows blocks ICMP by default, so reachability is a TCP connect to a port the
+device is known to serve (sshd on the desktop, DSM on the NAS), as power_bot does.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import datetime
+
+from sqlalchemy import select
+
+from app.core.state import MonitoredDevice
+from app.core.status import AGENTLESS_TYPES
+from app.core.timeutil import utcnow
+from app.models import Device
+
+log = logging.getLogger(__name__)
+
+Probe = Callable[[str, int, float], Awaitable[bool]]
+
+
+async def tcp_probe(host: str, port: int, timeout: float) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+    except (OSError, TimeoutError):
+        return False
+    writer.close()
+    with suppress(OSError):
+        await writer.wait_closed()
+    return True
+
+
+def probe_host(device: Device) -> str | None:
+    """Where to probe a device, or None when it has no usable target."""
+    if not device.probe_port:
+        return None
+    return device.tailscale_address or device.lan_ip or None
+
+
+def _enabled_devices(session_factory) -> list[Device]:
+    with session_factory() as session:
+        return list(session.scalars(select(Device).where(Device.enabled)).all())
+
+
+async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = None) -> int:
+    """Probe every enabled device once and re-evaluate. Returns status changes."""
+    settings = state.settings
+    devices = await asyncio.to_thread(_enabled_devices, state.session_factory)
+
+    async def check(device: Device) -> MonitoredDevice:
+        host = probe_host(device)
+        reachable = None
+        if host:
+            reachable = await probe(host, device.probe_port, settings.probe_timeout_s)
+        return MonitoredDevice(device.id, device.device_type not in AGENTLESS_TYPES, reachable)
+
+    results = await asyncio.gather(*(check(device) for device in devices))
+    changes = state.store.apply_checks(
+        results, now or utcnow(), settings.agent_timeout_s, settings.offline_after_failures
+    )
+    if changes:
+        # Transitions are written right away instead of waiting for the batch (plan 4.4).
+        await asyncio.to_thread(state.store.flush, state.session_factory)
+    return changes
+
+
+async def monitor_loop(state) -> None:
+    while True:
+        try:
+            await run_checks(state)
+        except Exception:
+            log.exception("monitor tick failed")
+        await asyncio.sleep(state.settings.probe_interval_s)

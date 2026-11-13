@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     agent_timeout_s: int = Field(default=90, gt=0)
     flush_interval_s: int = Field(default=60, gt=0)
 
+    # Reachability checks (plan 5.3). A device counts as unreachable only after
+    # `offline_after_failures` probes in a row have failed.
+    probe_interval_s: int = Field(default=15, gt=0)
+    probe_timeout_s: float = Field(default=3, gt=0)
+    offline_after_failures: int = Field(default=3, gt=0)
+
     @property
     def database_url(self) -> str:
         return f"sqlite:///{self.db_path.as_posix()}"

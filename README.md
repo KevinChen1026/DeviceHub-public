@@ -18,7 +18,9 @@ Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶�
 
 Windows Agent 可安裝為開機時以 SYSTEM 啟動（不需登入），見 [docs/agent-windows.md](docs/agent-windows.md)。
 
-尚未包含：狀態判斷矩陣、WOL、歷史資料、備份。
+伺服器每 15 秒對有設定探測埠的設備做一次 TCP 連線檢查，和 Agent 心跳一起判斷綜合狀態（在線／部分異常／離線／未知，規劃書 5.3）。連續 3 次探測失敗才算連不上；每次狀態轉換都寫入 `status_history`，可從 `GET /api/devices/{id}/status-history` 讀取。
+
+尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、歷史資料、備份。
 
 ## 專案結構
 

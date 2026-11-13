@@ -6,7 +6,26 @@
 // a fixed offset and offset + 15 instead of 0 and 15.
 const POLL_MS = 5000;
 
-export const STATUS_LABEL = { ok: "回報正常", timeout: "回報逾時", unknown: "尚未回報" };
+export const STATUS_LABEL = { online: "在線", partial: "部分異常", offline: "離線", unknown: "未知" };
+
+export const AGENT_LABEL = { ok: "正常", timeout: "逾時", unknown: "尚未回報" };
+
+export const NETWORK_LABEL = { ok: "可連線", fail: "連不上", unknown: "檢查中" };
+
+// Why a device is not simply online. Keys are the reasons in app/core/status.py.
+const REASON_TEXT = {
+  agent_silent: "連得到設備，但 Agent 沒有回報",
+  probe_failed: "Agent 有回報，但探測埠連不上",
+  unreachable: "連不上設備",
+  no_heartbeat: "Agent 停止回報",
+  no_data: "還沒有足夠的資料",
+};
+
+/** Sentence explaining the status, or null when the device is online. */
+export function statusReason(device) {
+  if (device.status === "online") return null;
+  return REASON_TEXT[device.status_reason] ?? null;
+}
 
 export const TYPE_LABEL = {
   desktop: "桌機",
@@ -55,13 +74,13 @@ export function ageLabel(seconds) {
   return node;
 }
 
-/** "1 回報逾時" coloured by status, for the page summary line. */
+/** "1 離線" coloured by status, for the page summary line. */
 export function summarize(devices) {
-  const count = (status) => devices.filter((d) => d.agent_status === status).length;
+  const count = (status) => devices.filter((d) => d.status === status).length;
   const parts = [`${devices.length} 台設備`];
-  for (const status of ["ok", "timeout", "unknown"]) {
+  for (const status of ["online", "partial", "offline", "unknown"]) {
     const n = count(status);
-    if (n === 0 && status !== "ok") continue;
+    if (n === 0 && status !== "online") continue;
     parts.push(" · ", el("span", { className: status }, `${n} ${STATUS_LABEL[status]}`));
   }
   return parts;

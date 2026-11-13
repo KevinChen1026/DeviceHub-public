@@ -18,6 +18,9 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "dev_user": DEV_USER,
         # Long enough that the background flush never fires during a test.
         "flush_interval_s": 3600,
+        # The monitor runs once at startup (no devices yet); tests then drive
+        # run_checks() themselves.
+        "probe_interval_s": 3600,
     }
     values.update(overrides)
     # _env_file=None: tests must not pick up the developer's real .env.
@@ -36,9 +39,11 @@ class Admin:
     def __init__(self, client: TestClient) -> None:
         self._session_factory = client.app.state.session_factory
 
-    def add_device(self, name: str, device_type: str = "laptop", enabled: bool = True) -> int:
+    def add_device(
+        self, name: str, device_type: str = "laptop", enabled: bool = True, **fields
+    ) -> int:
         with self._session_factory.begin() as session:
-            device = Device(name=name, device_type=device_type, enabled=enabled)
+            device = Device(name=name, device_type=device_type, enabled=enabled, **fields)
             session.add(device)
             session.flush()
             return device.id

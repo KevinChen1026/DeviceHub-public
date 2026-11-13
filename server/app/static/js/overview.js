@@ -1,4 +1,13 @@
-import { TYPE_LABEL, ageLabel, el, formatGb, ramPercent, startPolling, statusPill } from "./core.js";
+import {
+  TYPE_LABEL,
+  ageLabel,
+  el,
+  formatGb,
+  ramPercent,
+  startPolling,
+  statusPill,
+  statusReason,
+} from "./core.js";
 
 const grid = document.getElementById("devices");
 const empty = document.getElementById("empty");
@@ -37,10 +46,12 @@ function card(device) {
   const version = el("span", {}, "Agent ", el("span", { className: "num" }, device.agent_version ?? "—"));
   if (device.agent_needs_update) version.append(el("span", { className: "tag" }, "需要更新"));
 
-  const seen =
-    device.seconds_since_seen === null
-      ? el("span", {}, "尚未收到回報")
-      : el("span", {}, live ? "回報 " : "最後回報 ", ageLabel(device.seconds_since_seen));
+  let seen;
+  if (!device.expects_agent) seen = el("span", {}, "不使用 Agent");
+  else if (device.seconds_since_seen === null) seen = el("span", {}, "尚未收到回報");
+  else seen = el("span", {}, live ? "回報 " : "最後回報 ", ageLabel(device.seconds_since_seen));
+
+  const reason = statusReason(device);
 
   const meters = el("div", { className: "meters" }, meter("CPU", live ? device.cpu_percent : null), meter("RAM", ram));
   if (ram !== null) {
@@ -60,10 +71,11 @@ function card(device) {
       "div",
       { className: "card-head" },
       el("div", {}, title, el("div", { className: "card-sub" }, subtitle(device))),
-      statusPill(device.agent_status),
+      statusPill(device.status),
     ),
+    reason ? el("p", { className: "card-note" }, reason) : null,
     meters,
-    el("div", { className: "card-foot" }, seen, version),
+    el("div", { className: "card-foot" }, seen, device.expects_agent ? version : null),
   );
 }
 

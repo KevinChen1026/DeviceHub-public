@@ -1,3 +1,4 @@
+from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -27,6 +28,11 @@ def heartbeat(
             f"supported: {sorted(SUPPORTED_PROTOCOL_VERSIONS)}",
         )
     now = utcnow()
-    request.app.state.store.record_heartbeat(agent.device_id, agent.token_id, payload, now)
+    state = request.app.state
+    if state.store.record_heartbeat(agent.device_id, agent.token_id, payload, now):
+        # A status change is written right away (plan 4.4). If the write fails the
+        # store keeps it for the next flush, so the heartbeat still succeeds.
+        with suppress(Exception):
+            state.store.flush(state.session_factory)
     # `tasks` stays empty until the pull-model task queue exists (plan 8.4).
     return HeartbeatResponse(server_time=now, protocol_version=PROTOCOL_VERSION)

@@ -124,6 +124,16 @@ cd ~/devicehub && .venv/bin/devicehub-admin add-device KEVIN-LAPTOP --type lapto
 cd ~/devicehub && .venv/bin/devicehub-admin issue-token KEVIN-LAPTOP
 ```
 
+### 網路可達性探測
+
+設備要有「位址」和「探測埠」，伺服器才會檢查它連不連得上；沒設定的設備只看 Agent 心跳。桌機用 22（sshd），NAS 用 5000（DSM）：
+
+```bash
+cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-DESKTOP --address 192.168.1.20 --probe-port 22
+```
+
+位址可以是區網 IP 或 Tailscale 的 MagicDNS 名稱。設定在下一次檢查（15 秒內）生效，不需要重啟服務。`--probe-port 0` 會關閉探測。`devicehub-admin list` 會列出每台設備目前的探測目標。
+
 Token 只顯示一次。在該設備的 `agents/windows/.env` 中設定：
 
 ```
