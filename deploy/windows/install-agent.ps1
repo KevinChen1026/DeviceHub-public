@@ -172,7 +172,8 @@ Invoke-Native icacls.exe @($InstallRoot, '/inheritance:r', '/grant:r',
 
 Write-Step "Installing Python $PythonVersion into $PythonDir"
 $env:UV_PYTHON_INSTALL_DIR = $PythonDir
-Invoke-Native $uv @('python', 'install', $PythonVersion)
+# --no-bin: do not put python3.13.exe shims into the current user's ~\.local\bin.
+Invoke-Native $uv @('python', 'install', $PythonVersion, '--no-bin')
 
 Write-Step 'Creating the virtual environment'
 Invoke-Native $uv @('venv', $VenvDir, '--python', $PythonVersion, '--managed-python', '--clear')
@@ -190,7 +191,9 @@ try {
 } finally {
     Remove-Item -LiteralPath $requirements -ErrorAction SilentlyContinue
 }
-Invoke-Native $VenvPython @('-c', 'import devicehub_agent, devicehub_shared; print("agent", devicehub_agent.__version__)')
+# No quotes inside the code: Windows PowerShell 5.1 strips embedded double quotes
+# when passing arguments to native programs.
+Invoke-Native $VenvPython @('-c', 'import devicehub_agent, devicehub_shared; print(devicehub_agent.__version__)')
 
 # ------------------------------------------------------------------
 # Settings file: readable by SYSTEM and Administrators only
