@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeviceHub</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='css/style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>DeviceHub</h1>
+    <span class="user">{{ user }}</span>
+  </header>
+
+  <main>
+    <p id="notice" class="notice" hidden></p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>設備</th>
+            <th>類型</th>
+            <th>Agent</th>
+            <th>CPU</th>
+            <th>RAM</th>
+            <th>最後回報</th>
+            <th>Agent 版本</th>
+          </tr>
+        </thead>
+        <tbody id="devices">
+          <tr><td colspan="7" class="muted">載入中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted small">每 15 秒自動更新 · <span id="updated">尚未更新</span></p>
+  </main>
+
+  <script src="{{ url_for('static', path='js/app.js') }}"></script>
+</body>
+</html>

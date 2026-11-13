@@ -1,0 +1,21 @@
+[project]
+name = "devicehub-agent"
+version = "0.1.0"
+description = "DeviceHub Windows agent: heartbeat and basic metrics"
+requires-python = ">=3.13"
+dependencies = [
+    "devicehub-shared",
+    "httpx>=0.27",
+    "psutil>=6.1",
+    "pydantic-settings>=2.6",
+]
+
+[project.scripts]
+devicehub-agent = "devicehub_agent.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["devicehub_agent"]

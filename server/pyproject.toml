@@ -1,0 +1,25 @@
+[project]
+name = "devicehub-server"
+version = "0.1.0"
+description = "DeviceHub central server (FastAPI, runs on the Raspberry Pi 5)"
+requires-python = ">=3.13"
+dependencies = [
+    "devicehub-shared",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14",
+    "pydantic-settings>=2.6",
+    "jinja2>=3.1",
+]
+
+[project.scripts]
+devicehub-server = "app.main:run"
+devicehub-admin = "app.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]

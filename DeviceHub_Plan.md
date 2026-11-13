@@ -1242,6 +1242,7 @@ devicehub/
 │   ├── app/
 │   │   ├── main.py
 │   │   ├── config.py
+│   │   ├── cli.py               # devicehub-admin：設備與 Token 管理
 │   │   │
 │   │   ├── api/
 │   │   │   ├── devices.py
@@ -1297,11 +1298,12 @@ devicehub/
 │
 ├── agents/
 │   └── windows/
-│       ├── main.py
-│       ├── collector.py
-│       ├── reporter.py
-│       ├── power_events.py      # 休眠／恢復通知
-│       ├── config.py
+│       ├── devicehub_agent/
+│       │   ├── main.py
+│       │   ├── collector.py
+│       │   ├── reporter.py
+│       │   ├── power_events.py  # 休眠／恢復通知
+│       │   └── config.py
 │       ├── tests/
 │       └── requirements.txt
 │
@@ -1320,7 +1322,7 @@ devicehub/
 │   └── windows/                 # 工作排程器 XML、Agent 安裝腳本、powerctl.ps1
 │
 ├── scripts/
-│   ├── manage_tokens.py         # 發行／撤銷 Token
+│   ├── pi_check.sh              # Phase 0 環境檢查
 │   └── backup_db.sh
 │
 ├── docs/
@@ -1394,15 +1396,15 @@ Discord：
 
 工作項目：
 
--   [ ] 建立 Git Repository 與 Python 專案環境。
+-   [x] 建立 Git Repository 與 Python 專案環境。
 -   [ ] 建立 FastAPI 專案（綁定 localhost，經 `tailscale serve` 對外）。
--   [ ] 建立 SQLite 資料庫與 Alembic migration。
+-   [x] 建立 SQLite 資料庫與 Alembic migration。
 -   [ ] 建立 `devices`、`device_config`、`device_status`、`status_history`、`metrics`、`api_tokens`、`tasks` 資料模型。
 -   [ ] 建立使用者驗證（Tailscale 身分 header + 允許清單）。
--   [ ] 建立 Agent Token 發行／撤銷腳本與驗證。
--   [ ] 建立 `shared/` 協定 schema。
+-   [x] 建立 Agent Token 發行／撤銷腳本與驗證。
+-   [x] 建立 `shared/` 協定 schema。
 -   [ ] 建立設備註冊 API。
--   [ ] 建立 Agent 心跳 API（含版本資訊、任務拉取欄位）。
+-   [x] 建立 Agent 心跳 API（含版本資訊、任務拉取欄位）。
 -   [ ] 建立基本監控資料 API。
 -   [ ] 建立網路可達性檢查（Tailscale 狀態與 TCP 埠；移植 `power_bot` 的 `is_online()`）。
 -   [ ] 建立依狀態矩陣判斷的綜合狀態與狀態轉換紀錄。
@@ -1410,7 +1412,7 @@ Discord：
 -   [ ] 建立 Pi 本機監控服務。
 -   [ ] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
 -   [ ] 建立簡單 Web Dashboard（輪詢更新），顯示桌機與 Pi 狀態，提供喚醒按鈕。
--   [ ] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
+-   [x] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
 -   [ ] 建立原始資料保留清理排程。
 -   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量。
 -   [ ] 建立每日資料庫備份。

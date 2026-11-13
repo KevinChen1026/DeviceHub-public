@@ -1,0 +1,115 @@
+# DeviceHub
+
+個人跨設備管理平台：以 Raspberry Pi 5 為中央伺服器，透過 Tailscale 監控與操作家中及外出的設備。
+
+完整規劃見 [DeviceHub_Plan.md](DeviceHub_Plan.md)。
+
+## 目前進度
+
+Phase 1 的專案骨架：一條從頭到尾打通的最小流程。
+
+```
+Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶體狀態 ──每 60 秒──▶ SQLite
+                                           │
+                                           └──▶ Dashboard（每 15 秒輪詢）
+```
+
+尚未包含：部署到 Pi、Tailscale 身分驗證的實機驗證、狀態判斷矩陣、WOL、歷史資料、備份。
+
+## 專案結構
+
+| 路徑 | 內容 |
+| --- | --- |
+| `shared/` | 伺服器與 Agent 共用的協定（心跳格式、協定版本） |
+| `server/` | FastAPI 後端、Alembic migration、Dashboard、管理指令 |
+| `agents/windows/` | Windows Agent：蒐集 CPU／RAM 並定期回報 |
+| `power_bot/` | 目前使用中的 Discord 電源控制 Bot（Phase 3 才整合） |
+| `scripts/` | 環境檢查等輔助腳本 |
+
+三個 Python 套件由 [uv](https://docs.astral.sh/uv/) workspace 管理，共用一份 `uv.lock`。
+
+## 開發環境
+
+需求：[uv](https://docs.astral.sh/uv/)。Python 3.13 由 uv 自動安裝。
+
+```bash
+uv sync
+```
+
+### 在本機執行
+
+1. 建立設定檔。`DEVICEHUB_DEV_USER` 只用於本機開發，會略過使用者驗證：
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   在 `.env` 中設定 `DEVICEHUB_DEV_USER=dev@localhost`。
+
+2. 註冊設備並發行 Agent Token（Token 只顯示一次）：
+
+   ```bash
+   uv run devicehub-admin add-device MY-LAPTOP --type laptop
+   ```
+
+   ```bash
+   uv run devicehub-admin issue-token MY-LAPTOP
+   ```
+
+3. 設定 Agent：
+
+   ```bash
+   cp agents/windows/.env.example agents/windows/.env
+   ```
+
+   把上一步的 Token 填入 `agents/windows/.env` 的 `DEVICEHUB_AGENT_TOKEN`。
+
+4. 啟動伺服器，然後在另一個終端機啟動 Agent：
+
+   ```bash
+   uv run devicehub-server
+   ```
+
+   ```bash
+   uv run devicehub-agent
+   ```
+
+5. 開啟 <http://127.0.0.1:8000/>。
+
+### 管理指令
+
+```bash
+uv run devicehub-admin list
+```
+
+```bash
+uv run devicehub-admin revoke-token dh_AbCdEfG
+```
+
+資料庫 schema 由 Alembic 管理，伺服器與管理指令啟動時會自動升級到最新版本。
+
+### 測試與程式碼檢查
+
+```bash
+uv run pytest
+```
+
+```bash
+uv run ruff check .
+```
+
+```bash
+uv run ruff format .
+```
+
+## 安全設計
+
+- **使用者驗證**：正式環境中 FastAPI 只綁定 `127.0.0.1`，對外由 `tailscale serve` 提供 HTTPS，並以它附加的 `Tailscale-User-Login` header 比對 `DEVICEHUB_ALLOWED_USERS`。允許清單為空時拒絕所有人。
+- **`DEVICEHUB_DEV_USER` 絕對不可在 Pi 上設定**：設定後，沒有 Tailscale 身分的請求會被視為該使用者。綁定位址不是 loopback 時，伺服器會拒絕啟動。
+- **Agent 驗證**：每個 Agent 一組 Token，資料庫只存 SHA-256 雜湊。伺服器以 Token 決定設備身分，不採信 payload 內容，Agent 無法冒用其他設備。
+- **Agent 不開放任何監聽埠**，只主動連線到伺服器。
+- `.env`、資料庫檔案與 `scripts/pi_check.txt` 不進版本控制。
+
+## 儲存寫入策略
+
+心跳只更新記憶體中的狀態，每 60 秒把所有設備合併成一次交易寫入 SQLite（WAL、`synchronous=NORMAL`），以降低 microSD 的寫入量。伺服器重啟最多遺失最近 60 秒的狀態，CPU／RAM 數值會在下一次心跳恢復。詳見規劃書 4.4。
