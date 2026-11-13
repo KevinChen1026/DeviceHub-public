@@ -162,9 +162,20 @@ Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
 # ------------------------------------------------------------------
 
 Write-Step "Preparing $InstallRoot"
-New-Item -ItemType Directory -Force -Path $InstallRoot, $AgentDir, $LogDir | Out-Null
+New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+# Explicit ACL on the root only. Do not combine (OI)(CI) grants with /T: applied
+# to existing files that leaves them with an empty access list (nobody can open them).
 Invoke-Native icacls.exe @($InstallRoot, '/inheritance:r', '/grant:r',
-    "${SidSystem}:(OI)(CI)F", "${SidAdmins}:(OI)(CI)F", "${SidUsers}:(OI)(CI)RX", '/T', '/C', '/Q')
+    "${SidSystem}:(OI)(CI)F", "${SidAdmins}:(OI)(CI)F", "${SidUsers}:(OI)(CI)RX", '/Q')
+New-Item -ItemType Directory -Force -Path $AgentDir, $LogDir | Out-Null
+# Make everything already under the program folders inherit from the root again
+# (also repairs installs made by earlier versions of this script). agent.env is
+# left alone: it keeps its own SYSTEM/Administrators-only ACL.
+foreach ($dir in @($PythonDir, $AgentDir, $LogDir)) {
+    if (Test-Path -LiteralPath $dir) {
+        Invoke-Native icacls.exe @($dir, '/reset', '/T', '/C', '/Q')
+    }
+}
 
 # ------------------------------------------------------------------
 # Python and the agent's virtual environment
