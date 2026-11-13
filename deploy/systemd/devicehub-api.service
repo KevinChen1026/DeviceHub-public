@@ -1,0 +1,21 @@
+[Unit]
+Description=DeviceHub API server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kevin
+WorkingDirectory=/home/kevin/devicehub
+# Binds to 127.0.0.1 only; `tailscale serve` is the only way in from the tailnet.
+ExecStart=/home/kevin/devicehub/.venv/bin/devicehub-server
+# SIGTERM lets the server flush in-memory device state to SQLite before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

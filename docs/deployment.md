@@ -1,0 +1,165 @@
+# 部署到 Raspberry Pi 5
+
+適用環境：Raspberry Pi OS（Debian 13）、Python 3.13、使用者 `kevin`、安裝位置 `/home/kevin/devicehub`。
+如果使用者名稱或路徑不同，請同步修改 `deploy/systemd/devicehub-api.service`。
+
+現有的 `discord-power.service`（power_bot）不受影響，兩者各自獨立運作。
+
+## 0. 事前準備（只需做一次）
+
+1. 在 Tailscale 管理後台的 **DNS** 頁面啟用 **HTTPS Certificates**（MagicDNS 也必須是啟用狀態）。
+   啟用後，機器名稱會出現在公開的憑證透明度日誌中。
+2. 在 Pi 上確認憑證網域已經出現：
+
+   ```bash
+   tailscale status --json | grep -A2 CertDomains
+   ```
+
+## 1. 安裝 uv
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+重新登入，或執行 `source ~/.local/bin/env`，讓 `uv` 指令生效。
+
+## 2. 取得程式碼
+
+儲存庫是私人的，Pi 需要一把唯讀的 Deploy Key。
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/devicehub_deploy -N "" -C "devicehub-deploy@kevin-pi"
+```
+
+```bash
+cat ~/.ssh/devicehub_deploy.pub
+```
+
+把輸出的公鑰加到 GitHub 儲存庫的 **Settings → Deploy keys**，不要勾選 Allow write access。
+
+讓 git 對這個儲存庫使用這把金鑰，然後 clone：
+
+```bash
+GIT_SSH_COMMAND="ssh -i ~/.ssh/devicehub_deploy -o IdentitiesOnly=yes" git clone git@github.com:KevinChen1026/DeviceHub.git ~/devicehub
+```
+
+```bash
+git -C ~/devicehub config core.sshCommand "ssh -i ~/.ssh/devicehub_deploy -o IdentitiesOnly=yes"
+```
+
+## 3. 安裝相依套件
+
+只安裝伺服器需要的套件，並要求與 `uv.lock` 完全一致：
+
+```bash
+cd ~/devicehub && uv sync --package devicehub-server --locked
+```
+
+## 4. 設定
+
+```bash
+cd ~/devicehub && cp .env.example .env && chmod 600 .env
+```
+
+編輯 `.env`：
+
+- `DEVICEHUB_ALLOWED_USERS`：填入你的 Tailscale 登入帳號（見下方「找出登入帳號」）。
+- `DEVICEHUB_DEV_USER`：**保持空白**。在 Pi 上設定它等於關閉使用者驗證。
+- `DEVICEHUB_HOST`：保持 `127.0.0.1`。
+
+### 找出登入帳號
+
+```bash
+tailscale whois --json $(tailscale ip -4) | grep LoginName
+```
+
+如果填錯，Dashboard 會回應 403，而伺服器 log 會印出實際收到的帳號：
+
+```bash
+journalctl -u devicehub-api -n 20 | grep ALLOWED_USERS
+```
+
+## 5. 安裝 systemd 服務
+
+```bash
+sudo cp ~/devicehub/deploy/systemd/devicehub-api.service /etc/systemd/system/
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now devicehub-api
+```
+
+確認服務正常（資料庫會在第一次啟動時自動建立）：
+
+```bash
+systemctl status devicehub-api --no-pager
+```
+
+```bash
+curl -s http://127.0.0.1:8000/health
+```
+
+## 6. 透過 Tailscale 提供 HTTPS
+
+```bash
+sudo tailscale serve --bg 8000
+```
+
+```bash
+tailscale serve status
+```
+
+`--bg` 的設定在重開機後仍然有效。之後從 tailnet 內的任何設備開啟
+`https://kevin-pi.<tailnet>.ts.net/` 即可看到 Dashboard。
+
+不要使用 `tailscale funnel`：那會把服務公開到網際網路。
+
+## 7. 註冊設備與發行 Token
+
+```bash
+cd ~/devicehub && .venv/bin/devicehub-admin add-device KEVIN-LAPTOP --type laptop
+```
+
+```bash
+cd ~/devicehub && .venv/bin/devicehub-admin issue-token KEVIN-LAPTOP
+```
+
+Token 只顯示一次。在該設備的 `agents/windows/.env` 中設定：
+
+```
+DEVICEHUB_AGENT_SERVER_URL=https://kevin-pi.<tailnet>.ts.net
+DEVICEHUB_AGENT_TOKEN=<剛才發行的 Token>
+DEVICEHUB_AGENT_INTERVAL_S=15
+```
+
+然後在該設備上啟動 Agent：
+
+```bash
+uv run devicehub-agent
+```
+
+本機開發時發行的 Token 存在筆電自己的資料庫裡，在 Pi 上無效，必須在 Pi 上重新發行。
+
+## 更新版本
+
+```bash
+cd ~/devicehub && git pull && uv sync --package devicehub-server --locked && sudo systemctl restart devicehub-api
+```
+
+資料庫 schema 會在服務啟動時自動升級。
+
+## 疑難排解
+
+| 症狀 | 檢查 |
+| --- | --- |
+| 服務無法啟動 | `journalctl -u devicehub-api -n 50 --no-pager` |
+| 啟動時出現 `DEVICEHUB_DEV_USER is set while DEVICEHUB_HOST is not a loopback address` | 清空 `.env` 的 `DEVICEHUB_DEV_USER` |
+| 瀏覽器顯示 401 | 請求沒有經過 `tailscale serve`（例如直接連 8000 埠） |
+| 瀏覽器顯示 403 | 登入帳號不在 `DEVICEHUB_ALLOWED_USERS`，見「找出登入帳號」 |
+| Agent 顯示 `server rejected the agent token` | Token 不是在 Pi 上發行的，或已被撤銷 |
+| 憑證錯誤 | Tailscale 後台尚未啟用 HTTPS Certificates |
+
+## 已知限制
+
+- 能登入 Pi 的本機使用者可以直接連 `127.0.0.1:8000` 並自行加上身分 header。Pi 只有單一使用者時不成問題。
+- 尚未設定資料庫備份與資料保留清理（Phase 1 後續項目）。
