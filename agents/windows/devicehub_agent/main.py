@@ -68,6 +68,10 @@ def setup_logging(log_file: str | None) -> None:
             )
         )
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=handlers, force=True)
+    # httpx logs every request at INFO: one line per heartbeat (~5,700 a day) would
+    # push useful history out of the rotated log. Failures are logged by run().
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def main(argv: list[str] | None = None) -> int:

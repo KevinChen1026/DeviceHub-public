@@ -62,6 +62,13 @@ def test_missing_explicit_env_file_fails_and_is_logged(tmp_path, restore_logging
     assert "settings file not found" in log_file.read_text(encoding="utf-8")
 
 
+def test_per_request_http_logging_is_silenced(restore_logging):
+    agent_main.setup_logging(None)
+
+    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    assert logging.getLogger("devicehub_agent").isEnabledFor(logging.INFO)
+
+
 def test_missing_token_fails(tmp_path, monkeypatch, restore_logging):
     monkeypatch.delenv("DEVICEHUB_AGENT_TOKEN", raising=False)
     env_file = tmp_path / "agent.env"
