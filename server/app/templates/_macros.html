@@ -2,9 +2,13 @@
 {%- from "_icons.html" import icon -%}
 
 {#- Title block plus the "last updated / refresh / who am I" tools. -#}
-{%- macro page_head(title, user, live=false, summary="") -%}
+{#- `parent`: a Page to show as a breadcrumb above the title. -#}
+{%- macro page_head(title, user, live=false, summary="", parent=none) -%}
 <header class="page-head">
   <div class="page-title">
+    {% if parent -%}
+    <nav class="crumb" aria-label="位置"><a href="{{ parent.path }}">{{ parent.title }}</a><span aria-hidden="true">/</span></nav>
+    {%- endif %}
     <h1>{{ title }}</h1>
     {% if live -%}
     <p id="summary">載入中…</p>

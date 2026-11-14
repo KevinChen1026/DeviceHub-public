@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_head, connection_banner %}
+
+{% block content %}
+{{ page_head(page.title, user, live=true, parent=parent) }}
+{{ connection_banner() }}
+
+<div class="detail" id="detail" data-device-id="{{ device_id }}" hidden>
+  <section class="status-grid" id="status-grid" aria-label="狀態分解"></section>
+
+  <div class="detail-columns">
+    <div class="detail-main">
+      <section class="stat-row" id="stats" aria-label="目前數值"></section>
+
+      <section class="card" aria-labelledby="chart-title">
+        <div class="section-head">
+          <h2 id="chart-title">近 24 小時</h2>
+          <div class="segmented" id="ranges" role="group" aria-label="時間範圍">
+            <button type="button" data-range="1h">1h</button>
+            <button type="button" data-range="24h" aria-pressed="true">24h</button>
+            <button type="button" data-range="7d">7d</button>
+            <button type="button" data-range="30d">30d</button>
+          </div>
+        </div>
+        <div id="legend"></div>
+        <div id="chart" class="chart-slot"></div>
+        <p class="section-note" id="chart-note"></p>
+      </section>
+
+      <section class="card" aria-labelledby="history-title">
+        <div class="section-head"><h2 id="history-title">狀態紀錄</h2></div>
+        <div class="table-wrap">
+          <table class="history-table"><tbody id="history"></tbody></table>
+        </div>
+        <p class="section-note" id="history-empty" hidden>還沒有狀態變化。</p>
+      </section>
+    </div>
+
+    <aside class="detail-side">
+      <section class="card" aria-labelledby="disks-title">
+        <h2 id="disks-title">磁碟</h2>
+        <div class="meters" id="disks"></div>
+      </section>
+
+      <section class="card" aria-labelledby="rdp-title" id="rdp-card">
+        <h2 id="rdp-title">遠端桌面</h2>
+        <div class="copy-field">
+          <span class="num" id="rdp-address">—</span>
+          <button type="button" class="button" id="rdp-copy">複製</button>
+        </div>
+        <p class="section-note" id="rdp-note"></p>
+      </section>
+
+      <section class="card" aria-labelledby="info-title">
+        <h2 id="info-title">設備資訊</h2>
+        <dl class="info-list" id="info"></dl>
+      </section>
+    </aside>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', path='js/device.js') }}"></script>
+{% endblock %}

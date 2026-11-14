@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.web import PAGES
-from conftest import make_settings
+from conftest import Admin, make_settings
 
 PATHS = [page.path for page in PAGES]
 
@@ -36,7 +36,9 @@ def test_placeholder_page_says_what_it_is_waiting_for(client):
     assert page.pending in client.get(page.path).text
 
 
-@pytest.mark.parametrize("script", ["core.js", "overview.js", "devices.js"])
+@pytest.mark.parametrize(
+    "script", ["core.js", "overview.js", "devices.js", "device.js", "chart.js"]
+)
 def test_page_scripts_are_served(client, script):
     response = client.get(f"/static/js/{script}")
     assert response.status_code == 200
@@ -59,3 +61,34 @@ def test_static_files_are_revalidated_after_an_update(client, path):
     again = client.get(f"/static/{path}", headers={"If-None-Match": response.headers["etag"]})
     assert again.status_code == 304
     assert again.headers["cache-control"] == "no-cache"
+
+
+def test_device_page_sits_under_devices(client, admin):
+    device_id = admin.add_device("DESKTOP", "desktop")
+    response = client.get(f"/devices/{device_id}")
+    assert response.status_code == 200
+    html = response.text
+    assert "<title>DESKTOP · DeviceHub</title>" in html
+    assert "<h1>DESKTOP</h1>" in html
+    assert f'data-device-id="{device_id}"' in html
+    # Breadcrumb back to the list, and the sidebar marks 設備 as current.
+    assert '<a href="/devices">設備</a>' in html
+    assert re.findall(r'href="([^"]+)"\s+aria-current="page"', html) == ["/devices"]
+
+
+def test_device_name_is_escaped(client, admin):
+    device_id = admin.add_device("<i>PC</i>", "desktop")
+    html = client.get(f"/devices/{device_id}").text
+    assert "<i>PC</i>" not in html
+    assert "&lt;i&gt;PC&lt;/i&gt;" in html
+
+
+def test_unknown_device_page_is_404(client):
+    assert client.get("/devices/999").status_code == 404
+
+
+def test_device_page_requires_a_user(tmp_path):
+    settings = make_settings(tmp_path, dev_user="", allowed_users="owner@example.com")
+    with TestClient(create_app(settings)) as prod_client:
+        device_id = Admin(prod_client).add_device("DESKTOP", "desktop")
+        assert prod_client.get(f"/devices/{device_id}").status_code == 401

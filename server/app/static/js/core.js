@@ -13,7 +13,7 @@ export const AGENT_LABEL = { ok: "正常", timeout: "逾時", unknown: "尚未�
 export const NETWORK_LABEL = { ok: "可連線", fail: "連不上", unknown: "檢查中" };
 
 // Why a device is not simply online. Keys are the reasons in app/core/status.py.
-const REASON_TEXT = {
+export const REASON_TEXT = {
   agent_silent: "連得到設備，但 Agent 沒有回報",
   probe_failed: "Agent 有回報，但探測埠連不上",
   unreachable: "連不上設備",
@@ -100,11 +100,16 @@ export function summarize(devices) {
 }
 
 /**
- * Poll the device list and call `render(devices)` after every successful fetch.
+ * Poll the API and call `render` after every successful fetch.
  * On failure the last render stays on screen and its ages keep counting, so
  * staleness is visible instead of being replaced by an empty page.
+ *
+ * By default this polls the device list, fills the page summary from it and
+ * calls `render(devices)`. With `url` set to another endpoint, `render` gets
+ * the whole response body and owns the summary line itself.
  */
-export function startPolling(render) {
+export function startPolling(render, { url = "/api/devices" } = {}) {
+  const isList = url === "/api/devices";
   const summary = document.getElementById("summary");
   const updated = document.getElementById("updated");
   const refresh = document.getElementById("refresh");
@@ -136,12 +141,16 @@ export function startPolling(render) {
     inFlight = true;
     refresh.disabled = true;
     try {
-      const response = await fetch("/api/devices", { headers: { Accept: "application/json" } });
+      const response = await fetch(url, { headers: { Accept: "application/json" } });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const { devices } = await response.json();
+      const body = await response.json();
       fetchedAt = Date.now();
-      summary.replaceChildren(...summarize(devices));
-      render(devices);
+      if (isList) {
+        summary.replaceChildren(...summarize(body.devices));
+        render(body.devices);
+      } else {
+        render(body);
+      }
       updated.textContent = new Date().toLocaleTimeString("zh-TW", { hour12: false });
       setConnection(true);
     } catch (error) {

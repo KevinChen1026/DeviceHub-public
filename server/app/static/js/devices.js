@@ -16,8 +16,9 @@ const table = document.getElementById("device-table");
 const empty = document.getElementById("empty");
 
 function row(device) {
-  const name = el("td", {}, device.name);
-  if (device.hostname && device.hostname !== device.name) name.title = device.hostname;
+  const link = el("a", { href: `/devices/${device.id}` }, device.name);
+  if (device.hostname && device.hostname !== device.name) link.title = device.hostname;
+  const name = el("td", {}, link);
 
   const ram = ramPercent(device);
   const ramText =

@@ -1,0 +1,403 @@
+// Device detail page (plan 12.3): where the status comes from, current
+// readings, history chart, status changes, disks and connection details.
+
+import { legend, lineChart, statusSpans } from "./chart.js";
+import {
+  AGENT_LABEL,
+  REASON_TEXT,
+  STATUS_LABEL,
+  TYPE_LABEL,
+  ageLabel,
+  el,
+  formatGb,
+  formatRate,
+  ramPercent,
+  startPolling,
+  statusPill,
+  statusReason,
+} from "./core.js";
+
+// History, chart and disks change slowly; the live part polls every 5 s.
+const SLOW_MS = 60_000;
+
+const root = document.getElementById("detail");
+const deviceId = root.dataset.deviceId;
+const api = `/api/devices/${deviceId}`;
+
+const RANGE_TITLE = { "1h": "近 1 小時", "24h": "近 24 小時", "7d": "近 7 天", "30d": "近 30 天" };
+// Long ranges average many readings per point, so they also show the spread.
+const BANDED = new Set(["7d", "30d"]);
+
+const SINCE_LABEL = { online: "上線於", partial: "異常自", offline: "離線於" };
+
+const NETWORK_VALUE = { ok: "成功", fail: "失敗", unknown: "檢查中" };
+
+let range = "24h";
+let device = null;
+
+// ---------- formatting ----------
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+
+function clock(iso, seconds = false) {
+  const d = new Date(iso);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return seconds ? `${hm}:${pad(d.getSeconds())}` : hm;
+}
+
+/** "今天 21:42", "昨天 08:10" or "11/12 08:10". */
+function dayClock(iso) {
+  const d = new Date(iso);
+  const today = new Date();
+  const days = Math.round(
+    (new Date(today.getFullYear(), today.getMonth(), today.getDate()) -
+      new Date(d.getFullYear(), d.getMonth(), d.getDate())) /
+      86400e3,
+  );
+  const prefix = days === 0 ? "今天" : days === 1 ? "昨天" : `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${prefix} ${clock(iso)}`;
+}
+
+function secondsSince(iso) {
+  return iso ? Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000) : null;
+}
+
+/** Bytes as "684 GB" or "1.8 TB" (binary units, like Windows Explorer). */
+function formatSize(bytes) {
+  const gb = bytes / 1024 ** 3;
+  if (gb >= 1000) return `${(gb / 1024).toFixed(1)} TB`;
+  return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1)} GB`;
+}
+
+function percentText(value) {
+  return value === null || value === undefined ? "—" : `${Math.round(value)}%`;
+}
+
+// ---------- status breakdown ----------
+
+/** One cell: what was checked, its verdict, and the evidence under it. */
+function cell(title, verdict, tone, ...details) {
+  return el(
+    "div",
+    { className: "status-cell" },
+    el("div", { className: "status-cell-title" }, title),
+    el("div", { className: `status-cell-value ${tone}` }, verdict),
+    ...details.filter(Boolean).map((detail) => el("div", { className: "status-cell-detail" }, ...[detail].flat())),
+  );
+}
+
+function networkCell(d) {
+  if (!d.probe_target) {
+    return cell("網路可達性", "未設定", "", "沒有探測目標，只依 Agent 心跳判斷");
+  }
+  const tone = d.network_status === "ok" ? "ok" : d.network_status === "fail" ? "bad" : "";
+  const probed = d.last_probe_at
+    ? ["TCP ", el("span", { className: "num" }, d.probe_target), " · ", ageLabel(secondsSince(d.last_probe_at))]
+    : ["TCP ", el("span", { className: "num" }, d.probe_target), " · 尚未探測"];
+  const failures =
+    d.consecutive_failures > 0
+      ? ["連續失敗 ", el("span", { className: "num" }, `${d.consecutive_failures} / ${d.offline_after_failures}`)]
+      : null;
+  return cell("網路可達性", NETWORK_VALUE[d.network_status] ?? "—", tone, probed, failures);
+}
+
+function agentCell(d) {
+  if (!d.expects_agent) return cell("Agent 心跳", "不使用", "", "這類設備不安裝 Agent");
+  const tone = d.agent_status === "ok" ? "ok" : d.agent_status === "timeout" ? "bad" : "";
+  const seen =
+    d.seconds_since_seen === null
+      ? "尚未收到任何心跳"
+      : ["最後 ", ageLabel(d.seconds_since_seen)];
+  let version = null;
+  if (d.agent_version) {
+    version = [
+      el("span", { className: "num" }, `v${d.agent_version}`),
+      " / 協定 ",
+      el("span", { className: "num" }, String(d.protocol_version ?? "—")),
+    ];
+    if (d.agent_needs_update) version.push(el("span", { className: "tag" }, "需要更新"));
+  }
+  return cell("Agent 心跳", AGENT_LABEL[d.agent_status], tone, seen, version);
+}
+
+function powerCell(d) {
+  // Power control (plan 6.2) is not wired into the server yet.
+  const how = d.power_control === "ssh" ? "設定為 SSH 電源通道，電源控制上線後開放" : "未設定電源控制";
+  return cell("電源通道", "尚未接上", "", how, d.wol_enabled ? "Wake-on-LAN 已啟用" : null);
+}
+
+function overallCell(d) {
+  const tone = { online: "ok", partial: "warn", offline: "", unknown: "" }[d.status] ?? "";
+  const why = statusReason(d) ?? "所有檢查正常";
+  let when = null;
+  if (d.status === "online" && d.status_since) when = `自 ${dayClock(d.status_since)}`;
+  else if (d.status !== "online" && d.last_success_at)
+    when = ["最後正常 ", el("span", { className: "num" }, dayClock(d.last_success_at))];
+  return cell("綜合判斷", STATUS_LABEL[d.status] ?? d.status, tone, why, when);
+}
+
+// ---------- current readings ----------
+
+function stat(label, value, sub) {
+  return el(
+    "div",
+    { className: "stat" },
+    el("div", { className: "stat-label" }, label),
+    el("div", { className: Array.isArray(value) ? "stat-value num is-pair" : "stat-value num" }, ...[value].flat()),
+    sub ? el("div", { className: "stat-sub" }, ...[sub].flat()) : null,
+  );
+}
+
+function renderStats(d) {
+  const stats = document.getElementById("stats");
+  if (!d.expects_agent) {
+    stats.hidden = true;
+    return;
+  }
+  stats.hidden = false;
+  // Readings from an agent that stopped reporting are stale: not shown as current.
+  const live = d.agent_status === "ok";
+  const ram = live ? ramPercent(d) : null;
+  const stale = live ? null : "Agent 沒有回報，沒有目前數值";
+  stats.replaceChildren(
+    stat("CPU", percentText(live ? d.cpu_percent : null), stale),
+    stat(
+      "記憶體",
+      percentText(ram),
+      ram === null ? stale : el("span", { className: "num" }, `${formatGb(d.ram_used_bytes)} / ${formatGb(d.ram_total_bytes)} GB`),
+    ),
+    stat(
+      "網路",
+      live
+        ? [
+            el("span", {}, el("span", { className: "faint" }, "↓"), formatRate(d.net_rx_bps)),
+            el("span", {}, el("span", { className: "faint" }, "↑"), formatRate(d.net_tx_bps)),
+          ]
+        : "—",
+      stale,
+    ),
+  );
+}
+
+// ---------- side cards ----------
+
+function renderRdp(d) {
+  const address = document.getElementById("rdp-address");
+  const copy = document.getElementById("rdp-copy");
+  const note = document.getElementById("rdp-note");
+  address.textContent = d.rdp_address ?? "未設定";
+  address.classList.toggle("faint", !d.rdp_address);
+  copy.hidden = !d.rdp_address;
+  if (!d.rdp_address) {
+    note.textContent = "這台設備沒有設定 RDP 埠。";
+  } else {
+    const check = d.probe_target ? `可達性以 TCP ${d.probe_target.split(":").pop()} 判斷` : "這裡不檢查 RDP 是否可連";
+    note.replaceChildren("以 ", el("span", { className: "num" }, "mstsc"), ` 連線。RDP 埠只用於顯示，${check}。`);
+  }
+}
+
+function renderInfo(d) {
+  const rows = [
+    ["主機名稱", d.hostname],
+    ["類型", TYPE_LABEL[d.device_type] ?? d.device_type],
+    ["作業系統", [d.os_name, d.os_version].filter(Boolean).join(" ") || null],
+    ["區網 IP", d.lan_ip],
+    ["Tailscale", d.tailscale_address],
+    ["MAC（WOL）", d.mac_address],
+    ["可達性檢查", d.probe_target ? `TCP ${d.probe_target}` : null],
+  ];
+  document.getElementById("info").replaceChildren(
+    ...rows.flatMap(([label, value]) => [
+      el("dt", {}, label),
+      el("dd", { className: value ? "num" : "faint" }, value ?? "未設定"),
+    ]),
+  );
+}
+
+function renderDisks(body) {
+  const box = document.getElementById("disks");
+  if (!body.disks) {
+    box.replaceChildren(el("p", { className: "section-note" }, device?.expects_agent ? "Agent 尚未回報磁碟。" : "沒有磁碟資料。"));
+    return;
+  }
+  box.replaceChildren(
+    ...body.disks.map((disk) => {
+      const percent = (disk.used_bytes / disk.total_bytes) * 100;
+      const fill = el("div", { className: "meter-fill" });
+      fill.style.width = `${Math.min(100, percent)}%`;
+      return el(
+        "div",
+        { className: "disk" },
+        el(
+          "div",
+          { className: "disk-head" },
+          el("span", { className: "num" }, disk.mount),
+          el("span", { className: "num muted" }, `${formatSize(disk.used_bytes)} / ${formatSize(disk.total_bytes)} · ${Math.round(percent)}%`),
+        ),
+        el("div", { className: "meter-track" }, fill),
+      );
+    }),
+  );
+  if (body.collected_at) {
+    box.append(el("p", { className: "section-note" }, "回報於 ", el("span", { className: "num" }, dayClock(body.collected_at))));
+  }
+}
+
+// ---------- history and chart ----------
+
+function changeLabel(change) {
+  return el(
+    "span",
+    {},
+    STATUS_LABEL[change.from_status] ?? change.from_status,
+    " → ",
+    el("span", { className: `status-text ${change.to_status}` }, STATUS_LABEL[change.to_status] ?? change.to_status),
+  );
+}
+
+function renderHistory(changes) {
+  const recent = changes.slice(0, 10);
+  document.getElementById("history-empty").hidden = recent.length > 0;
+  document.getElementById("history").replaceChildren(
+    ...recent.map((change) =>
+      el(
+        "tr",
+        {},
+        el("td", { className: "num muted" }, dayClock(change.changed_at)),
+        el("td", {}, changeLabel(change)),
+        el("td", { className: "muted" }, change.to_status === "online" ? "恢復正常" : (REASON_TEXT[change.reason] ?? "")),
+      ),
+    ),
+  );
+}
+
+function renderChart(cpu, ram, changes) {
+  const start = cpu.start;
+  const end = cpu.end;
+  const shaded = statusSpans(changes, start, end, ["offline"]);
+  const span = new Date(end) - new Date(start);
+
+  document.getElementById("chart-title").textContent = RANGE_TITLE[range];
+  document.getElementById("legend").replaceChildren(
+    legend([
+      { label: "CPU", color: "var(--chart-cpu)" },
+      { label: "RAM", color: "var(--chart-ram)" },
+      { label: "離線", shaded: true },
+    ]),
+  );
+
+  const hasData = cpu.points.some((p) => p.avg !== null) || ram.points.some((p) => p.avg !== null);
+  const slot = document.getElementById("chart");
+  slot.replaceChildren(
+    lineChart({
+      start,
+      end,
+      bucketS: cpu.bucket_s,
+      yMax: 100,
+      format: (v) => `${Math.round(v)}%`,
+      shaded,
+      label: `${RANGE_TITLE[range]} CPU 與 RAM 使用率`,
+      series: [
+        { label: "CPU", color: "var(--chart-cpu)", points: cpu.points, band: BANDED.has(range) },
+        { label: "RAM", color: "var(--chart-ram)", points: ram.points },
+      ],
+    }),
+  );
+
+  const note = document.getElementById("chart-note");
+  if (!hasData) {
+    note.textContent = "這段時間沒有收到指標。";
+    return;
+  }
+  const parts = ["沒有資料的時段留白，不畫成 0。"];
+  if (shaded.length) {
+    const at = (t) => {
+      const iso = new Date(t).toISOString();
+      return span <= 86400e3 ? clock(iso) : dayClock(iso);
+    };
+    const listed = shaded.slice(-3).map((s) => `${at(s.from)}–${at(s.to)}`);
+    parts.push(`離線：${listed.join("、")}${shaded.length > 3 ? " 等" : ""}。`);
+  }
+  note.textContent = parts.join("");
+}
+
+async function getJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+let slowToken = 0;
+
+/** Chart, status history and disks. Older responses lose to newer ones. */
+async function loadSlow() {
+  const token = ++slowToken;
+  try {
+    const [cpu, ram, history, disks] = await Promise.all([
+      getJson(`${api}/metrics?metric=cpu&range=${range}`),
+      getJson(`${api}/metrics?metric=ram&range=${range}`),
+      getJson(`${api}/status-history?limit=500`),
+      getJson(`${api}/disks`),
+    ]);
+    if (token !== slowToken) return;
+    renderChart(cpu, ram, history.changes);
+    renderHistory(history.changes);
+    renderDisks(disks);
+  } catch {
+    // The live poll shows the connection banner; keep what is on screen.
+  }
+}
+
+// ---------- wiring ----------
+
+function render(d) {
+  device = d;
+  root.hidden = false;
+
+  const os = [d.os_name, d.os_version].filter(Boolean).join(" ");
+  const summary = document.getElementById("summary");
+  const parts = [statusPill(d.status), el("span", {}, [os, TYPE_LABEL[d.device_type] ?? d.device_type].filter(Boolean).join(" · "))];
+  if (d.status_since && SINCE_LABEL[d.status]) {
+    parts.push(el("span", {}, `· ${SINCE_LABEL[d.status]} `, el("span", { className: "num" }, dayClock(d.status_since))));
+  }
+  summary.className = "detail-summary";
+  summary.replaceChildren(...parts);
+
+  document.getElementById("status-grid").replaceChildren(networkCell(d), agentCell(d), powerCell(d), overallCell(d));
+  renderStats(d);
+  renderRdp(d);
+  renderInfo(d);
+}
+
+for (const button of document.querySelectorAll("#ranges button")) {
+  button.addEventListener("click", () => {
+    range = button.dataset.range;
+    for (const other of document.querySelectorAll("#ranges button")) {
+      other.setAttribute("aria-pressed", String(other === button));
+    }
+    loadSlow();
+  });
+}
+
+document.getElementById("rdp-copy").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText(device.rdp_address);
+    button.textContent = "已複製";
+  } catch {
+    // No clipboard access (plain http): select the text so it can be copied by hand.
+    window.getSelection().selectAllChildren(document.getElementById("rdp-address"));
+    button.textContent = "請手動複製";
+  }
+  setTimeout(() => {
+    button.textContent = "複製";
+  }, 2000);
+});
+
+document.getElementById("refresh").addEventListener("click", loadSlow);
+
+startPolling(render, { url: api });
+loadSlow();
+setInterval(loadSlow, SLOW_MS);
