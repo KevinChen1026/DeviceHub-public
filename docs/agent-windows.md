@@ -3,12 +3,30 @@
 安裝後，Agent 會在 **Windows 開機時以 SYSTEM 身分啟動**，不需要任何人登入。
 這讓桌機被 WOL 喚醒、停在登入畫面時，Dashboard 也能收到心跳。
 
+目標電腦不需要 Python、uv 或這個 repo：安裝程式已經包含所有東西。
+需求：Windows 10 / 11，64 位元。
+
+## 前置條件
+
+**Tailscale 開啟 Run unattended**（每台只需做一次）：系統匣的 Tailscale 圖示 → **Preferences** → 勾選 **Run unattended**。
+沒有開啟的話，沒人登入時 Tailscale 不會連線，Agent 就連不到 Pi。
+
+## 安裝
+
+1. 在 Dashboard 的 **設定** 頁新增這台設備（選好網路位置：家中／外地），按「發行 Agent Token」。
+2. 頁面會顯示 **下載安裝程式**、伺服器網址和 Token。在要安裝的電腦上下載並執行
+   `DeviceHub-Agent-Setup-<版本>.exe`，按「是」允許以系統管理員執行。
+   第一次執行時 Windows 可能顯示「Windows 已保護您的電腦」（安裝程式沒有程式碼簽章）：
+   按「其他資訊 → 仍要執行」。
+3. 在安裝程式貼上網址和 Token，按「確認」。安裝程式會先向伺服器確認，並顯示 Token 屬於哪台設備；
+   有錯會直接在畫面上說明，不會開始安裝。
+4. 「確認」→「安裝」。完成畫面會顯示伺服器收到第一次心跳的時間。
+
 ## 安裝後的檔案位置
 
 | 路徑 | 內容 |
 | --- | --- |
-| `C:\ProgramData\DeviceHub\python\` | Agent 專用的 Python 3.13（與你帳號底下的 uv 分開） |
-| `C:\ProgramData\DeviceHub\agent\.venv\` | Agent 和相依套件，版本依 `uv.lock` |
+| `C:\Program Files\DeviceHub Agent\` | 程式：`devicehub-agent.exe`（已包含 Python）、安裝／解除安裝程式 |
 | `C:\ProgramData\DeviceHub\agent.env` | 伺服器網址與 Token，只有 SYSTEM 和 Administrators 能讀 |
 | `C:\ProgramData\DeviceHub\logs\agent.log` | 日誌，超過 1 MB 輪替，保留 5 份 |
 
@@ -18,94 +36,68 @@
 - 另外每 5 分鐘觸發一次，作為看門狗：Agent 正在執行時不會重複啟動，Agent 結束了就會重新啟動。
 - 使用電池時也會執行，沒有執行時間上限。
 
-整個 `C:\ProgramData\DeviceHub\` 只有 SYSTEM 和 Administrators 能寫入。
-（ProgramData 預設允許一般使用者在子資料夾建立檔案，若不鎖住，任何人都能放一個檔案讓 SYSTEM 執行。）
-
-## 前置條件
-
-1. **Tailscale 開啟 Run unattended**（每台只需做一次）
-
-   系統匣的 Tailscale 圖示 → **Preferences** → 勾選 **Run unattended**。
-
-   沒有開啟的話，沒人登入時 Tailscale 不會連線，Agent 就連不到 Pi。
-
-2. **已安裝 uv 與這個 repo**
-
-   ```bash
-   git clone https://github.com/KevinChen1026/DeviceHub.git
-   ```
-
-3. **在 DeviceHub 的「設定」頁新增設備並發行 Token**（每台設備各一組）
-
-   新增設備時選好網路位置（家中／外地）和位址，存檔後按「發行 Agent Token」。頁面會顯示伺服器網址和 Token，Token 只顯示一次。
-
-   沒有網頁可用時，也可以在 Pi 上用 `devicehub-admin add-device` 和 `devicehub-admin issue-token`。
-
-## 安裝
-
-在 repo 資料夾中**雙擊 `deploy\windows\install-agent.cmd`**，同意以系統管理員執行，會跳出「DeviceHub Agent setup」視窗：
-
-1. **Server URL**：貼上「設定」頁顯示的網址（就是你開 Dashboard 的網址）。
-2. **Agent token**：貼上 Token。顯示為圓點，可勾「Show token」確認。
-3. 按 **Check and install**。視窗會先確認連得到 DeviceHub、Token 有效，並顯示錯誤原因（例如提醒檢查 Tailscale、Token 已撤銷）；都正確才會關閉視窗開始安裝，完成時跳出結果。
-
-兩個欄位都是一般文字框，Ctrl+V 和右鍵貼上都能用。兩者都確認過才會開始安裝，所以填錯不會留下裝到一半的東西。電腦上沒有 `uv` 時，安裝程式會詢問是否用 winget 安裝。重新安裝時，如果原本存的 Token 還有效，就不會再問。
-
-遠端連線、沒有桌面可用時，加上 `-NoWindow` 改在主控台輸入。
-
-也可以在系統管理員 PowerShell 直接執行，並用參數帶入網址：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1 -ServerUrl https://kevin-pi.<tailnet>.ts.net
-```
-
-如果這台電腦已經用 `uv run devicehub-agent` 跑過 Agent，可以直接沿用 `agents\windows\.env` 裡的網址和 Token：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1 -FromEnvFile
-```
-
-安裝完成時，腳本會顯示工作狀態和日誌最後幾行，狀態應為 `Running`。
-
-**裝好之後，請停掉手動執行的 `uv run devicehub-agent`**，避免同一台設備送兩份心跳。
-
 ## 更新
 
-`git pull` 之後，再雙擊一次 `install-agent.cmd`（或以系統管理員身分執行安裝腳本，不需要參數）。設定和 Token 會保留，安裝前一樣會先確認 Token 仍然有效。
+執行新版的安裝程式。它會偵測到已安裝的 Agent，Token 仍有效時直接按「更新」，不用再貼。
+原本的 Token 已撤銷的話，會請你貼新的。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1
-```
-
-要更換 Token：在「設定」頁發行新的，執行安裝腳本並加上 `-ResetToken`（或先撤銷舊的，再雙擊 `install-agent.cmd`，視窗會請你貼新的）。
+舊版（PowerShell 腳本 `install-agent.ps1` 裝的）也會被偵測到並換成新版，
+舊的 `C:\ProgramData\DeviceHub\python\` 和 `agent\` 會被刪除，`agent.env` 和日誌保留。
 
 ## 移除
 
+Windows **設定 → 應用程式 → DeviceHub Agent → 解除安裝**。可以選擇保留設定與日誌（之後重新安裝不用再貼 Token）。
+解除安裝不會撤銷 Token：不再使用的話，到 Dashboard「設定」撤銷。
+
+## 建置安裝程式（開發用）
+
+在已 clone repo 的 Windows 電腦上：
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-agent.ps1
+winget install JRSoftware.InnoSetup
 ```
 
-加上 `-KeepLogs` 可保留日誌。移除後，記得在 Pi 上撤銷該設備的 Token（`devicehub-admin list` 查前綴，再 `devicehub-admin revoke-token <前綴>`）。
+```powershell
+winget install Microsoft.DotNet.SDK.8
+```
+
+```powershell
+.\deploy\windows\build-agent-installer.ps1 -Upload <使用者>@<Pi 的 Tailscale 名稱>
+```
+
+產出 `build\out\DeviceHub-Agent-Setup-<版本>.exe`，`-Upload` 會用 scp 傳到 Pi 的
+`~/devicehub/server/data/downloads/`，設定頁就會提供下載。版本號取自
+`agents/windows/devicehub_agent/__init__.py`。
+
+組成：PyInstaller 打包 Agent → Inno Setup 做檔案引擎（`deploy/windows/installer/engine.iss`）
+→ WPF 安裝程式（`deploy/windows/setup/`，.NET Framework 4.8，Windows 內建）把引擎包進去。
 
 ## 驗收
 
 | # | 測試 | 預期結果 |
 | --- | --- | --- |
-| 1 | 安裝完成 | Dashboard 上這台設備持續有心跳 |
-| 2 | 工作管理員 → 詳細資料 → 結束 `C:\ProgramData\DeviceHub\...\python.exe` | 5 分鐘內自動恢復回報 |
+| 1 | 安裝完成 | 完成畫面顯示收到第一次心跳；Dashboard 上持續有心跳 |
+| 2 | 工作管理員 → 詳細資料 → 結束 `devicehub-agent.exe` | 5 分鐘內自動恢復回報 |
 | 3 | **重新開機，但不登入** | 從手機打開 Dashboard，看得到這台的心跳 |
 | 4 | 筆電拔掉電源 | 持續回報 |
 | 5 | 睡眠後喚醒 | 喚醒後繼續回報 |
 | 6 | 家中桌機：用 power_bot `/shutdown` 關機，再 `/wake` 喚醒，**不登入** | Dashboard 看得到桌機心跳 |
+| 7 | 設定 → 應用程式 → 解除安裝 | 排程工作與 `C:\Program Files\DeviceHub Agent` 都被移除 |
 
 ## 疑難排解
 
 | 症狀 | 檢查 |
 | --- | --- |
-| 狀態不是 `Running` | 看 `C:\ProgramData\DeviceHub\logs\agent.log`；工作排程器 → `DeviceHub` → 歷程記錄 |
-| 日誌出現 `server rejected the agent token` | Token 錯誤或已撤銷；在 Pi 重新發行後，執行安裝腳本加 `-ResetToken` |
+| 安裝程式說連不到伺服器 | 這台電腦的 Tailscale 沒登入或沒連線；網址要是開 Dashboard 用的網址 |
+| 安裝程式說不接受 Token | Token 貼錯或已撤銷；到設定頁重新發行 |
+| 安裝完成但沒有收到回報 | 畫面會顯示日誌最後幾行；完整日誌在 `C:\ProgramData\DeviceHub\logs\agent.log` |
+| 日誌出現 `server rejected the agent token` | Token 已撤銷；發行新的，再執行一次安裝程式 |
 | 日誌出現 `cannot reach server` | Tailscale 沒連線（未開 Run unattended？）或 Pi 離線 |
 | 登入後才有心跳 | Tailscale 沒有開 Run unattended |
 | 一般帳號打不開 `agent.env` | 正常：只有 SYSTEM 和 Administrators 能讀 |
-| 「上次執行結果」是 `0x800710E0`（十進位 2147946720） | 正常：看門狗觸發時 Agent 仍在執行，依「不要啟動新的執行個體」被略過。Agent 本身沒有重啟 |
-| 工作管理員裡有兩個 `python.exe` | 正常：venv 的 `python.exe` 是啟動器，會再啟動真正的 Python，兩個合計約 35 MB |
+| 「上次執行結果」是 `0x800710E0` | 正常：看門狗觸發時 Agent 仍在執行，依「不要啟動新的執行個體」被略過 |
+
+## 舊的 PowerShell 安裝方式
+
+`deploy/windows/install-agent.ps1`、`install-agent.cmd`、`uninstall-agent.ps1` 仍保留，
+需要 uv 和 repo，確認新安裝程式在每台電腦都正常後會移除。

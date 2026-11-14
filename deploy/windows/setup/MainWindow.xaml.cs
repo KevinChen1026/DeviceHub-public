@@ -1,0 +1,757 @@
+// The setup app's pages. Layout and wording follow the installer screens on
+// the DeviceHub design canvas (Setup*.dc.html).
+
+using System;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+
+namespace DeviceHubSetup
+{
+    public partial class MainWindow : Window
+    {
+        static readonly string[] InstallSteps = { "歡迎", "連線設定", "確認", "安裝", "完成" };
+        static readonly string[] UpdateSteps = { "偵測到舊版", "更新", "完成" };
+
+        // Install: a new computer. Update: the agent is already here.
+        bool updating;
+        bool busy;
+        AgentSettings saved;
+        string url = "";
+        string token = "";
+        DeviceInfo device;
+
+        public MainWindow(bool uninstall = false, bool snapshot = false)
+        {
+            InitializeComponent();
+            RailFoot.Text = $"DeviceHub Agent {Paths.Version}\nWindows 10 / 11 · 64 位元";
+            if (snapshot) return;
+            if (uninstall) ShowUninstall();
+            else Loaded += async (s, e) => await DetectAsync();
+        }
+
+#if DEBUG
+        /// <summary>Development only: render each page to PNG files, using a real server for the check states.</summary>
+        public async Task SnapshotAsync(string dir, string serverUrl, string goodToken)
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            int n = 0;
+            async Task Shot(string name)
+            {
+                await Task.Delay(400);
+                UpdateLayout();
+                var root = (FrameworkElement)((Window)this).Content;
+                var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                    (int)root.ActualWidth, (int)root.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(root);
+                var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+                n++;
+                using (var file = System.IO.File.Create(System.IO.Path.Combine(dir, n.ToString("00") + "-" + name + ".png")))
+                    png.Save(file);
+            }
+            async Task Confirm(int waitMs)
+            {
+                var button = (Button)FootButtons.Children[FootButtons.Children.Count - 1];
+                button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                await Task.Delay(waitMs);
+            }
+
+            ShowWelcome(); await Shot("welcome");
+            url = ""; token = ""; ShowConnect(null); await Shot("connect-empty");
+            url = "http://10.255.255.1:8000"; token = goodToken; ShowConnect(null); await Confirm(50); await Shot("checking");
+            await Task.Delay(11000); await Shot("unreachable");
+            url = serverUrl; token = "dh_wrong_token"; ShowConnect(null); await Confirm(2000); await Shot("token-rejected");
+            url = serverUrl; token = goodToken; ShowConnect(null); await Confirm(2000); await Shot("verified");
+            ShowReady(); await Shot("ready");
+            ShowDone(DateTime.Now); await Shot("done");
+            ShowNoHeartbeat(); await Shot("no-heartbeat");
+            updating = true;
+            saved = new AgentSettings { Url = url, Token = token };
+            device.SecondsSinceSeen = 12;
+            ShowUpdate(); await Shot("update");
+            ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+            await Shot("token-expired");
+            ShowUninstall(); await Shot("uninstall");
+        }
+#endif
+
+        // ---------------------------------------------------------------- frame
+
+        void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => DragMove();
+
+        void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
+
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            // Stopping half way through an install would leave it half done.
+            if (busy) e.Cancel = true;
+            base.OnClosing(e);
+        }
+
+        void SetBusy(bool value)
+        {
+            busy = value;
+            CloseButton.IsEnabled = !value;
+        }
+
+        void Rail(string[] steps, int current)
+        {
+            RailColumn.Width = new GridLength(steps == null ? 0 : 188);
+            RailBorder.Visibility = steps == null ? Visibility.Collapsed : Visibility.Visible;
+            RailSteps.Children.Clear();
+            if (steps == null) return;
+            for (int i = 0; i < steps.Length; i++)
+            {
+                bool done = i < current, now = i == current;
+                var dot = new Border
+                {
+                    Width = 20, Height = 20, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
+                    BorderBrush = Brush(done ? "#3B5A45" : now ? "#9DB9E0" : "#2E343B"),
+                    Background = Brush(done ? "#1B2A21" : "#00000000"),
+                    Child = done
+                        ? (UIElement)Tick("#8DD3A6", 10)
+                        : new TextBlock
+                        {
+                            Text = (i + 1).ToString(), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center, Foreground = Brush(now ? "#E7E9EC" : "#8A919A"),
+                        },
+                };
+                var row = new StackPanel { Orientation = Orientation.Horizontal };
+                row.Children.Add(dot);
+                row.Children.Add(new TextBlock
+                {
+                    Text = steps[i], Margin = new Thickness(10, 0, 0, 0), FontSize = 13, VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = Brush(now ? "#E7E9EC" : done ? "#A3AAB2" : "#8A919A"),
+                    FontWeight = now ? FontWeights.SemiBold : FontWeights.Normal,
+                });
+                RailSteps.Children.Add(new Border
+                {
+                    Padding = new Thickness(8, 7, 8, 7), Margin = new Thickness(0, 0, 0, 4), CornerRadius = new CornerRadius(7),
+                    Background = Brush(now ? "#1F242A" : "#00000000"), Child = row,
+                });
+            }
+        }
+
+        void Page(string title, string lead = null)
+        {
+            PageBody.Children.Clear();
+            FootButtons.Children.Clear();
+            FootNote.Text = "";
+            if (title != null) PageBody.Children.Add(Heading(title));
+            if (lead != null) PageBody.Children.Add(Text(lead, "#A3AAB2", 13, top: 6));
+        }
+
+        Button Foot(string label, Action click, string style = "Btn", bool enabled = true)
+        {
+            var button = new Button { Content = label, Style = (Style)FindResource(style), IsEnabled = enabled };
+            if (click != null) button.Click += (s, e) => click();
+            FootButtons.Children.Add(button);
+            return button;
+        }
+
+        // ---------------------------------------------------------------- building blocks
+
+        static SolidColorBrush Brush(string hex) => (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
+
+        static TextBlock Heading(string text) =>
+            new TextBlock { Text = text, FontSize = 20, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+
+        static TextBlock Text(string text, string color = "#E7E9EC", double size = 13, double top = 0, bool mono = false)
+        {
+            var block = new TextBlock
+            {
+                Text = text, Foreground = Brush(color), FontSize = size, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, top, 0, 0), LineHeight = size * 1.55,
+            };
+            if (mono) block.FontFamily = (FontFamily)Application.Current.FindResource("MonoFont");
+            return block;
+        }
+
+        static Border Card(UIElement child, string border = "#262B31", string background = "#171A1E", double top = 16) =>
+            new Border
+            {
+                BorderBrush = Brush(border), Background = Brush(background), BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 16, 10),
+                Margin = new Thickness(0, top, 0, 0), Child = child,
+            };
+
+        /// <summary>Two-column label/value rows separated by thin lines.</summary>
+        static StackPanel Rows(params (string label, UIElement value)[] rows)
+        {
+            var panel = new StackPanel();
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var grid = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(118) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition());
+                var label = Text(rows[i].label, "#8A919A");
+                grid.Children.Add(label);
+                Grid.SetColumn((UIElement)rows[i].value, 1);
+                grid.Children.Add(rows[i].value);
+                if (i > 0) panel.Children.Add(new Border { Height = 1, Background = Brush("#22262B") });
+                panel.Children.Add(grid);
+            }
+            return panel;
+        }
+
+        static (string, UIElement) Row(string label, string value, bool mono = false, string color = "#E7E9EC") =>
+            (label, Text(value, color, 13, mono: mono));
+
+        static Path Tick(string color, double size) => new Path
+        {
+            Data = Geometry.Parse("M1,5.5 L4.5,9 L11,2"), Stroke = Brush(color), StrokeThickness = 2,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
+            Width = size + 2, Height = size, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+
+        static Path Cross(string color) => new Path
+        {
+            Data = Geometry.Parse("M0,0 L9,9 M9,0 L0,9"), Stroke = Brush(color), StrokeThickness = 2,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Width = 9, Height = 9,
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+        };
+
+        static Border Banner(string text, bool warn) => new Border
+        {
+            Background = Brush(warn ? "#221D14" : "#161B24"), BorderBrush = Brush(warn ? "#4A3B1E" : "#2B3A52"),
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 9, 12, 9),
+            Margin = new Thickness(0, 14, 0, 0), Child = Text(text, warn ? "#EBD3A2" : "#C3D2EA", 12.5),
+        };
+
+        /// <summary>One line of a progress checklist.</summary>
+        class CheckLine
+        {
+            readonly ContentControl icon = new ContentControl { Width = 16, Height = 16 };
+            readonly TextBlock label;
+            readonly TextBlock detail;
+            public readonly Grid Element = new Grid { Margin = new Thickness(0, 6, 0, 6) };
+
+            public CheckLine(string text)
+            {
+                Element.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+                Element.ColumnDefinitions.Add(new ColumnDefinition());
+                Element.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                label = Text(text, "#6E757D");
+                detail = Text("", "#8A919A", 12);
+                detail.TextAlignment = TextAlignment.Right;
+                Grid.SetColumn(label, 1);
+                Grid.SetColumn(detail, 2);
+                Element.Children.Add(icon);
+                Element.Children.Add(label);
+                Element.Children.Add(detail);
+                Pending();
+            }
+
+            public void Pending(string note = "")
+            {
+                icon.Content = new Ellipse { Width = 13, Height = 13, Stroke = Brush("#3A414A"), StrokeDashArray = new DoubleCollection { 2, 2 } };
+                label.Foreground = Brush("#6E757D");
+                detail.Text = note;
+            }
+
+            public void Running(string note = "")
+            {
+                var ring = new Ellipse
+                {
+                    Width = 13, Height = 13, StrokeThickness = 2,
+                    Stroke = new LinearGradientBrush(Color.FromRgb(0x9D, 0xB9, 0xE0), Color.FromRgb(0x2E, 0x34, 0x3B), 90),
+                    RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(),
+                };
+                var spin = new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9))
+                {
+                    RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever,
+                };
+                ring.RenderTransform.BeginAnimation(RotateTransform.AngleProperty, spin);
+                icon.Content = ring;
+                label.Foreground = Brush("#E7E9EC");
+                detail.Text = note;
+            }
+
+            public void Done(string note = "") { icon.Content = Tick("#8DD3A6", 11); label.Foreground = Brush("#E7E9EC"); detail.Text = note; }
+
+            public void Skipped(string note) { icon.Content = new Rectangle { Width = 10, Height = 2, Fill = Brush("#6E757D") }; label.Foreground = Brush("#A3AAB2"); detail.Text = note; }
+
+            public void Failed(string note) { icon.Content = Cross("#F2A396"); label.Foreground = Brush("#E7E9EC"); detail.Text = note; }
+        }
+
+        /// <summary>Label above a dark input box, with a message line under it.</summary>
+        class Field
+        {
+            public readonly StackPanel Element = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
+            public readonly Border Box;
+            public readonly TextBlock Message;
+
+            public Field(string label, string hint, UIElement input, UIElement trailing = null)
+            {
+                var head = new DockPanel();
+                var right = Text(hint, "#A3AAB2", 12);
+                DockPanel.SetDock(right, Dock.Right);
+                head.Children.Add(right);
+                head.Children.Add(Text(label, "#A3AAB2", 12));
+                Element.Children.Add(head);
+
+                var inner = new DockPanel();
+                if (trailing != null) { DockPanel.SetDock(trailing, Dock.Right); inner.Children.Add(trailing); }
+                inner.Children.Add(input);
+                Box = new Border
+                {
+                    Height = 38, Margin = new Thickness(0, 6, 0, 0), Padding = new Thickness(10, 0, 4, 0),
+                    CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Background = Brush("#0B0D0F"),
+                    BorderBrush = Brush("#2A3036"), Child = inner,
+                };
+                Element.Children.Add(Box);
+                Message = Text("", "#F2A396", 12, top: 6);
+                Message.Visibility = Visibility.Collapsed;
+                Element.Children.Add(Message);
+            }
+
+            public void State(string kind, string message = null)
+            {
+                Box.BorderBrush = Brush(kind == "err" ? "#7A4A3A" : kind == "ok" ? "#3B5A45" : "#2A3036");
+                Message.Text = message ?? "";
+                Message.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+            }
+        }
+
+        // ---------------------------------------------------------------- start
+
+        async Task DetectAsync()
+        {
+            Rail(InstallSteps, 0);
+            Page("DeviceHub Agent", "正在檢查這台電腦…");
+            saved = AgentSettings.Load();
+            if (!Installed.Exists || saved == null || string.IsNullOrEmpty(saved.Url) || string.IsNullOrEmpty(saved.Token))
+            {
+                ShowWelcome();
+                return;
+            }
+
+            updating = true;
+            url = saved.Url;
+            var check = await Server.CheckAsync(saved.Url, saved.Token);
+            if (check.Ok)
+            {
+                token = saved.Token;
+                device = check.Device;
+                ShowUpdate();
+            }
+            else if (!check.ServerOk)
+            {
+                ShowConnect($"無法確認這台電腦原本的設定：{check.ServerProblem}");
+            }
+            else
+            {
+                ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+            }
+        }
+
+        // ---------------------------------------------------------------- pages: install
+
+        void ShowWelcome()
+        {
+            updating = false;
+            Rail(InstallSteps, 0);
+            Page("安裝 DeviceHub Agent", "Agent 會在這台電腦背景執行，每 15 秒把 CPU、記憶體、磁碟和網路狀態回報給你的 DeviceHub 伺服器。");
+            PageBody.Children.Add(Card(Rows(
+                Row("開始前準備", "在 Dashboard 的「設定」新增這台設備，並發行一個 Agent Token"),
+                Row("需要", "這台電腦已連上 Tailscale，連得到 Pi 上的 DeviceHub"),
+                Row("執行方式", "開機時自動啟動，不需要登入，不會出現視窗"),
+                Row("不需要", "Python 或其他套件，程式都包含在安裝檔裡"))));
+            Foot("取消", Close);
+            Foot("下一步", () => ShowConnect(null), "BtnPrimary").Focus();
+        }
+
+        void ShowConnect(string note)
+        {
+            device = null;
+            Rail(updating ? UpdateSteps : InstallSteps, updating ? 0 : 1);
+            Page(updating && note != null ? "需要新的 Token" : "連線到 DeviceHub");
+            if (note != null) PageBody.Children.Add(Banner(note, warn: true));
+            else PageBody.Children.Add(Text("貼上 Dashboard「設定」頁顯示的網址和 Token。按「確認」時會先向伺服器確認，沒問題才會繼續。", "#A3AAB2", 13, top: 6));
+
+            var urlBox = new TextBox { Text = url };
+            var urlField = new Field("伺服器網址", "你開 Dashboard 用的網址", urlBox);
+
+            var hidden = new PasswordBox { Password = note == null ? token : "" };
+            var shown = new TextBox { Visibility = Visibility.Collapsed };
+            var eye = new Button { Content = "顯示", Style = (Style)FindResource("BtnPlain"), Margin = new Thickness(0) };
+            var tokenInputs = new Grid();
+            tokenInputs.Children.Add(hidden);
+            tokenInputs.Children.Add(shown);
+            var tokenField = new Field("Agent Token", "Dashboard「設定 → Agent Token」發行，只顯示一次", tokenInputs, eye);
+            Func<string> tokenText = () => (shown.Visibility == Visibility.Visible ? shown.Text : hidden.Password).Trim();
+            eye.Click += (s, e) =>
+            {
+                bool show = shown.Visibility != Visibility.Visible;
+                if (show) shown.Text = hidden.Password; else hidden.Password = shown.Text;
+                shown.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                hidden.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+                eye.Content = show ? "隱藏" : "顯示";
+            };
+
+            PageBody.Children.Add(urlField.Element);
+            PageBody.Children.Add(tokenField.Element);
+
+            var serverLine = new CheckLine("連到伺服器");
+            var tokenLine = new CheckLine("確認 Token");
+            var checklist = new StackPanel();
+            checklist.Children.Add(serverLine.Element);
+            checklist.Children.Add(tokenLine.Element);
+            var checkCard = Card(checklist);
+            checkCard.Visibility = Visibility.Collapsed;
+            PageBody.Children.Add(checkCard);
+
+            var verified = new ContentControl();
+            PageBody.Children.Add(verified);
+
+            FootNote.Text = "可以用 Ctrl+V 或右鍵貼上";
+            Button back = null;
+            if (!updating) back = Foot("上一步", ShowWelcome);
+            else if (saved != null && note == null) back = Foot("上一步", ShowUpdate);
+            else Foot("取消", Close);
+            var confirm = Foot("確認", null, "BtnPrimary");
+
+            Action refresh = () =>
+            {
+                // Any edit after a check starts over.
+                if (device != null || checkCard.Visibility == Visibility.Visible)
+                {
+                    device = null;
+                    verified.Content = null;
+                    checkCard.Visibility = Visibility.Collapsed;
+                    urlField.State("");
+                    tokenField.State("");
+                    confirm.Content = "確認";
+                }
+                confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
+            };
+            urlBox.TextChanged += (s, e) => refresh();
+            hidden.PasswordChanged += (s, e) => refresh();
+            shown.TextChanged += (s, e) => refresh();
+            confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
+
+            confirm.Click += async (s, e) =>
+            {
+                if (device != null)
+                {
+                    ShowReady();
+                    return;
+                }
+                url = Server.Normalize(urlBox.Text);
+                token = tokenText();
+                SetBusy(true);
+                confirm.IsEnabled = false;
+                confirm.Content = "確認中…";
+                if (back != null) back.IsEnabled = false;
+                checkCard.Visibility = Visibility.Visible;
+                serverLine.Running();
+                tokenLine.Pending();
+
+                var result = await Server.CheckAsync(url, token);
+
+                SetBusy(false);
+                if (back != null) back.IsEnabled = true;
+                confirm.Content = "確認";
+                confirm.IsEnabled = true;
+                if (!result.ServerOk)
+                {
+                    serverLine.Failed("連不上");
+                    tokenLine.Pending("等伺服器連上後檢查");
+                    urlField.State("err", result.ServerProblem);
+                    tokenField.State("");
+                    return;
+                }
+                serverLine.Done($"{result.ServerMs} ms");
+                urlField.State("ok");
+                if (result.Device == null)
+                {
+                    tokenLine.Failed("不接受");
+                    tokenField.State("err", result.TokenProblem);
+                    return;
+                }
+                tokenLine.Done();
+                tokenField.State("ok");
+                device = result.Device;
+                checkCard.Visibility = Visibility.Collapsed;
+                verified.Content = DeviceCard(device);
+                confirm.Content = "下一步";
+                confirm.Focus();
+            };
+            (url.Length == 0 ? (Control)urlBox : note != null ? hidden : (Control)hidden).Focus();
+        }
+
+        static UIElement DeviceCard(DeviceInfo d)
+        {
+            string type = d.Type == "desktop" ? "桌機" : d.Type == "laptop" ? "筆電" : d.Type == "raspberry_pi" ? "Raspberry Pi" : d.Type;
+            string where = d.Location == "remote" ? "外地（經 Tailscale）" : d.Location == "home" ? "家中（與 Pi 同區網）" : null;
+            var panel = new StackPanel();
+            panel.Children.Add(Text("這個 Token 屬於", "#8DD3A6", 12));
+            panel.Children.Add(new TextBlock { Text = d.Name, FontSize = 16, FontWeight = FontWeights.SemiBold });
+            panel.Children.Add(Text(string.Join(" · ", new[] { type, where, $"協定 {d.Protocol}" }), "#A3AAB2", 12));
+            var outer = new StackPanel();
+            outer.Children.Add(Card(panel, "#2C4A36", "#151C17"));
+            outer.Children.Add(Text("不是這台？回 Dashboard 換另一台設備的 Token。", "#8A919A", 12, top: 10));
+            return outer;
+        }
+
+        void ShowReady()
+        {
+            Rail(updating ? UpdateSteps : InstallSteps, updating ? 0 : 2);
+            Page(updating ? "準備更新" : "準備安裝", "確認下面的內容，按「" + (updating ? "更新" : "安裝") + "」開始。");
+            PageBody.Children.Add(Card(Rows(
+                Row("設備", device.Name),
+                Row("伺服器", url, mono: true),
+                Row("程式", Paths.AppDir, mono: true),
+                Row("設定與記錄", Paths.DataDir, mono: true),
+                Row("啟動方式", "開機時以 SYSTEM 執行，不需登入；停止時 5 分鐘內自動重啟"),
+                Row("回報間隔", "15 秒"))));
+            PageBody.Children.Add(Text("Token 只存在這台電腦的 agent.env，只有系統管理員能讀取。", "#8A919A", 12, top: 12));
+            Foot("上一步", () => ShowConnect(null));
+            Foot(updating ? "更新" : "安裝", () => _ = InstallAsync(), "BtnPrimary").Focus();
+        }
+
+        // ---------------------------------------------------------------- pages: update
+
+        void ShowUpdate()
+        {
+            updating = true;
+            Rail(UpdateSteps, 0);
+            Page("更新 DeviceHub Agent", "這台電腦已經裝過 Agent。更新只會換掉程式，伺服器網址和 Token 照舊沿用。");
+            string seen = device.SecondsSinceSeen == null ? "尚未回報"
+                : device.SecondsSinceSeen < 90 ? $"{device.SecondsSinceSeen:0} 秒前"
+                : device.SecondsSinceSeen < 5400 ? $"{device.SecondsSinceSeen / 60:0} 分鐘前" : $"{device.SecondsSinceSeen / 3600:0} 小時前";
+            var deviceText = new TextBlock { FontSize = 13 };
+            deviceText.Inlines.Add(device.Name);
+            deviceText.Inlines.Add(new System.Windows.Documents.Run(" · Token 有效") { Foreground = Brush("#8DD3A6"), FontSize = 12 });
+            PageBody.Children.Add(Card(Rows(
+                Row("版本", $"{Installed.Version ?? "舊版（PowerShell 安裝）"} → {Paths.Version}", mono: true),
+                ("設備", deviceText),
+                Row("伺服器", url, mono: true),
+                Row("最後回報", seen))));
+            var change = new TextBlock { Margin = new Thickness(0, 12, 0, 0), FontSize = 12 };
+            change.Inlines.Add(new System.Windows.Documents.Run("更新時 Agent 會暫停約 10 秒，Dashboard 不會把它判成離線。 ") { Foreground = Brush("#8A919A") });
+            var link = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("改用其他伺服器或 Token")) { Foreground = Brush("#C9D3DE") };
+            link.Click += (s, e) => { token = ""; ShowConnect(null); };
+            change.Inlines.Add(link);
+            PageBody.Children.Add(change);
+            Foot("取消", Close);
+            Foot("更新", () => _ = InstallAsync(), "BtnPrimary").Focus();
+        }
+
+        // ---------------------------------------------------------------- install
+
+        async Task InstallAsync()
+        {
+            var steps = updating ? UpdateSteps : InstallSteps;
+            Rail(steps, updating ? 1 : 3);
+            Page(updating ? "正在更新" : "正在安裝");
+            var bar = new ProgressBar { Height = 6, Margin = new Thickness(0, 16, 0, 0), Maximum = 6, Foreground = Brush("#9DB9E0"), Background = Brush("#22262B"), BorderThickness = new Thickness(0) };
+            var status = Text("", "#8A919A", 12, top: 8);
+            PageBody.Children.Add(bar);
+            PageBody.Children.Add(status);
+
+            var stop = new CheckLine("停止舊版 Agent");
+            var copy = new CheckLine("複製程式檔案");
+            var write = new CheckLine("寫入設定並限制讀取權限");
+            var task = new CheckLine("建立開機排程工作");
+            var start = new CheckLine("啟動 Agent");
+            var wait = new CheckLine("等待伺服器收到第一次回報");
+            wait.Pending("最多 30 秒");
+            var list = new StackPanel();
+            foreach (var line in new[] { stop, copy, write, task, start, wait }) list.Children.Add(line.Element);
+            PageBody.Children.Add(Card(list));
+            var cancel = Foot("取消", null, enabled: false);
+
+            var settings = new AgentSettings { Url = url, Token = token, Interval = saved?.Interval ?? "15" };
+            SetBusy(true);
+            CheckLine current = stop;
+            try
+            {
+                status.Text = "停止舊版 Agent…"; stop.Running();
+                bool existed = await Task.Run(() => Agent.Stop());
+                if (existed) stop.Done(); else stop.Skipped("沒有舊版，略過");
+                bar.Value = 1;
+
+                current = copy; status.Text = "複製程式檔案…"; copy.Running();
+                await Task.Run(() => Agent.CopyFiles());
+                copy.Done(); bar.Value = 2;
+
+                current = write; status.Text = "寫入設定…"; write.Running();
+                await Task.Run(() => settings.Save());
+                write.Done(); bar.Value = 3;
+
+                current = task; status.Text = "建立開機排程工作…"; task.Running();
+                await Task.Run(() => Agent.CreateTask());
+                task.Done(); bar.Value = 4;
+
+                current = start; status.Text = "啟動 Agent…"; start.Running();
+                var startedAt = DateTime.Now;
+                await Task.Run(() => Agent.Start());
+                start.Done(); bar.Value = 5;
+
+                current = wait; status.Text = "等待伺服器收到第一次回報…"; wait.Running("最多 30 秒");
+                bool reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(30));
+                SetBusy(false);
+                if (reported) { wait.Done(); bar.Value = 6; ShowDone(DateTime.Now); }
+                else ShowNoHeartbeat();
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false);
+                current.Failed("失敗");
+                status.Text = ex.Message;
+                status.Foreground = Brush("#F2A396");
+                FootButtons.Children.Clear();
+                Foot("關閉", Close);
+                Foot("再試一次", () => _ = InstallAsync(), "BtnPrimary");
+            }
+            cancel.IsEnabled = false;
+        }
+
+        void ShowDone(DateTime at)
+        {
+            Rail(updating ? UpdateSteps : InstallSteps, updating ? 2 : 4);
+            Page(null);
+            PageBody.Children.Add(Outcome(true, $"{device.Name} 已開始回報", $"伺服器在 {at:HH:mm:ss} 收到第一次心跳。"));
+            PageBody.Children.Add(Card(Rows(
+                Row("狀態", "在線", color: "#8DD3A6"),
+                Row("之後", "每次開機自動執行，不需要登入，也不用再開這個程式"),
+                Row("解除安裝", "Windows 設定 → 應用程式 → DeviceHub Agent"))));
+            PageBody.Children.Add(Banner("Tailscale 要開啟「Run unattended」，登入前才連得到 Pi；不然這台電腦要等有人登入後才會出現在線上。", warn: false));
+            Foot("開啟 Dashboard", OpenDashboard);
+            Foot("完成", Close, "BtnPrimary").Focus();
+        }
+
+        void ShowNoHeartbeat()
+        {
+            Rail(updating ? UpdateSteps : InstallSteps, updating ? 2 : 4);
+            Page(null);
+            PageBody.Children.Add(Outcome(false, "已安裝，但沒有收到回報", "Agent 有啟動，30 秒內伺服器沒有收到心跳。程式和設定都已裝好，問題排除後會自動開始回報。"));
+            var head = new DockPanel { Margin = new Thickness(0, 16, 0, 0) };
+            var path = Text(Paths.LogFile, "#A3AAB2", 12, mono: true);
+            DockPanel.SetDock(path, Dock.Right);
+            head.Children.Add(path);
+            head.Children.Add(Text("記錄檔最後幾行", "#A3AAB2", 12));
+            PageBody.Children.Add(head);
+            PageBody.Children.Add(new Border
+            {
+                Background = Brush("#0B0D0F"), BorderBrush = Brush("#22262B"), BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 6, 0, 0),
+                Child = new TextBlock
+                {
+                    // "2026-11-14 16:37:05,112 ERROR ..." -> "16:37:05 ERROR ..."
+                    Text = System.Text.RegularExpressions.Regex.Replace(
+                        Agent.LogTail(4), @"(?m)^\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d),\d+", "$1"),
+                    FontFamily = (FontFamily)FindResource("MonoFont"), FontSize = 11.5,
+                    Foreground = Brush("#A3AAB2"), TextWrapping = TextWrapping.Wrap, LineHeight = 18,
+                },
+            });
+            string log = Agent.LogTail(4);
+            string hint = log.Contains("rejected the agent token")
+                ? "伺服器拒絕了 Token：可能已在「設定」頁撤銷。發行新的 Token，再執行一次安裝程式貼上。"
+                : log.Contains("Timeout") || log.Contains("cannot reach")
+                    ? "連線逾時通常是 Tailscale 斷線，或防火牆擋住了這台電腦的對外連線。"
+                    : "可以開啟記錄檔查看完整內容；排除問題後按「再試一次」。";
+            PageBody.Children.Add(Text(hint, "#8A919A", 12, top: 12));
+            Foot("開啟記錄檔", () => Process.Start("notepad.exe", $"\"{Paths.LogFile}\""));
+            Foot("再試一次", () => _ = RetryHeartbeatAsync());
+            Foot("關閉", Close, "BtnPrimary");
+        }
+
+        async Task RetryHeartbeatAsync()
+        {
+            foreach (Button b in FootButtons.Children) b.IsEnabled = false;
+            var since = DateTime.Now;
+            try { await Task.Run(() => Agent.Start()); } catch { }
+            bool reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since, TimeSpan.FromSeconds(30));
+            if (reported) ShowDone(DateTime.Now); else ShowNoHeartbeat();
+        }
+
+        static UIElement Outcome(bool ok, string title, string lead)
+        {
+            var badge = new Border
+            {
+                Width = 40, Height = 40, CornerRadius = new CornerRadius(20), BorderThickness = new Thickness(1),
+                Background = Brush(ok ? "#1B2A21" : "#221D14"), BorderBrush = Brush(ok ? "#3B5A45" : "#4A3B1E"),
+                VerticalAlignment = VerticalAlignment.Top,
+                Child = ok ? (UIElement)Tick("#8DD3A6", 16)
+                    : new TextBlock { Text = "!", Foreground = Brush("#E2B04A"), FontSize = 18, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            };
+            var text = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
+            text.Children.Add(Heading(title));
+            text.Children.Add(Text(lead, "#A3AAB2", 13, top: 2));
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            Grid.SetColumn(text, 1);
+            grid.Children.Add(badge);
+            grid.Children.Add(text);
+            return grid;
+        }
+
+        void OpenDashboard()
+        {
+            // Through Explorer, so the browser does not start with this app's administrator rights.
+            try { Process.Start("explorer.exe", url); } catch { }
+        }
+
+        // ---------------------------------------------------------------- uninstall
+
+        void ShowUninstall()
+        {
+            TitleText.Text = "解除安裝 DeviceHub Agent";
+            Title = TitleText.Text;
+            Rail(null, 0);
+            Page("解除安裝 DeviceHub Agent", "這台電腦會停止回報，Dashboard 上會變成離線。");
+            PageBody.Children.Add(Card(Rows(
+                Row("會移除", "程式、開機排程工作"),
+                Row("設定與記錄", Paths.DataDir, mono: true))));
+            var keep = new CheckBox { Content = "保留設定與記錄檔（之後重新安裝不用再貼 Token）", IsChecked = true, Margin = new Thickness(0, 16, 0, 0) };
+            PageBody.Children.Add(keep);
+            PageBody.Children.Add(Banner("解除安裝不會撤銷 Token。這台電腦不再使用的話，記得到 Dashboard「設定」撤銷它的 Token。", warn: false));
+            Foot("取消", Close);
+            Foot("解除安裝", () => _ = UninstallAsync(keep.IsChecked == true), "BtnDanger");
+        }
+
+        async Task UninstallAsync(bool keepData)
+        {
+            Page("正在解除安裝");
+            var stop = new CheckLine("停止 Agent");
+            var task = new CheckLine("移除開機排程工作");
+            var files = new CheckLine("移除程式檔案");
+            var data = new CheckLine("設定與記錄檔");
+            var list = new StackPanel();
+            foreach (var line in new[] { stop, task, files, data }) list.Children.Add(line.Element);
+            PageBody.Children.Add(Card(list));
+            SetBusy(true);
+            CheckLine current = stop;
+            try
+            {
+                stop.Running(); await Task.Run(() => Agent.Stop()); stop.Done();
+                current = task; task.Running(); await Task.Run(() => Agent.RemoveTask()); task.Done();
+                current = files; files.Running(); await Task.Run(() => Agent.RemoveFiles()); files.Done();
+                current = data;
+                if (keepData) data.Skipped("依你的選擇保留");
+                else { data.Running(); await Task.Run(() => Agent.RemoveData()); data.Done("已刪除"); }
+                SetBusy(false);
+                PageBody.Children.Insert(0, Text(keepData ? "之後要重新安裝，執行安裝程式即可，會沿用保留的設定。" : "DeviceHub Agent 已從這台電腦移除。", "#A3AAB2", 13, top: 6));
+                PageBody.Children.Insert(0, Heading("已解除安裝"));
+                PageBody.Children.RemoveAt(2); // the "正在解除安裝" heading
+                Foot("關閉", Close, "BtnPrimary").Focus();
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false);
+                current.Failed("失敗");
+                PageBody.Children.Add(Text(ex.Message, "#F2A396", 12, top: 10));
+                Foot("關閉", Close, "BtnPrimary");
+            }
+        }
+    }
+}

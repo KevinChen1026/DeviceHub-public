@@ -313,8 +313,34 @@ function showToken(token, deviceName) {
   document.getElementById("reveal-token").textContent = token;
   // The address this page was opened with is the one the agent should use.
   document.getElementById("reveal-url").textContent = window.location.origin;
+  showInstallerLink();
   reveal.hidden = false;
   reveal.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+/** Download link for the agent installer the Pi has, or how to put one there. */
+async function showInstallerLink() {
+  const box = document.getElementById("installer-download");
+  try {
+    const response = await fetch("/api/settings/agent-installer", { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const info = await response.json();
+    if (!info.available) {
+      box.replaceChildren(
+        el("span", { className: "faint" }, "伺服器上還沒有安裝程式。在已 clone repo 的 Windows 電腦執行 "),
+        el("code", {}, String.raw`.\deploy\windows\build-agent-installer.ps1 -Upload <使用者>@<Pi>`),
+        el("span", { className: "faint" }, " 建置並上傳。"),
+      );
+      return;
+    }
+    const size = (info.size_bytes / 1024 ** 2).toFixed(1);
+    box.replaceChildren(
+      el("a", { className: "button is-primary", href: info.url, download: info.file_name }, "下載安裝程式"),
+      el("span", { className: "num muted" }, `${info.file_name} · ${size} MB`),
+    );
+  } catch (error) {
+    box.replaceChildren(el("span", { className: "faint" }, `無法確認安裝程式（${error.message}）。`));
+  }
 }
 
 async function issueToken(deviceId) {

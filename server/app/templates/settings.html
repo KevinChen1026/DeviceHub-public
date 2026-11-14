@@ -114,24 +114,29 @@
   <h2 id="reveal-title">Agent Token</h2>
   <p class="form-error is-note">這個 Token 只顯示這一次。關閉後就看不到了；遺失的話重新發行一個即可。</p>
   <ol class="steps">
-    <li>在那台 Windows 電腦上打開 DeviceHub 資料夾，雙擊 <code>deploy\windows\install-agent.cmd</code>，同意以系統管理員執行，會跳出「DeviceHub Agent setup」視窗（可以用 Ctrl+V 貼上）。</li>
     <li>
-      在「Server URL」貼上：
+      在要安裝的那台 Windows 電腦上，下載並執行安裝程式，按「是」允許以系統管理員執行：
+      <div class="download-row" id="installer-download">
+        <span class="faint">正在確認伺服器上的安裝程式…</span>
+      </div>
+    </li>
+    <li>
+      在「伺服器網址」貼上（Ctrl+V 即可）：
       <div class="copy-field">
         <span class="num" id="reveal-url"></span>
         <button type="button" class="button" data-copy="reveal-url">複製網址</button>
       </div>
     </li>
     <li>
-      在「Agent token」貼上（顯示為圓點，可勾「Show token」確認）：
+      在「Agent Token」貼上：
       <div class="copy-field">
         <span class="num" id="reveal-token"></span>
         <button type="button" class="button" data-copy="reveal-token">複製 Token</button>
       </div>
     </li>
-    <li>按「Check and install」。視窗會先向伺服器確認網址和 Token，有錯就在視窗裡說明，不會開始安裝；確認無誤才安裝，完成時會跳出結果。這台設備會在一分鐘內開始回報。</li>
+    <li>按「確認」。安裝程式會先向伺服器確認網址和 Token，並顯示 Token 屬於哪台設備；確認無誤才安裝，完成時會顯示伺服器收到第一次回報。</li>
   </ol>
-  <p class="section-note">已經裝過 Agent、只是要換 Token：先撤銷舊的，再雙擊一次 <code>install-agent.cmd</code>，視窗會說明舊 Token 已失效並請你貼新的。</p>
+  <p class="section-note">已經裝過 Agent、只是要換 Token：執行同一個安裝程式，它會發現原本的 Token 已失效，請你貼新的。換好後記得撤銷舊的 Token。</p>
   <div class="form-actions">
     <button type="button" class="button" id="reveal-close">我已存好，關閉</button>
   </div>

@@ -1522,7 +1522,8 @@ Discord：
 -   [x] 設備設定頁（新增／編輯設備）：使用者選擇網路位置（家中／外地），區網 IP 與 Tailscale 位址分欄填寫，可達性檢查依網路位置決定，不從位址格式推測。
 -   [x] 在網頁發行與撤銷 Agent Token（只顯示一次）。
 -   [x] Agent 安裝程式改為詢問伺服器網址與 Token，不需手動編輯 `.env`（雙擊 `install-agent.cmd`；安裝前先向伺服器確認網址與 Token）。
--   [ ] Agent 安裝不需先 clone repo：由 Pi 提供安裝包下載。
+-   [x] Agent 安裝不需先 clone repo：WPF 安裝程式（內含 PyInstaller 打包的 Agent 與 Inno Setup 檔案引擎），由 Pi 在設定頁提供下載。
+-   [ ] 確認各設備改用新安裝程式後，移除舊的 `install-agent.ps1`／`.cmd`／`uninstall-agent.ps1`。
 -   [ ] 設定頁補上電源控制方式、SSH 使用者、WOL 廣播位址（Phase 3 電源控制移入後端時）。
 -   [ ] Token 與白名單管理介面。
 

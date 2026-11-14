@@ -34,3 +34,10 @@ pi_check.txt
 .idea/
 Thumbs.db
 .DS_Store
+
+# Agent installers uploaded to the Pi (built by deploy/windows/build-agent-installer.ps1)
+server/data/downloads/
+
+# .NET build output (deploy/windows/setup)
+bin/
+obj/

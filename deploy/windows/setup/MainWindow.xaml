@@ -1,0 +1,61 @@
+<Window x:Class="DeviceHubSetup.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DeviceHub Agent 安裝程式" Width="760" Height="520"
+        WindowStyle="None" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        Background="{StaticResource Bg}" BorderBrush="#2A3036" BorderThickness="1"
+        FontFamily="{StaticResource UiFont}" FontSize="14" Foreground="{StaticResource Text}"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <!-- Pages are built in MainWindow.xaml.cs; this file is the frame they share. -->
+  <Grid Background="{StaticResource Bg}">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="40" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="60" />
+    </Grid.RowDefinitions>
+
+    <!-- Title bar -->
+    <Border Grid.Row="0" Background="{StaticResource Rail}" BorderBrush="{StaticResource LineSoft}" BorderThickness="0,0,0,1"
+            MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+      <DockPanel LastChildFill="False" Margin="14,0,6,0">
+        <Border Width="20" Height="20" CornerRadius="5" Background="#E7E9EC" VerticalAlignment="Center">
+          <TextBlock Text="DH" FontSize="9" FontWeight="Bold" Foreground="#0F1113" HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+        <TextBlock x:Name="TitleText" Text="DeviceHub Agent 安裝程式" Margin="10,0,0,0" FontSize="12"
+                   Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
+        <Button x:Name="CloseButton" DockPanel.Dock="Right" Style="{StaticResource BtnPlain}" Width="34" Margin="0"
+                Click="CloseButton_Click" ToolTip="關閉" AutomationProperties.Name="關閉">
+          <Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="#8A919A" StrokeThickness="1.6" Width="10" Height="10" />
+        </Button>
+      </DockPanel>
+    </Border>
+
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition x:Name="RailColumn" Width="188" />
+        <ColumnDefinition Width="*" />
+      </Grid.ColumnDefinitions>
+
+      <!-- Step rail -->
+      <Border x:Name="RailBorder" Grid.Column="0" Background="{StaticResource Rail}" BorderBrush="{StaticResource LineSoft}" BorderThickness="0,0,1,0">
+        <DockPanel Margin="16,22,16,18">
+          <TextBlock x:Name="RailFoot" DockPanel.Dock="Bottom" FontSize="11" Foreground="#6E757D" LineHeight="18" />
+          <StackPanel x:Name="RailSteps" />
+        </DockPanel>
+      </Border>
+
+      <!-- Page content -->
+      <Border Grid.Column="1" Padding="30,26,30,10">
+        <StackPanel x:Name="PageBody" />
+      </Border>
+    </Grid>
+
+    <!-- Buttons -->
+    <Border Grid.Row="2" Background="#111316" BorderBrush="{StaticResource LineSoft}" BorderThickness="0,1,0,0">
+      <DockPanel Margin="20,0" LastChildFill="False">
+        <TextBlock x:Name="FootNote" FontSize="12" Foreground="{StaticResource Faint}" VerticalAlignment="Center" />
+        <StackPanel x:Name="FootButtons" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" />
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>

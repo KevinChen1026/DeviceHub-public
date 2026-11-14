@@ -1,0 +1,60 @@
+; DeviceHub Agent - file engine.
+;
+; Built by deploy/windows/build-agent-installer.ps1 and embedded in the WPF
+; setup app (DeviceHubSetup.exe), which runs it silently. People never see
+; this installer's own pages: the setup app shows the screens, checks the
+; server and token, writes agent.env and creates the scheduled task.
+;
+; This engine only:
+;   - copies the PyInstaller build to {autopf}\DeviceHub Agent
+;   - copies the setup app there too (it is the uninstall screen)
+;   - registers DeviceHub Agent under Windows "Apps" and provides the
+;     silent uninstaller the setup app calls when uninstalling
+;   - removes the folders of the old PowerShell-based install
+;
+; Defines passed by the build script: AppVersion, AgentDir, SetupExe, OutputDir.
+
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+
+[Setup]
+; Never change AppId: Windows uses it to recognise updates of the same app.
+AppId={{6B3C1E52-7F4A-4C3B-9A1E-2D8F0C5B7A41}
+AppName=DeviceHub Agent
+AppVersion={#AppVersion}
+AppVerName=DeviceHub Agent {#AppVersion}
+AppPublisher=DeviceHub
+DefaultDirName={autopf}\DeviceHub Agent
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableFinishedPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+OutputDir={#OutputDir}
+OutputBaseFilename=DeviceHubAgentEngine
+Compression=lzma2/max
+SolidCompression=yes
+; The setup app stops the agent first; never ask about files in use.
+CloseApplications=no
+RestartApplications=no
+UninstallDisplayName=DeviceHub Agent
+UninstallDisplayIcon={app}\DeviceHubSetup.exe
+SetupLogging=yes
+
+[Files]
+Source: "{#AgentDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SetupExe}"; DestDir: "{app}"; DestName: "DeviceHubSetup.exe"; Flags: ignoreversion
+
+[InstallDelete]
+; Leftovers of a previous version's bundled files.
+Type: filesandordirs; Name: "{app}\_internal"
+; The old PowerShell install kept Python and a venv here. agent.env and logs\ stay.
+Type: filesandordirs; Name: "{commonappdata}\DeviceHub\python"
+Type: filesandordirs; Name: "{commonappdata}\DeviceHub\agent"
+
+[Dirs]
+Name: "{commonappdata}\DeviceHub\logs"
