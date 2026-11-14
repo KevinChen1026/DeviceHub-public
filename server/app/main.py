@@ -7,6 +7,7 @@ StateStore and the flush loop live in this process (plan 8.2).
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -26,17 +27,26 @@ from app.web import router as web_router
 log = logging.getLogger(__name__)
 
 
-class RevalidatedStaticFiles(StaticFiles):
-    """Static files the browser must revalidate before reuse.
+# Fonts never change in place: a new font gets a new file name (see
+# static/fonts/README.md), so browsers may keep them for a year without asking.
+IMMUTABLE_DIRS = ("fonts",)
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 
-    File names carry no version, so without this a browser keeps using a cached
-    stylesheet or script after an update and draws new pages with old assets.
-    `no-cache` still allows caching: unchanged files cost one 304 round trip.
+
+class RevalidatedStaticFiles(StaticFiles):
+    """Static files the browser must revalidate before reuse, except fonts.
+
+    CSS and JS names carry no version, so without this a browser keeps using a
+    cached stylesheet or script after an update and draws new pages with old
+    assets. `no-cache` still allows caching: unchanged files cost one 304 round
+    trip. Fonts are large and fixed, so they skip even that round trip.
     """
 
-    def file_response(self, *args, **kwargs):
-        response = super().file_response(*args, **kwargs)
-        response.headers["Cache-Control"] = "no-cache"
+    def file_response(self, full_path, *args, **kwargs):
+        response = super().file_response(full_path, *args, **kwargs)
+        relative = Path(full_path).resolve().relative_to(APP_DIR / "static")
+        immutable = relative.parts and relative.parts[0] in IMMUTABLE_DIRS
+        response.headers["Cache-Control"] = IMMUTABLE_CACHE if immutable else "no-cache"
         return response
 
 

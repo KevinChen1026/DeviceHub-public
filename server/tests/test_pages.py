@@ -119,3 +119,8 @@ def test_device_page_requires_a_user(tmp_path):
     with TestClient(create_app(settings)) as prod_client:
         device_id = Admin(prod_client).add_device("DESKTOP", "desktop")
         assert prod_client.get(f"/devices/{device_id}").status_code == 401
+
+
+def test_fonts_are_cached_for_a_year(client):
+    response = client.get("/static/fonts/inter-latin-wght-normal.woff2")
+    assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
