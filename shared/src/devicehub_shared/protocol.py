@@ -34,6 +34,10 @@ class Metrics(_Model):
     # None on the first heartbeat: a rate needs two counter readings.
     net_rx_bps: float | None = Field(default=None, ge=0)
     net_tx_bps: float | None = Field(default=None, ge=0)
+    # Only reported where they can be read (the DeviceHub server itself, on
+    # Linux). None means "not measured", never zero.
+    cpu_temp_c: float | None = Field(default=None, ge=-100, le=300)
+    disk_write_bps: float | None = Field(default=None, ge=0)
     # Sent every few minutes, not with every heartbeat (plan 4.2). None means
     # "not in this heartbeat"; an empty list means the device has no disks.
     disks: list[DiskUsage] | None = Field(default=None, max_length=32)

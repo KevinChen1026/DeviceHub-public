@@ -24,8 +24,15 @@ Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一�
 
 每 5 分鐘把原始資料彙整成 5 分鐘一筆，每天再彙整成每日一筆（以 `DEVICEHUB_TIMEZONE` 的日期為準）。每天清理一次過期資料：原始 7 天、5 分鐘彙整 90 天、每日彙整與狀態紀錄 2 年（規劃書 4.3）；還沒彙整的資料不會被刪。
 
-- `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx&range=1h|24h|7d|30d|90d|1y`：分段的平均、最小、最大值，沒有資料的區段為 `null`。1h～7d 讀原始資料，30d 讀 5 分鐘彙整（每 6 小時一段），90d、1y 讀每日彙整（今天要等過完才有值）。
+- `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx|cpu_temp|disk_write&range=1h|24h|7d|30d|90d|1y`：分段的平均、最小、最大值，沒有資料的區段為 `null`。1h～7d 讀原始資料，30d 讀 5 分鐘彙整（每 6 小時一段），90d、1y 讀每日彙整（今天要等過完才有值）。
 - `GET /api/devices/{id}/disks`：最新的磁碟用量。
+
+Pi 自己也是一台受監控的設備，但不裝 Agent：在設定頁編輯 Pi 那台設備，勾選「這台是 DeviceHub 伺服器」，伺服器程序就會每 15 秒採集一次自己這台的數值，之後的平均、寫入、彙整、清理和其他設備完全相同（規劃書 10.2）。
+
+- 採集項目：CPU、RAM、網路速率、磁碟用量（與 Windows Agent 用同一份程式），加上 CPU 溫度（`/sys/class/thermal`）與系統碟寫入速率（`/proc/diskstats`）。讀不到的項目是空白，不會填 0。
+- 全系統只能勾選一台。這台不需要 Agent Token，設定頁不會讓你發行；也不對自己做 TCP 探測，採集得到數值就算在線。
+- 設備頁多出「CPU 溫度」與「系統碟寫入」圖表。寫入圖表下方會列出這段時間的總寫入量，這就是規劃書 4.4 要實測的 microSD 寫入量：看 7 天的數字，再決定要不要換成 NVMe。
+- 伺服器停止時無法回報自己，重新啟動後狀態紀錄會留下一段離線。Pi 整台當機的通知要靠外部存活監控（規劃書 5.4），不在這裡。
 
 設定了 MAC 位址並允許 Wake-on-LAN 的家中設備，可以在設備頁按「喚醒」。伺服器連送 3 次 magic packet，之後每 3 秒探測一次；探測埠可連線或 Agent 回報心跳才算成功，90 秒內沒有上線則記為逾時（規劃書 6.1）。已經在線的設備不會送封包；同一台設備同時只會有一筆進行中的喚醒。每一次的結果都在「任務」頁。
 
@@ -40,7 +47,7 @@ Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一�
 
 | 路徑 | 內容 |
 | --- | --- |
-| `shared/` | 伺服器與 Agent 共用的協定（心跳格式、協定版本） |
+| `shared/` | 伺服器與 Agent 共用的協定（心跳格式、協定版本）與採集程式（psutil） |
 | `server/` | FastAPI 後端、Alembic migration、Dashboard、管理指令 |
 | `agents/windows/` | Windows Agent：蒐集 CPU／RAM 並定期回報 |
 | `power_bot/` | 目前使用中的 Discord 電源控制 Bot（Phase 3 才整合） |

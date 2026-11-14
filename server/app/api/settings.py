@@ -59,7 +59,11 @@ _FIELD_LABEL = {
     "rdp_port": "RDP 埠",
     "wol_enabled": "允許 WOL",
     "enabled": "納入監控",
+    "is_server": "DeviceHub 伺服器",
 }
+
+# The partial unique index on devices.is_server (models/device.py).
+_SERVER_INDEX_COLUMN = "devices.is_server"
 
 
 def _out(device: Device) -> DeviceSettingsOut:
@@ -77,6 +81,8 @@ def _out(device: Device) -> DeviceSettingsOut:
         rdp_port=device.rdp_port,
         wol_enabled=device.wol_enabled,
         enabled=device.enabled,
+        is_server=device.is_server,
+        takes_agent_token=_token_refusal(device) is None,
         power_control=device.power_control,
         probe_target=f"{host}:{device.probe_port}" if host else None,
         created_at=device.created_at,
@@ -89,7 +95,40 @@ def _apply(device: Device, data: DeviceSettingsIn) -> None:
         setattr(device, field, value)
 
 
-def _name_taken() -> HTTPException:
+def _token_refusal(device: Device) -> str | None:
+    """Why this device gets no agent token, or None when it can have one."""
+    if device.is_server:
+        return "這台是 DeviceHub 伺服器，由伺服器自己採集，不需要 Agent Token"
+    if device.device_type in AGENTLESS_TYPES:
+        return "這類設備不使用 Agent"
+    return None
+
+
+def _server_taken(other_name: str | None = None) -> HTTPException:
+    which = f"「{other_name}」" if other_name else "另一台設備"
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        f"{which}已經設為 DeviceHub 伺服器，全系統只能有一台。請先編輯那台設備，取消勾選"
+        "「這台是 DeviceHub 伺服器」，再回來設定這台。",
+    )
+
+
+def _check_single_server(session, data: DeviceSettingsIn, device_id: int | None) -> None:
+    if not data.is_server:
+        return
+    query = select(Device.name).where(Device.is_server)
+    if device_id is not None:
+        query = query.where(Device.id != device_id)
+    other = session.scalar(query)
+    if other is not None:
+        raise _server_taken(other)
+
+
+def _conflict(error: IntegrityError) -> HTTPException:
+    """Which unique rule a failed commit broke: one server, or unique names."""
+    if _SERVER_INDEX_COLUMN in str(error.orig):
+        # Two requests ticked the box at the same moment; the index caught it.
+        return _server_taken()
     return HTTPException(status.HTTP_409_CONFLICT, "已經有同名的設備")
 
 
@@ -109,15 +148,18 @@ def list_device_settings(request: Request, _user: User) -> DeviceSettingsListOut
 )
 def add_device(data: DeviceSettingsIn, request: Request, user: User) -> DeviceSettingsOut:
     with request.app.state.session_factory() as session:
+        _check_single_server(session, data, None)
         device = Device()
         _apply(device, data)
         session.add(device)
         detail = f"{data.device_type}, {data.network_location}"
+        if data.is_server:
+            detail += ", DeviceHub 伺服器"
         record(session, user, AUDIT_DEVICE_ADDED, data.name, detail)
         try:
             session.commit()
-        except IntegrityError:
-            raise _name_taken() from None
+        except IntegrityError as error:
+            raise _conflict(error) from None
         session.refresh(device)
         return _out(device)
 
@@ -135,6 +177,7 @@ def update_device(
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        _check_single_server(session, data, device_id)
         old_name = device.name
         changed = [
             _FIELD_LABEL[field]
@@ -149,8 +192,8 @@ def update_device(
             record(session, user, AUDIT_DEVICE_UPDATED, data.name, detail)
         try:
             session.commit()
-        except IntegrityError:
-            raise _name_taken() from None
+        except IntegrityError as error:
+            raise _conflict(error) from None
         session.refresh(device)
         return _out(device)
 
@@ -248,8 +291,9 @@ def issue_agent_token(device_id: int, request: Request, user: User) -> IssuedTok
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
-        if device.device_type in AGENTLESS_TYPES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "這類設備不使用 Agent")
+        refusal = _token_refusal(device)
+        if refusal:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, refusal)
         row, token = new_agent_token(device)
         session.add(row)
         record(session, user, AUDIT_TOKEN_ISSUED, device.name, f"{row.token_prefix}…")

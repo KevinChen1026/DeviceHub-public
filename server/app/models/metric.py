@@ -31,5 +31,8 @@ class Metric(Base):
     ram_total_bytes: Mapped[int | None] = mapped_column(BigInteger)
     net_rx_bps: Mapped[float | None]
     net_tx_bps: Mapped[float | None]
+    # Only the server's own device reports these so far (plan 10.2).
+    cpu_temp_c: Mapped[float | None]
+    disk_write_bps: Mapped[float | None]
     # Device-specific values, e.g. {"disks": [...]} when the window had a disk report.
     extra: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))

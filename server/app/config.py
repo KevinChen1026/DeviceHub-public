@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     probe_timeout_s: float = Field(default=3, gt=0)
     offline_after_failures: int = Field(default=3, gt=0)
 
+    # How often the server collects metrics about the device it runs on, the
+    # one ticked as 「這台是 DeviceHub 伺服器」 (plan 10.2). Must stay well under
+    # agent_timeout_s, like an agent's heartbeat interval.
+    self_interval_s: int = Field(default=15, gt=0)
+
     # Wake-on-LAN (plan 6.1). After the packets, the device is probed every
     # `wol_probe_interval_s` until `wol_timeout_s` has passed; both values are
     # power_bot's, measured on the desktop.

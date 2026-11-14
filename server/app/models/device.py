@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import String
+from sqlalchemy import Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.timeutil import utcnow
@@ -17,6 +17,15 @@ class Device(Base):
     """A managed device (plan 9.1)."""
 
     __tablename__ = "devices"
+    __table_args__ = (
+        # At most one device is the server itself, whatever the API lets through.
+        Index(
+            "ux_devices_single_server",
+            "is_server",
+            unique=True,
+            sqlite_where=text("is_server = 1"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(64), unique=True)
@@ -38,5 +47,8 @@ class Device(Base):
     power_control: Mapped[str] = mapped_column(String(16), default="none")  # none / ssh
     ssh_user: Mapped[str | None] = mapped_column(String(64))
     enabled: Mapped[bool] = mapped_column(default=True)
+    # The machine DeviceHub itself runs on: collected in-process, no agent, no
+    # token, no probe (plan 10.2).
+    is_server: Mapped[bool] = mapped_column(default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)

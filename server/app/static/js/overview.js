@@ -8,6 +8,7 @@ import {
   el,
   formatGb,
   formatRate,
+  formatTemp,
   ramPercent,
   recall,
   remember,
@@ -93,7 +94,13 @@ function card(device) {
   const title = el("h2", {}, el("a", { href: `/devices/${device.id}` }, device.name));
   if (device.hostname && device.hostname !== device.name) title.title = device.hostname;
 
-  const version = el("span", {}, "Agent ", el("span", { className: "num" }, device.agent_version ?? "—"));
+  // The server collects about itself in-process: there is no agent to name.
+  const version = el(
+    "span",
+    {},
+    device.is_server ? "本機採集 " : "Agent ",
+    el("span", { className: "num" }, device.agent_version ?? "—"),
+  );
   if (device.agent_needs_update) version.append(el("span", { className: "tag" }, "需要更新"));
 
   let seen;
@@ -117,6 +124,7 @@ function card(device) {
   if (live && device.net_rx_bps !== null) {
     notes.push(`↓${formatRate(device.net_rx_bps)} ↑${formatRate(device.net_tx_bps)}`);
   }
+  if (live && device.cpu_temp_c !== null) notes.push(`CPU ${formatTemp(device.cpu_temp_c)}`);
   if (notes.length) meters.append(el("div", { className: "meter-note num" }, notes.join(" · ")));
 
   return el(
@@ -200,6 +208,8 @@ function renderTrendNow() {
       ram === null ? null : `${formatGb(device.ram_used_bytes)} / ${formatGb(device.ram_total_bytes)} GB`,
     ),
     readout("網路", live ? `↓${formatRate(device.net_rx_bps)}  ↑${formatRate(device.net_tx_bps)}` : "—"),
+    // Only devices that measure it (the server itself).
+    live && device.cpu_temp_c !== null ? readout("溫度", formatTemp(device.cpu_temp_c)) : null,
   );
 }
 

@@ -21,6 +21,7 @@ from app.api import settings as settings_api
 from app.config import Settings
 from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
+from app.core.selfmon import self_monitor_loop
 from app.core.state import StateStore
 from app.core.wake import WakeService
 from app.database import make_engine, make_session_factory, run_migrations
@@ -89,6 +90,7 @@ async def _lifespan(app: FastAPI):
         asyncio.create_task(_flush_loop(app)),
         asyncio.create_task(monitor_loop(app.state)),
         asyncio.create_task(maintenance_loop(app.state)),
+        asyncio.create_task(self_monitor_loop(app.state)),
     ]
     try:
         yield

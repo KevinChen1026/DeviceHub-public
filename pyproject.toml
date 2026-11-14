@@ -27,7 +27,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["server/tests", "agents/windows/tests"]
+testpaths = ["server/tests", "agents/windows/tests", "shared/tests"]
 addopts = "--import-mode=importlib -q"
 pythonpath = ["server/tests"]
 

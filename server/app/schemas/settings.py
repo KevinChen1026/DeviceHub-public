@@ -39,6 +39,9 @@ class DeviceSettingsIn(BaseModel):
     rdp_port: int | None = Field(default=None, ge=1, le=65535)
     wol_enabled: bool = False
     enabled: bool = True
+    # The machine DeviceHub runs on (plan 10.2). At most one device; the API
+    # checks that, since it depends on the other devices.
+    is_server: bool = False
 
     @field_validator("name", mode="before")
     @classmethod
@@ -131,6 +134,10 @@ class DeviceSettingsOut(BaseModel):
     rdp_port: int | None
     wol_enabled: bool
     enabled: bool
+    is_server: bool
+    # Whether an agent token can be issued for it: not for devices without an
+    # agent, nor for the server itself.
+    takes_agent_token: bool
     # Read-only here until power control moves into the server (Phase 3).
     power_control: str
     # "host:port" the monitor connects to, derived from the location.

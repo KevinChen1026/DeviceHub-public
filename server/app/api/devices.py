@@ -7,9 +7,8 @@ from sqlalchemy import select
 
 from app.core.auth import require_user
 from app.core.history import latest_disks, metric_series
-from app.core.monitor import probe_host
+from app.core.monitor import expects_agent, probe_host
 from app.core.state import LiveDevice
-from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
 from app.models import Device, StatusHistory
 from app.schemas.device import (
@@ -74,7 +73,8 @@ def _device_fields(state, session, device: Device, now: datetime) -> dict:
         "status_since": live.status_changed_at,
         "network_status": (live.network_status or "unknown") if probe_host(device) else None,
         "agent_status": live.agent_status,
-        "expects_agent": device.device_type not in AGENTLESS_TYPES,
+        "expects_agent": expects_agent(device),
+        "is_server": device.is_server,
         "last_seen_at": live.last_seen_at,
         "seconds_since_seen": age,
         "agent_version": live.agent_version,
@@ -84,6 +84,8 @@ def _device_fields(state, session, device: Device, now: datetime) -> dict:
         "ram_total_bytes": metrics.ram_total_bytes if metrics else None,
         "net_rx_bps": metrics.net_rx_bps if metrics else None,
         "net_tx_bps": metrics.net_tx_bps if metrics else None,
+        "cpu_temp_c": metrics.cpu_temp_c if metrics else None,
+        "disk_write_bps": metrics.disk_write_bps if metrics else None,
         "system_disk": _system_disk(disks),
     }
 
@@ -158,7 +160,7 @@ def metrics_history(
     device_id: int,
     request: Request,
     _user: Annotated[str, Depends(require_user)],
-    metric: Literal["cpu", "ram", "net_rx", "net_tx"] = "cpu",
+    metric: Literal["cpu", "ram", "net_rx", "net_tx", "cpu_temp", "disk_write"] = "cpu",
     range: Literal["1h", "24h", "7d", "30d", "90d", "1y"] = "24h",  # noqa: A002 - public query name
 ) -> MetricSeriesOut:
     """One metric over time, in fixed buckets; empty buckets are null, not zero."""

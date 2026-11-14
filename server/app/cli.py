@@ -118,6 +118,9 @@ def issue_token(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.device))
     if device is None:
         return _fail(f"device {args.device!r} not found; run add-device first")
+    if device.is_server:
+        # Collected by the server process itself (plan 10.2).
+        return _fail(f"{device.name!r} is the DeviceHub server itself; it needs no agent token")
     row, token = new_agent_token(device)
     session.add(row)
     record(session, CLI_ACTOR, AUDIT_TOKEN_ISSUED, device.name, f"{row.token_prefix}…")
