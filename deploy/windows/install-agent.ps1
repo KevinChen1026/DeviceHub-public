@@ -33,7 +33,11 @@
     (the file used for development), so an existing token can be reused.
 
 .PARAMETER ResetToken
-    Prompt for a new token even if agent.env already has one.
+    Ask for a new token even if agent.env already has one.
+
+.PARAMETER NoWindow
+    Ask for the URL and token in the console instead of a setup window
+    (for remote sessions without a desktop).
 
 .EXAMPLE
     .\deploy\windows\install-agent.ps1 -FromEnvFile
@@ -46,7 +50,8 @@ param(
     [string]$ServerUrl,
     [switch]$FromEnvFile,
     [switch]$ResetToken,
-    [ValidateRange(5, 3600)][int]$IntervalSeconds = 15
+    [ValidateRange(5, 3600)][int]$IntervalSeconds = 15,
+    [switch]$NoWindow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -101,48 +106,164 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-function Read-ServerUrl {
-    while ($true) {
-        $value = (Read-Host 'DeviceHub server URL (the address you open the dashboard with, e.g. https://pi5.example.ts.net)').Trim().TrimEnd('/')
-        if ($value -match '^https?://[^\s/]+') { return $value }
-        Write-Warning 'Enter the full address starting with https://'
-    }
-}
-
-function Test-Server([string]$Url) {
-    # /health needs no login and tells us the URL points at DeviceHub.
+function Get-ServerProblem([string]$Url) {
+    # $null when $Url is a reachable DeviceHub server, otherwise what is wrong.
+    if ($Url -notmatch '^https?://[^\s/]+') { return 'Enter the full address, starting with https://' }
     try {
+        # /health needs no login and tells us the URL points at DeviceHub.
         $reply = Invoke-RestMethod -Uri "$Url/health" -TimeoutSec 10 -UseBasicParsing
-        return $reply.status -eq 'ok'
+        if ($reply.status -eq 'ok') { return $null }
+        return "$Url answered, but it does not look like a DeviceHub server."
     } catch {
-        Write-Warning "Cannot reach $Url ($($_.Exception.Message)). Is Tailscale connected on this computer?"
-        return $false
+        return "Cannot reach $Url ($($_.Exception.Message)). Is Tailscale connected on this computer?"
     }
 }
 
-function Get-TokenDevice([string]$Url, [string]$Token) {
-    # Returns the device the token belongs to, or $null when the server refuses it.
+function Resolve-Token([string]$Url, [string]$Token) {
+    # Asks the server which device a token belongs to. Returns Device, or Problem.
+    if (-not $Token) { return @{ Problem = 'Paste the agent token.' } }
     try {
         # Invoke-RestMethod in Windows PowerShell 5.1 reads JSON without a charset
         # as Latin-1, which garbles Chinese device names: decode as UTF-8 ourselves.
         $reply = Invoke-WebRequest -Uri "$Url/api/agent/whoami" -TimeoutSec 10 -UseBasicParsing `
             -Headers @{ Authorization = "Bearer $Token" }
-        return [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+        $device = [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+        return @{ Device = $device }
     } catch {
         $code = $null
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        if ($code -eq 401) { Write-Warning 'The server does not accept this token (mistyped, or revoked on the Settings page).' }
-        elseif ($code -eq 403) { Write-Warning 'This token belongs to a device that is disabled on the Settings page.' }
-        else { Write-Warning "Could not check the token ($($_.Exception.Message))." }
-        return $null
+        if ($code -eq 401) { return @{ Problem = 'The server does not accept this token (mistyped, or revoked on the Settings page).' } }
+        if ($code -eq 403) { return @{ Problem = 'This token belongs to a device that is disabled on the Settings page.' } }
+        return @{ Problem = "Could not check the token ($($_.Exception.Message))." }
     }
 }
 
-function Read-Token {
-    $secure = Read-Host -Prompt 'Paste the agent token from the DeviceHub Settings page (input is hidden)' -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim() }
-    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+function Show-SetupWindow([string]$Url, [string]$Note) {
+    # A small window with ordinary text boxes, so Ctrl+V and right-click paste
+    # work (pasting into a console prompt often does not). Both values are
+    # checked with the server before the window closes. Returns $null on cancel.
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+
+    $form = New-Object Windows.Forms.Form
+    $form.Text = 'DeviceHub Agent setup'
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+    $form.Font = New-Object Drawing.Font('Segoe UI', 9.5)
+    $form.ClientSize = New-Object Drawing.Size(500, 290)
+
+    $intro = New-Object Windows.Forms.Label
+    $intro.Text = 'Paste the server URL and the agent token shown on the DeviceHub Settings page.'
+    if ($Note) { $intro.Text = $Note; $intro.ForeColor = [Drawing.Color]::DarkGoldenrod }
+    $intro.SetBounds(20, 14, 460, 40)
+    $form.Controls.Add($intro)
+
+    $urlLabel = New-Object Windows.Forms.Label
+    $urlLabel.Text = 'Server URL'
+    $urlLabel.SetBounds(20, 60, 460, 20)
+    $form.Controls.Add($urlLabel)
+    $urlBox = New-Object Windows.Forms.TextBox
+    $urlBox.SetBounds(20, 82, 460, 26)
+    $urlBox.Text = $Url
+    $form.Controls.Add($urlBox)
+
+    $tokenLabel = New-Object Windows.Forms.Label
+    $tokenLabel.Text = 'Agent token'
+    $tokenLabel.SetBounds(20, 120, 460, 20)
+    $form.Controls.Add($tokenLabel)
+    $tokenBox = New-Object Windows.Forms.TextBox
+    $tokenBox.SetBounds(20, 142, 460, 26)
+    $tokenBox.UseSystemPasswordChar = $true
+    $form.Controls.Add($tokenBox)
+
+    $show = New-Object Windows.Forms.CheckBox
+    $show.Text = 'Show token'
+    $show.SetBounds(20, 172, 200, 22)
+    $show.Add_CheckedChanged({ $tokenBox.UseSystemPasswordChar = -not $show.Checked })
+    $form.Controls.Add($show)
+
+    $status = New-Object Windows.Forms.Label
+    $status.SetBounds(20, 198, 460, 40)
+    $status.ForeColor = [Drawing.Color]::Firebrick
+    $form.Controls.Add($status)
+
+    $install = New-Object Windows.Forms.Button
+    $install.Text = 'Check and install'
+    $install.SetBounds(240, 246, 140, 30)
+    $form.Controls.Add($install)
+    $form.AcceptButton = $install
+
+    $cancel = New-Object Windows.Forms.Button
+    $cancel.Text = 'Cancel'
+    $cancel.SetBounds(390, 246, 90, 30)
+    $cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($cancel)
+    $form.CancelButton = $cancel
+
+    $state = @{ Result = $null }
+    $install.Add_Click({
+        $status.ForeColor = [Drawing.Color]::DimGray
+        $status.Text = 'Checking with the server...'
+        $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+        $form.Refresh()
+        try {
+            $u = $urlBox.Text.Trim().TrimEnd('/')
+            $t = $tokenBox.Text.Trim()
+            $problem = Get-ServerProblem $u
+            $check = $null
+            if (-not $problem) {
+                $check = Resolve-Token $u $t
+                $problem = $check.Problem
+            }
+            if ($problem) {
+                $status.ForeColor = [Drawing.Color]::Firebrick
+                $status.Text = $problem
+                return
+            }
+            $state.Result = [pscustomobject]@{ Url = $u; Token = $t; Device = $check.Device }
+            $form.DialogResult = [Windows.Forms.DialogResult]::OK
+            $form.Close()
+        } finally {
+            $form.Cursor = [Windows.Forms.Cursors]::Default
+        }
+    })
+
+    if ($Url) { $form.Add_Shown({ $tokenBox.Focus() }) } else { $form.Add_Shown({ $urlBox.Focus() }) }
+    [void]$form.ShowDialog()
+    $form.Dispose()
+    return $state.Result
+}
+
+function Read-SetupFromConsole([string]$Url, [string]$Note) {
+    # The same questions as the setup window, for -NoWindow.
+    if ($Note) { Write-Host $Note -ForegroundColor Yellow }
+    while ($true) {
+        if (-not $Url) { $Url = (Read-Host 'DeviceHub server URL (e.g. https://pi5.example.ts.net)').Trim().TrimEnd('/') }
+        $problem = Get-ServerProblem $Url
+        if (-not $problem) { break }
+        Write-Warning $problem
+        $Url = $null
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $secure = Read-Host -Prompt 'Agent token from the DeviceHub Settings page (input is hidden)' -AsSecureString
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim() }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        $check = Resolve-Token $Url $token
+        if ($check.Device) { return [pscustomobject]@{ Url = $Url; Token = $token; Device = $check.Device } }
+        Write-Warning $check.Problem
+    }
+    throw 'Giving up after 3 tokens. Issue a new one on the DeviceHub Settings page.'
+}
+
+function Show-Message([string]$Text, [string]$Icon = 'Information') {
+    # The result as a message box too, so it is seen even if the console is behind.
+    if (-not $UseWindow) { return }
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][Windows.Forms.MessageBox]::Show($Text, 'DeviceHub Agent setup', 'OK', $Icon)
 }
 
 # ------------------------------------------------------------------
@@ -153,6 +274,9 @@ $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script from an elevated PowerShell (Run as administrator).'
 }
+# A setup window when someone is at the desktop; console prompts otherwise.
+$UseWindow = [Environment]::UserInteractive -and -not $NoWindow
+
 # Windows PowerShell 5.1 may still default to TLS 1.0 for web requests.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -160,8 +284,15 @@ $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
 if (-not $uv) {
     $winget = (Get-Command winget -ErrorAction SilentlyContinue).Source
     if (-not $winget) { throw 'uv was not found on PATH. Install it from https://docs.astral.sh/uv/ and run this again.' }
-    $answer = Read-Host 'uv (the Python tool the agent is installed with) is missing. Install it with winget now? [Y/n]'
-    if ($answer -and $answer -notmatch '^[Yy]') { throw 'uv is required. Install it from https://docs.astral.sh/uv/ and run this again.' }
+    $question = 'uv (the Python tool the agent is installed with) is missing. Install it with winget now?'
+    if ($UseWindow) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $yes = [Windows.Forms.MessageBox]::Show($question, 'DeviceHub Agent setup', 'YesNo', 'Question') -eq 'Yes'
+    } else {
+        $answer = Read-Host "$question [Y/n]"
+        $yes = -not $answer -or $answer -match '^[Yy]'
+    }
+    if (-not $yes) { throw 'uv is required. Install it from https://docs.astral.sh/uv/ and run this again.' }
     Invoke-Native $winget @('install', '--id', 'astral-sh.uv', '--exact', '--accept-source-agreements', '--accept-package-agreements')
     # winget updates PATH for new shells only; pick uv up from the usual places.
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -190,35 +321,36 @@ if ($FromEnvFile) {
 if ($ServerUrl) { $url = $ServerUrl }
 if ($PSBoundParameters.ContainsKey('IntervalSeconds') -or -not $interval) { $interval = $IntervalSeconds }
 
-if (-not $url) { $url = Read-ServerUrl }
-$url = $url.TrimEnd('/')
-while (-not (Test-Server $url)) {
-    $url = Read-ServerUrl
-}
-if ($url -notmatch '^https://') {
-    Write-Warning "Server URL is not HTTPS ($url). That is only expected for local testing."
-}
-
-# Check the token with the server before changing anything on this computer.
+# Check the URL and token with the server before changing anything on this
+# computer. A re-install whose saved token still works asks for nothing.
+if ($url) { $url = $url.TrimEnd('/') }
 if ($ResetToken) { $token = $null }
 $device = $null
-if ($token) {
-    # A token from an earlier install (agent.env or -FromEnvFile). Say so, so a
-    # rejection is not mistaken for a problem with a token just pasted.
-    Write-Host 'Checking the token already saved on this computer...'
-    $device = Get-TokenDevice $url $token
+$note = $null
+if ($url -and $token) {
+    Write-Host 'Checking the server URL and token already saved on this computer...'
+    $problem = Get-ServerProblem $url
+    if (-not $problem) {
+        $check = Resolve-Token $url $token
+        $device = $check.Device
+        $problem = $check.Problem
+    }
     if (-not $device) {
-        Write-Host 'The saved token no longer works. Paste the new token from the Settings page.' -ForegroundColor Yellow
+        # Say it is the saved token, so this is not mistaken for a problem with a token just pasted.
+        $note = "The settings saved on this computer no longer work: $problem Paste the new token from the Settings page."
         $token = $null
     }
 }
-for ($attempt = 1; -not $device; $attempt++) {
-    $token = Read-Token
-    if (-not $token) { throw 'No token given.' }
-    $device = Get-TokenDevice $url $token
-    if (-not $device -and $attempt -ge 3) {
-        throw 'Giving up after 3 tokens. Issue a new one on the DeviceHub Settings page.'
-    }
+if (-not $device) {
+    if ($UseWindow) { $setup = Show-SetupWindow $url $note }
+    else { $setup = Read-SetupFromConsole $url $note }
+    if (-not $setup) { throw 'Setup cancelled; nothing was changed.' }
+    $url = $setup.Url
+    $token = $setup.Token
+    $device = $setup.Device
+}
+if ($url -notmatch '^https://') {
+    Write-Warning "Server URL is not HTTPS ($url). That is only expected for local testing."
 }
 Write-Host "Token belongs to: $($device.device_name)" -ForegroundColor Green
 
@@ -343,8 +475,11 @@ Write-Host ''
 if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Tail 10 }
 if ($state -ne 'Running') {
     Write-Warning 'The agent is not running. Check the log above and the task history in Task Scheduler.'
+    Show-Message "The agent was installed but is not running.`n`nLog: $LogFile" 'Warning'
     exit 1
 }
 Write-Host ''
 Write-Host 'Done. The agent now starts at boot without anyone logging on.' -ForegroundColor Green
 Write-Host 'Windows: make sure Tailscale has "Run unattended" enabled, or it will be offline until someone logs on.'
+Show-Message ("The DeviceHub agent is installed and running for $($device.device_name).`n`n" +
+    'It starts at boot without anyone logging on and shows up on the dashboard within a minute.')

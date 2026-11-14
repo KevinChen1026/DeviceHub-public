@@ -43,12 +43,15 @@
 
 ## 安裝
 
-在 repo 資料夾中**雙擊 `deploy\windows\install-agent.cmd`**，同意以系統管理員執行。安裝程式會依序詢問：
+在 repo 資料夾中**雙擊 `deploy\windows\install-agent.cmd`**，同意以系統管理員執行，會跳出「DeviceHub Agent setup」視窗：
 
-1. **server URL**：貼上「設定」頁顯示的網址（就是你開 Dashboard 的網址）。安裝程式會先確認連得到 DeviceHub；連不到時會提醒檢查 Tailscale，並請你重新輸入。
-2. **agent token**：貼上 Token（輸入不會顯示）。安裝程式會向伺服器確認 Token 有效，並顯示它屬於哪台設備；打錯或已撤銷時會請你重貼，最多三次。
+1. **Server URL**：貼上「設定」頁顯示的網址（就是你開 Dashboard 的網址）。
+2. **Agent token**：貼上 Token。顯示為圓點，可勾「Show token」確認。
+3. 按 **Check and install**。視窗會先確認連得到 DeviceHub、Token 有效，並顯示錯誤原因（例如提醒檢查 Tailscale、Token 已撤銷）；都正確才會關閉視窗開始安裝，完成時跳出結果。
 
-兩者都確認過才會開始安裝，所以填錯不會留下裝到一半的東西。電腦上沒有 `uv` 時，安裝程式會詢問是否用 winget 安裝。
+兩個欄位都是一般文字框，Ctrl+V 和右鍵貼上都能用。兩者都確認過才會開始安裝，所以填錯不會留下裝到一半的東西。電腦上沒有 `uv` 時，安裝程式會詢問是否用 winget 安裝。重新安裝時，如果原本存的 Token 還有效，就不會再問。
+
+遠端連線、沒有桌面可用時，加上 `-NoWindow` 改在主控台輸入。
 
 也可以在系統管理員 PowerShell 直接執行，並用參數帶入網址：
 
@@ -74,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1 -Fro
 powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1
 ```
 
-要更換 Token：在「設定」頁發行新的，執行安裝腳本並加上 `-ResetToken`，確認新 Token 在回報後，再撤銷舊的。
+要更換 Token：在「設定」頁發行新的，執行安裝腳本並加上 `-ResetToken`（或先撤銷舊的，再雙擊 `install-agent.cmd`，視窗會請你貼新的）。
 
 ## 移除
 
