@@ -2,7 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import make_settings
+from conftest import heartbeat_body, make_settings
 
 URL = "/api/settings/devices"
 WRITE = {"X-DeviceHub-Request": "1"}
@@ -135,3 +135,75 @@ def test_settings_need_a_user(tmp_path):
     with TestClient(create_app(settings)) as prod_client:
         assert prod_client.get(URL).status_code == 401
         assert prod_client.post(URL, json=_home(), headers=WRITE).status_code == 401
+
+
+# ---------- agent tokens ----------
+
+TOKENS = "/api/settings/tokens"
+
+
+def _device(client, **overrides) -> int:
+    return client.post(URL, json=_home(**overrides), headers=WRITE).json()["id"]
+
+
+def _heartbeat(client, token: str) -> int:
+    response = client.post(
+        "/api/agent/heartbeat", json=heartbeat_body(), headers={"Authorization": f"Bearer {token}"}
+    )
+    return response.status_code
+
+
+def test_issued_token_is_shown_once_and_works(client):
+    device_id = _device(client)
+    response = client.post(f"{URL}/{device_id}/tokens", headers=WRITE)
+    assert response.status_code == 201
+    body = response.json()
+    token = body["token"]
+    assert token.startswith("dh_")
+    assert body["info"]["device_name"] == "DESKTOP"
+    assert _heartbeat(client, token) == 200
+
+    listed = client.get(TOKENS).json()["tokens"]
+    assert [t["token_prefix"] for t in listed] == [token[:10]]
+    # The list never carries the token itself.
+    assert token not in client.get(TOKENS).text
+    # The use shows up before the next flush to the database.
+    assert listed[0]["last_used_at"] is not None
+
+
+def test_revoked_token_stops_working_at_once(client):
+    device_id = _device(client)
+    issued = client.post(f"{URL}/{device_id}/tokens", headers=WRITE).json()
+    token_id = issued["info"]["id"]
+    response = client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE)
+    assert response.status_code == 200
+    first = response.json()["revoked_at"]
+    assert first is not None
+    assert _heartbeat(client, issued["token"]) == 401
+    # Revoking again keeps the first time.
+    again = client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE).json()
+    assert again["revoked_at"] == first
+
+
+def test_a_new_token_leaves_the_old_one_working(client):
+    device_id = _device(client)
+    old = client.post(f"{URL}/{device_id}/tokens", headers=WRITE).json()["token"]
+    new = client.post(f"{URL}/{device_id}/tokens", headers=WRITE).json()["token"]
+    assert (_heartbeat(client, old), _heartbeat(client, new)) == (200, 200)
+
+
+def test_no_agent_tokens_for_agentless_devices(client):
+    device_id = _device(client, name="NAS", device_type="nas", mac_address="", wol_enabled=False)
+    assert client.post(f"{URL}/{device_id}/tokens", headers=WRITE).status_code == 400
+
+
+@pytest.mark.parametrize("path", [f"{URL}/1/tokens", f"{TOKENS}/1/revoke"])
+def test_token_writes_need_the_dashboard_header(client, path):
+    _device(client)
+    client.post(f"{URL}/1/tokens", headers=WRITE)
+    assert client.post(path).status_code == 403
+
+
+def test_tokens_of_missing_things_are_404(client):
+    assert client.post(f"{URL}/999/tokens", headers=WRITE).status_code == 404
+    assert client.post(f"{TOKENS}/999/revoke", headers=WRITE).status_code == 404

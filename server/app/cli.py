@@ -17,11 +17,11 @@ from datetime import datetime
 from sqlalchemy import select
 
 from app.config import Settings
-from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
+from app.core.auth import new_agent_token
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
 from app.database import make_engine, make_session_factory, run_migrations
-from app.models import DEVICE_TYPES, NETWORK_LOCATIONS, TOKEN_TYPE_AGENT, ApiToken, Device
+from app.models import DEVICE_TYPES, NETWORK_LOCATIONS, ApiToken, Device
 
 
 def _fail(message: str) -> int:
@@ -106,16 +106,8 @@ def issue_token(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.device))
     if device is None:
         return _fail(f"device {args.device!r} not found; run add-device first")
-    token = generate_token()
-    session.add(
-        ApiToken(
-            token_type=TOKEN_TYPE_AGENT,
-            device_id=device.id,
-            name=f"agent:{device.name}",
-            token_hash=hash_token(token),
-            token_prefix=token[:TOKEN_PREFIX_LENGTH],
-        )
-    )
+    row, token = new_agent_token(device)
+    session.add(row)
     session.commit()
     print(f"agent token for {device.name!r} (shown once, store it in the agent's .env):")
     print(token)

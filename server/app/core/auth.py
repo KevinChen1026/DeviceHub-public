@@ -28,6 +28,22 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def new_agent_token(device: Device) -> tuple[ApiToken, str]:
+    """A fresh agent token row for `device` and the plain token.
+
+    The plain token is returned once to show the user; only its hash is kept.
+    """
+    token = generate_token()
+    row = ApiToken(
+        token_type=TOKEN_TYPE_AGENT,
+        device_id=device.id,
+        name=f"agent:{device.name}",
+        token_hash=hash_token(token),
+        token_prefix=token[:TOKEN_PREFIX_LENGTH],
+    )
+    return row, token
+
+
 @dataclass(frozen=True)
 class AgentIdentity:
     token_id: int

@@ -228,6 +228,11 @@ class StateStore:
         live.dirty = True
         return True
 
+    def token_last_used(self) -> dict[int, datetime]:
+        """Token uses seen since the last flush (newer than the database)."""
+        with self._lock:
+            return dict(self._token_last_used)
+
     def get(self, device_id: int) -> LiveDevice | None:
         with self._lock:
             live = self._devices.get(device_id)

@@ -1,4 +1,4 @@
-"""Device settings for the 設定 page: list, add and edit devices.
+"""設定 page: devices (list, add, edit) and agent tokens (list, issue, revoke).
 
 Changes need the dashboard user and the dashboard's own request header
 (require_dashboard_write). Devices are switched off with `enabled`, never
@@ -11,10 +11,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.core.auth import require_dashboard_write, require_user
+from app.core.auth import new_agent_token, require_dashboard_write, require_user
 from app.core.monitor import probe_host
-from app.models import Device
-from app.schemas.settings import DeviceSettingsIn, DeviceSettingsListOut, DeviceSettingsOut
+from app.core.status import AGENTLESS_TYPES
+from app.core.timeutil import utcnow
+from app.models import ApiToken, Device
+from app.schemas.settings import (
+    DeviceSettingsIn,
+    DeviceSettingsListOut,
+    DeviceSettingsOut,
+    IssuedTokenOut,
+    TokenListOut,
+    TokenOut,
+)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -98,3 +107,77 @@ def update_device(
             raise _name_taken() from None
         session.refresh(device)
         return _out(device)
+
+
+# ---------- tokens ----------
+
+
+def _token_out(token: ApiToken, names: dict[int, str], used: dict[int, object]) -> TokenOut:
+    # The store holds uses newer than the last flush to the database.
+    last_used = used.get(token.id) or token.last_used_at
+    return TokenOut(
+        id=token.id,
+        token_type=token.token_type,
+        name=token.name,
+        device_id=token.device_id,
+        device_name=names.get(token.device_id) if token.device_id else None,
+        token_prefix=token.token_prefix,
+        created_at=token.created_at,
+        last_used_at=last_used,
+        expires_at=token.expires_at,
+        revoked_at=token.revoked_at,
+    )
+
+
+def _device_names(session) -> dict[int, str]:
+    return dict(session.execute(select(Device.id, Device.name)).all())
+
+
+@router.get("/tokens", response_model=TokenListOut)
+def list_tokens(request: Request, _user: User) -> TokenListOut:
+    """All tokens, newest first; revoked ones stay listed for reference."""
+    used = request.app.state.store.token_last_used()
+    with request.app.state.session_factory() as session:
+        tokens = session.scalars(select(ApiToken).order_by(ApiToken.id.desc())).all()
+        names = _device_names(session)
+        return TokenListOut(tokens=[_token_out(t, names, used) for t in tokens])
+
+
+@router.post(
+    "/devices/{device_id}/tokens",
+    response_model=IssuedTokenOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def issue_agent_token(device_id: int, request: Request, _user: User) -> IssuedTokenOut:
+    """A new agent token for the device. Older tokens keep working until revoked,
+    so the agent can be switched over before the old one is turned off."""
+    with request.app.state.session_factory() as session:
+        device = session.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        if device.device_type in AGENTLESS_TYPES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "這類設備不使用 Agent")
+        row, token = new_agent_token(device)
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return IssuedTokenOut(token=token, info=_token_out(row, {device.id: device.name}, {}))
+
+
+@router.post(
+    "/tokens/{token_id}/revoke",
+    response_model=TokenOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def revoke_token(token_id: int, request: Request, _user: User) -> TokenOut:
+    """Stop accepting a token at once. Revoking twice keeps the first time."""
+    with request.app.state.session_factory() as session:
+        token = session.get(ApiToken, token_id)
+        if token is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "token not found")
+        if token.revoked_at is None:
+            token.revoked_at = utcnow()
+            session.commit()
+            session.refresh(token)
+        return _token_out(token, _device_names(session), {})

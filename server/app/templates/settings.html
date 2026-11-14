@@ -2,7 +2,7 @@
 {% from "_macros.html" import page_head %}
 
 {% block content %}
-{{ page_head(page.title, user, summary="設備與連線方式。通知、Token 與資料保存之後加入。") }}
+{{ page_head(page.title, user, summary="設備、連線方式與 Agent Token。通知與資料保存之後加入。") }}
 <p class="banner" id="notice" role="status" hidden><span id="notice-text"></span></p>
 
 <section class="card" aria-labelledby="devices-title">
@@ -107,6 +107,52 @@
 <section class="card" id="next-step" hidden>
   <h2>下一步：安裝 Agent</h2>
   <p class="section-note" id="next-step-text"></p>
+  <div><button type="button" class="button is-primary" id="next-step-issue">發行 Agent Token</button></div>
+</section>
+
+<section class="card token-reveal" id="token-reveal" aria-labelledby="reveal-title" hidden>
+  <h2 id="reveal-title">Agent Token</h2>
+  <p class="form-error is-note">這個 Token 只顯示這一次。關閉後就看不到了；遺失的話重新發行一個即可。</p>
+  <div class="copy-field">
+    <span class="num" id="reveal-token"></span>
+    <button type="button" class="button" id="reveal-copy">複製 Token</button>
+  </div>
+  <p class="section-note">在該台 Windows 電腦以系統管理員開啟 PowerShell，於 DeviceHub 資料夾執行下面的指令，出現提示時貼上 Token：</p>
+  <pre class="env-block num" id="reveal-command"></pre>
+  <p class="section-note">已經裝過 Agent、只是要換 Token 的話，執行 <code>.\deploy\windows\install-agent.ps1 -ResetToken</code>。換好後，記得撤銷舊的 Token。</p>
+  <div class="form-actions">
+    <button type="button" class="button" id="reveal-close">我已存好，關閉</button>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="tokens-title">
+  <div class="section-head">
+    <div>
+      <h2 id="tokens-title">Agent Token</h2>
+      <p class="section-note">只儲存雜湊值，完整 Token 只在發行時顯示一次。舊 Token 在撤銷前仍可使用。</p>
+    </div>
+    <div class="issue-controls">
+      <label class="visually-hidden" for="issue-device">要發行 Token 的設備</label>
+      <select id="issue-device" class="select"></select>
+      <button type="button" class="button is-primary" id="issue-token">發行 Token</button>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="settings-table">
+      <thead>
+        <tr>
+          <th>設備</th>
+          <th>前綴</th>
+          <th>發行</th>
+          <th>最後使用</th>
+          <th>狀態</th>
+          <th><span class="visually-hidden">操作</span></th>
+        </tr>
+      </thead>
+      <tbody id="token-rows"></tbody>
+    </table>
+  </div>
+  <p class="section-note" id="no-tokens" hidden>還沒有 Token。</p>
 </section>
 {% endblock %}
 

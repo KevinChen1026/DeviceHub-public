@@ -127,3 +127,28 @@ class DeviceSettingsOut(BaseModel):
 
 class DeviceSettingsListOut(BaseModel):
     devices: list[DeviceSettingsOut]
+
+
+class TokenOut(BaseModel):
+    id: int
+    token_type: str
+    name: str
+    device_id: int | None
+    device_name: str | None
+    # First characters of the token, to tell tokens apart; never the whole token.
+    token_prefix: str
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+
+
+class TokenListOut(BaseModel):
+    tokens: list[TokenOut]
+
+
+class IssuedTokenOut(BaseModel):
+    """Returned once, when the token is created. Only its hash is stored."""
+
+    token: str
+    info: TokenOut

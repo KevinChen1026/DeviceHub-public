@@ -61,7 +61,7 @@ uv sync
 
    在 `.env` 中設定 `DEVICEHUB_DEV_USER=dev@localhost`。
 
-2. 註冊設備並發行 Agent Token（Token 只顯示一次）。設備可以在 Dashboard 的「設定」頁新增，或用指令：
+2. 註冊設備並發行 Agent Token（Token 只顯示一次）。兩者都可以在 Dashboard 的「設定」頁完成，或用指令：
 
    ```bash
    uv run devicehub-admin add-device MY-LAPTOP --type laptop --location remote --tailscale my-laptop.tail1234.ts.net

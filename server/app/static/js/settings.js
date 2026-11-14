@@ -23,6 +23,10 @@ const notice = document.getElementById("notice");
 const noticeText = document.getElementById("notice-text");
 const nextStep = document.getElementById("next-step");
 const nextStepText = document.getElementById("next-step-text");
+const nextStepIssue = document.getElementById("next-step-issue");
+
+// Device types that never run an agent (app/core/status.py AGENTLESS_TYPES).
+const AGENTLESS = new Set(["nas"]);
 
 let devices = [];
 // null while adding a new device.
@@ -66,6 +70,7 @@ async function loadDevices() {
   }
   rows.replaceChildren(...devices.map(row));
   noDevices.hidden = devices.length > 0;
+  fillIssuePicker();
 }
 
 // ---------- form ----------
@@ -215,13 +220,13 @@ form.addEventListener("submit", async (event) => {
     closeForm();
     await loadDevices();
     if (adding) {
+      const agentless = AGENTLESS.has(body.device_type);
       nextStep.hidden = false;
-      nextStepText.replaceChildren(
-        `「${body.name}」已新增。${body.device_type === "nas" ? "NAS 不需要 Agent。" : "要讓它回報狀態，先在 Pi 上發行 Agent Token："}`,
-        ...(body.device_type === "nas"
-          ? []
-          : [el("br"), el("code", {}, `devicehub-admin issue-token "${body.name}"`), el("br"), "之後會改成直接在這一頁發行。"]),
-      );
+      nextStepIssue.hidden = agentless;
+      nextStepIssue.dataset.deviceId = String(body.id);
+      nextStepText.textContent = agentless
+        ? `「${body.name}」已新增。這類設備不需要 Agent，伺服器會直接檢查它。`
+        : `「${body.name}」已新增。要讓它回報狀態，先發行一個 Agent Token，再到那台電腦安裝 Agent。`;
     }
   } catch (error) {
     showErrors([`無法連線到伺服器（${error.message}）。`]);
@@ -239,7 +244,133 @@ for (const name of ["lan_ip", "tailscale_address", "probe_port"]) {
 document.getElementById("add-device").addEventListener("click", () => openForm());
 document.getElementById("cancel").addEventListener("click", closeForm);
 
+// ---------- agent tokens ----------
+
+const TOKEN_API = "/api/settings/tokens";
+const tokenRows = document.getElementById("token-rows");
+const noTokens = document.getElementById("no-tokens");
+const issueDevice = document.getElementById("issue-device");
+const reveal = document.getElementById("token-reveal");
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+
+function when(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function tokenRow(token) {
+  const revoked = token.revoked_at !== null;
+  const state = revoked
+    ? el("span", { className: "faint" }, `已撤銷 ${when(token.revoked_at)}`)
+    : el("span", { className: "status-text online" }, "有效");
+  let action = null;
+  if (!revoked) {
+    action = el("button", { type: "button", className: "button" }, "撤銷");
+    action.addEventListener("click", () => revokeToken(token));
+  }
+  return el(
+    "tr",
+    { className: revoked ? "is-disabled" : "" },
+    el("td", {}, token.device_name ?? token.name),
+    el("td", { className: "num" }, `${token.token_prefix}…`),
+    el("td", { className: "num muted" }, when(token.created_at)),
+    el("td", { className: "num muted" }, token.last_used_at ? when(token.last_used_at) : "尚未使用"),
+    el("td", {}, state),
+    el("td", { className: "row-actions" }, action),
+  );
+}
+
+async function loadTokens() {
+  try {
+    const response = await fetch(TOKEN_API, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const { tokens } = await response.json();
+    tokenRows.replaceChildren(...tokens.map(tokenRow));
+    noTokens.hidden = tokens.length > 0;
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `無法讀取 Token 清單（${error.message}）。`;
+  }
+}
+
+/** Devices that can get an agent token, for the 發行 picker. */
+function fillIssuePicker() {
+  const eligible = devices.filter((d) => d.enabled && !AGENTLESS.has(d.device_type));
+  const keep = issueDevice.value;
+  issueDevice.replaceChildren(
+    ...eligible.map((d) => el("option", { value: String(d.id) }, d.name)),
+  );
+  if (eligible.some((d) => String(d.id) === keep)) issueDevice.value = keep;
+  document.getElementById("issue-token").disabled = eligible.length === 0;
+}
+
+function showToken(token, deviceName) {
+  document.getElementById("reveal-title").textContent = `${deviceName} 的 Agent Token`;
+  document.getElementById("reveal-token").textContent = token;
+  document.getElementById("reveal-command").textContent =
+    String.raw`.\deploy\windows\install-agent.ps1 -ServerUrl ` + window.location.origin;
+  reveal.hidden = false;
+  reveal.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function issueToken(deviceId) {
+  try {
+    const response = await fetch(`${API}/${deviceId}/tokens`, { method: "POST", headers: WRITE_HEADERS });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    nextStep.hidden = true;
+    showToken(body.token, body.info.device_name);
+    await loadTokens();
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `發行失敗（${error.message}）。`;
+  }
+}
+
+async function revokeToken(token) {
+  const label = `${token.device_name ?? token.name}（${token.token_prefix}…）`;
+  if (!window.confirm(`撤銷 ${label}？\n使用這個 Token 的 Agent 會立刻無法回報。`)) return;
+  try {
+    const response = await fetch(`${TOKEN_API}/${token.id}/revoke`, { method: "POST", headers: WRITE_HEADERS });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    await loadTokens();
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `撤銷失敗（${error.message}）。`;
+  }
+}
+
+document.getElementById("issue-token").addEventListener("click", () => {
+  if (issueDevice.value) issueToken(issueDevice.value);
+});
+nextStepIssue.addEventListener("click", () => issueToken(nextStepIssue.dataset.deviceId));
+
+document.getElementById("reveal-copy").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText(document.getElementById("reveal-token").textContent);
+    button.textContent = "已複製";
+  } catch {
+    window.getSelection().selectAllChildren(document.getElementById("reveal-token"));
+    button.textContent = "請手動複製";
+  }
+  setTimeout(() => {
+    button.textContent = "複製 Token";
+  }, 2000);
+});
+
+document.getElementById("reveal-close").addEventListener("click", () => {
+  // The token is gone from the page once closed; only its hash is on the server.
+  document.getElementById("reveal-token").textContent = "";
+  reveal.hidden = true;
+});
+
 await loadDevices();
+await loadTokens();
 
 // /settings?device=3 opens that device's form (linked from the detail page).
 const wanted = Number(new URLSearchParams(window.location.search).get("device"));

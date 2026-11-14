@@ -747,6 +747,33 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 }
 .form-actions { display: flex; gap: 8px; }
 
+.issue-controls { display: flex; gap: 8px; align-items: center; }
+.select {
+  height: 32px;
+  max-width: 220px;
+  padding: 0 8px;
+  border: 1px solid var(--line-control);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.token-reveal { border-color: #3d5068; }
+.form-error.is-note { background: var(--warn-bg); }
+.env-block {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  font-size: 13px;
+  white-space: pre;
+}
+.token-reveal .copy-field > span { white-space: normal; overflow-wrap: anywhere; }
+
 /* ---------- Small screens: sidebar becomes a bottom tab bar ---------- */
 
 @media (max-width: 760px) {
