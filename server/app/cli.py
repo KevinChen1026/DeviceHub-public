@@ -8,17 +8,28 @@ The dashboard's 設定 page does the same; this is for scripts and recovery.
 uv run devicehub-admin issue-token KEVIN-LAPTOP
 uv run devicehub-admin list
 uv run devicehub-admin revoke-token dh_AbCdEfG
+
+Put a backup back (plan 11.5). Stop the server first:
+uv run devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
 """
 
 import argparse
+import os
+import shutil
+import socket
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import select
 
 from app.config import Settings
+from app.core import dblock
 from app.core.audit import CLI_ACTOR, record
 from app.core.auth import new_agent_token
+from app.core.backup import integrity_problem
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
 from app.database import make_engine, make_session_factory, run_migrations
@@ -169,6 +180,91 @@ def list_all(session, _args) -> int:
     return 0
 
 
+def _server_answers(settings: Settings) -> bool:
+    host = "127.0.0.1" if settings.host in ("0.0.0.0", "::") else settings.host
+    try:
+        with socket.create_connection((host, settings.port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def _looks_like_devicehub(path: Path) -> bool:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'devices'"
+        ).fetchone()
+    return row is not None
+
+
+def restore(settings: Settings, args) -> int:
+    """Replace the database with a backup. The current one is kept under a new name."""
+    backup = Path(args.file).resolve()
+    db_path = settings.db_path.resolve()
+    if not backup.is_file():
+        return _fail(f"backup file {backup} not found")
+    if backup == db_path:
+        return _fail("that is the live database, not a backup")
+
+    # Swapping the file under a running server would lose whatever it writes
+    # afterwards and can corrupt the restored database, so two checks:
+    # 1. The lock the server holds on <database>.lock while it runs. It follows
+    #    the database file itself, whatever address the server listens on, and
+    #    the system releases it when the server dies, so it is never stale.
+    #    Holding it here also keeps a server from starting halfway through.
+    # 2. A connection attempt to DEVICEHUB_HOST:PORT, for a server that does not
+    #    take the lock: one from before 0.5.0 that was updated on disk but not
+    #    restarted yet.
+    try:
+        lock = dblock.acquire(db_path)
+    except dblock.DatabaseInUse:
+        return _fail(
+            "the DeviceHub server is running on this database; stop it first "
+            "(sudo systemctl stop devicehub-api)"
+        )
+    try:
+        if _server_answers(settings):
+            return _fail(
+                f"something is listening on {settings.host}:{settings.port}; "
+                "stop the DeviceHub server first (sudo systemctl stop devicehub-api)"
+            )
+        problem = integrity_problem(backup)
+        if problem is not None:
+            return _fail(f"{backup.name} failed the integrity check, nothing changed: {problem}")
+        if not _looks_like_devicehub(backup):
+            return _fail(f"{backup.name} is not a DeviceHub database, nothing changed")
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Copy first: if the copy fails (disk full), the current database is untouched.
+        incoming = db_path.with_name(db_path.name + ".restoring")
+        shutil.copyfile(backup, incoming)
+        os.chmod(incoming, 0o600)
+
+        aside = f"{db_path.name}.before-restore-{datetime.now():%Y%m%d-%H%M%S}"
+        kept = []
+        # The -wal and -shm files belong to the old database. Left behind, SQLite
+        # would replay them into the restored one; moved along under matching
+        # names, the old database stays complete and can still be opened.
+        for suffix in ("", "-wal", "-shm"):
+            old = db_path.with_name(db_path.name + suffix)
+            if old.exists():
+                old.rename(db_path.with_name(aside + suffix))
+                kept.append(aside + suffix)
+        os.replace(incoming, db_path)
+    finally:
+        dblock.release(lock)
+
+    print(f"checked {backup.name}: integrity ok")
+    if kept:
+        print(f"kept the previous database in {db_path.parent} as: {', '.join(kept)}")
+    else:
+        print("there was no previous database")
+    print(f"restored {backup} -> {db_path}")
+    print("start the server now (sudo systemctl start devicehub-api); it brings an older")
+    print("backup up to the current schema on startup.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="devicehub-admin", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -195,8 +291,14 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("list", help="list devices and tokens")
     p.set_defaults(func=list_all)
 
+    p = sub.add_parser("restore", help="replace the database with a backup (server stopped)")
+    p.add_argument("file", help="a devicehub-YYYYMMDD-HHMM.db backup file")
+
     args = parser.parse_args(argv)
     settings = Settings()
+    if args.command == "restore":
+        # Before anything opens the database or migrates it.
+        return restore(settings, args)
     run_migrations(settings.database_url)
     engine = make_engine(settings.database_url)
     try:

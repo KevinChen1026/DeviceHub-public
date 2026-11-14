@@ -23,6 +23,8 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "probe_interval_s": 3600,
         # Same for rollups: tests call Maintenance.run() with their own clock.
         "rollup_interval_s": 3600,
+        # No scheduled backup at startup: tests call BackupService themselves.
+        "backup_time": "off",
     }
     values.update(overrides)
     # _env_file=None: tests must not pick up the developer's real .env.

@@ -34,7 +34,12 @@ Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一�
 
 設定頁可以新增、編輯、刪除設備，發行、撤銷、移除 Agent Token；刪除設備要輸入名稱確認，會連同它的歷史資料一併移除。這些變更都記在設定頁的「操作紀錄」，設備或 Token 刪除後紀錄仍保留 2 年。
 
-尚未包含：Pi 本機監控、每日資料庫備份（以上完成即為 MVP），以及休眠判斷（需要 Agent 的休眠通知）。各階段的進度見規劃書第 14 節。
+伺服器每天 03:30 備份資料庫（線上快照，通過完整性檢查才保留），本機留最近 7 份；設定 `DEVICEHUB_BACKUP_COPY_DIR` 後再複製一份到掛載的 NAS 共用資料夾。當時沒開機的話啟動後補做。設定頁的「備份」卡片顯示最近一次的結果與「立即備份」，超過 26 小時沒有成功的備份會以警示色標示。還原用 `devicehub-admin restore <備份檔>`（伺服器要先停止），NAS 掛載與還原步驟見 [docs/deployment.md](docs/deployment.md#資料庫備份)（規劃書 11.5）。
+
+- `GET /api/settings/backups`：最近一次備份、本機保留的備份檔、是否該注意（`stale`）。
+- `POST /api/settings/backups`：立即備份，完成後回傳結果；寫入操作紀錄。
+
+尚未包含：Pi 本機監控（完成即為 MVP），以及休眠判斷（需要 Agent 的休眠通知）。各階段的進度見規劃書第 14 節。
 
 ## 專案結構
 
@@ -108,6 +113,12 @@ uv run devicehub-admin list
 
 ```bash
 uv run devicehub-admin revoke-token dh_AbCdEfG
+```
+
+還原備份（伺服器要先停止；目前的資料庫會改名保留）：
+
+```bash
+uv run devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
 ```
 
 資料庫 schema 由 Alembic 管理，伺服器與管理指令啟動時會自動升級到最新版本。

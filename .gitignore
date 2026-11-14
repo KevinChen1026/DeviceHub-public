@@ -20,6 +20,10 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+# Held by the running server; left by `devicehub-admin restore`
+*.db.lock
+*.db.before-restore-*
+*.db.restoring
 *.sqlite3
 backups/
 

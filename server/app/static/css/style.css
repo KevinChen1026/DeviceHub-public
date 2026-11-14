@@ -573,6 +573,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 .status-cell-value.warn { color: var(--warn); }
 .status-cell-value.bad { color: var(--warn-text); }
 .status-cell-detail { color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+/* Inside a card (設定 › 備份) the card already is the surface. */
+.card .status-grid { border-radius: var(--radius-control); background: none; }
 
 .detail-columns { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
 .detail-main { flex: 2 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }

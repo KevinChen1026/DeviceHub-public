@@ -2,7 +2,7 @@
 {% from "_macros.html" import page_head %}
 
 {% block content %}
-{{ page_head(page.title, user, summary="設備、連線方式與 Agent Token。通知與資料保存之後加入。") }}
+{{ page_head(page.title, user, summary="設備、連線方式、Agent Token 與資料庫備份。通知與資料保存之後加入。") }}
 <p class="banner" id="notice" role="status" hidden><span id="notice-text"></span></p>
 
 <section class="card" aria-labelledby="devices-title">
@@ -177,10 +177,36 @@
   <p class="section-note" id="no-tokens" hidden>還沒有 Token。</p>
 </section>
 
+<section class="card" id="backup-card" aria-labelledby="backup-title">
+  <div class="section-head">
+    <div>
+      <h2 id="backup-title">備份</h2>
+      <p class="section-note" id="backup-note">資料庫的每日快照。備份檔包含設備資訊、操作紀錄與 Token 雜湊。</p>
+    </div>
+    <button type="button" class="button is-primary" id="backup-now">立即備份</button>
+  </div>
+  <p class="form-error" id="backup-warning" role="status" hidden></p>
+  <div class="status-grid" id="backup-summary" aria-label="最近一次備份"></div>
+  <div class="table-wrap">
+    <table class="settings-table">
+      <thead>
+        <tr>
+          <th>本機保留的備份</th>
+          <th>時間</th>
+          <th>大小</th>
+        </tr>
+      </thead>
+      <tbody id="backup-rows"></tbody>
+    </table>
+  </div>
+  <p class="section-note" id="no-backups" hidden>還沒有備份檔。</p>
+  <p class="section-note">還原要在 Pi 上執行：先停止服務，再執行 <code>devicehub-admin restore &lt;備份檔&gt;</code>，步驟見 <code>docs/deployment.md</code>。</p>
+</section>
+
 <details class="card collapsible" id="audit-card">
   <summary>
     <h2 id="audit-title">操作紀錄</h2>
-    <span class="section-note">誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token。預設收起。</span>
+    <span class="section-note">誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token，誰按了立即備份。預設收起。</span>
   </summary>
   <p class="section-note">只記名稱與時間，不記欄位值與 Token 內容；保留 2 年。</p>
   <div class="table-wrap">

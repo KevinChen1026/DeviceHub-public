@@ -1,5 +1,5 @@
 """設定 page: devices (list, add, edit, delete), agent tokens (list, issue, revoke,
-remove) and the audit trail of those changes.
+remove), the audit trail of those changes, and database backups.
 
 Changes need the dashboard user and the dashboard's own request header
 (require_dashboard_write). Switching a device off with `enabled` keeps its
@@ -26,6 +26,7 @@ from app.models import (
     AUDIT_TOKEN_ISSUED,
     AUDIT_TOKEN_REMOVED,
     AUDIT_TOKEN_REVOKED,
+    BACKUP_MANUAL,
     ApiToken,
     AuditLog,
     Device,
@@ -33,6 +34,8 @@ from app.models import (
 )
 from app.schemas.settings import (
     AuditListOut,
+    BackupRunOut,
+    BackupStatusOut,
     DeviceSettingsIn,
     DeviceSettingsListOut,
     DeviceSettingsOut,
@@ -344,3 +347,30 @@ def list_audit(
             select(AuditLog).order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc()).limit(limit)
         ).all()
         return AuditListOut(entries=list(entries))
+
+
+# ---------- backups ----------
+
+
+@router.get("/backups", response_model=BackupStatusOut)
+def backup_status(request: Request, _user: User) -> BackupStatusOut:
+    """The latest backup, the local backup files, and whether to worry."""
+    return BackupStatusOut.model_validate(request.app.state.backups.status())
+
+
+@router.post(
+    "/backups",
+    response_model=BackupRunOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def backup_now(request: Request, user: User) -> BackupRunOut:
+    """Make a backup now and answer when it is done (立即備份).
+
+    A backup that fails is still an answer, with status "failed". While another
+    backup is running this waits for it and returns that one; the audit entry
+    is written with the backup this request started, so there is none then.
+    """
+    backup, started = request.app.state.backups.run(BACKUP_MANUAL, user)
+    if backup is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "備份沒有完成，請再試一次")
+    return BackupRunOut(backup=backup, started=started)
