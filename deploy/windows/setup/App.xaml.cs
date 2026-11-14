@@ -11,9 +11,22 @@ namespace DeviceHubSetup
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            DispatcherUnhandledException += OnUnexpectedError;
             bool uninstall = e.Args.Contains("--uninstall", StringComparer.OrdinalIgnoreCase);
 #if DEBUG
             // Development only: render every page to PNG files for review.
+            int back = Array.IndexOf(e.Args, "--backtest");
+            if (back >= 0 && back + 3 < e.Args.Length)
+            {
+                var tester = new MainWindow(snapshot: true);
+                tester.Show();
+                tester.Dispatcher.InvokeAsync(async () =>
+                {
+                    await tester.BackTestAsync(e.Args[back + 1], e.Args[back + 2], e.Args[back + 3]);
+                    Shutdown();
+                });
+                return;
+            }
             int snap = Array.IndexOf(e.Args, "--snapshot");
             if (snap >= 0 && snap + 3 < e.Args.Length)
             {
@@ -44,6 +57,21 @@ namespace DeviceHubSetup
 
             var window = new MainWindow(uninstall);
             window.Show();
+        }
+
+        /// <summary>
+        /// A bug must not leave a frozen or vanished window: say what happened, keep the
+        /// details in %TEMP%\DeviceHubSetup-error.log, and let the window carry on.
+        /// </summary>
+        void OnUnexpectedError(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+        {
+            string log = Path.Combine(Path.GetTempPath(), "DeviceHubSetup-error.log");
+            try { File.AppendAllText(log, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {Paths.Version}\r\n{e.Exception}\r\n\r\n"); }
+            catch { }
+            MessageBox.Show(
+                $"安裝程式發生未預期的錯誤：{e.Exception.Message}\n\n詳細內容已存到 {log}",
+                "DeviceHub Agent 安裝程式", MessageBoxButton.OK, MessageBoxImage.Error);
+            e.Handled = true;
         }
 
         static bool RunningFromAppDir()

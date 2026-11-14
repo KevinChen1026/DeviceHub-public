@@ -3,6 +3,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,10 +21,16 @@ namespace DeviceHubSetup
         // Install: a new computer. Update: the agent is already here.
         bool updating;
         bool busy;
+        // What this computer already had, and the device its saved token belongs to
+        // (null when there was no install or the saved token no longer works).
         AgentSettings saved;
+        DeviceInfo savedDevice;
+        // What this run will install with; `device` is set once the server confirmed url + token.
         string url = "";
         string token = "";
         DeviceInfo device;
+        // The note the connect page was opened with, so 上一步 from the ready page shows it again.
+        string connectNote;
 
         public MainWindow(bool uninstall = false, bool snapshot = false)
         {
@@ -84,18 +91,84 @@ namespace DeviceHubSetup
             // Update
             updating = true;
             saved = new AgentSettings { Url = url, Token = token };
-            device.SecondsSinceSeen = 12;
+            verifiedDevice.SecondsSinceSeen = 12;
+            savedDevice = verifiedDevice;
             ShowUpdate(); await Shot("update-detected");
+            savedDevice = null; token = "";
             ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
             await Shot("update-token-expired");
             // The real flow gets the device back from confirming the new token.
-            device = verifiedDevice;
+            device = verifiedDevice; token = goodToken;
             demoStopAt = 2; await InstallAsync(); await Shot("update-progress");
             demoStopAt = -1; SetBusy(false);
             ShowDone(DateTime.Now); await Shot("update-done");
             // Uninstall
             ShowUninstall(); await Shot("uninstall-confirm");
             await UninstallAsync(keepData: true); await Shot("uninstall-done");
+        }
+
+        /// <summary>
+        /// Development only: click through every 上一步 / back path like a person would and
+        /// write what each step showed to dir\backtest.txt. Ends with "PASS" or the first failure.
+        /// </summary>
+        public async Task BackTestAsync(string dir, string serverUrl, string goodToken)
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            var log = new System.Text.StringBuilder();
+            string Heading() => (PageBody.Children.Count > 0 ? PageBody.Children[0] as TextBlock : null)?.Text ?? "(none)";
+            string Buttons() => string.Join(" | ", FootButtons.Children.OfType<Button>().Select(b => $"{b.Content}{(b.IsEnabled ? "" : "(off)")}"));
+            void Expect(string step, string heading, string buttons = null)
+            {
+                string line = $"{step}: [{Heading()}] {Buttons()}";
+                log.AppendLine(line);
+                if (Heading() != heading || (buttons != null && Buttons() != buttons))
+                    throw new Exception($"{step}: expected [{heading}] {buttons}");
+            }
+            async Task Click(string label, int waitMs = 200)
+            {
+                var button = FootButtons.Children.OfType<Button>().First(b => (string)b.Content == label);
+                if (!button.IsEnabled) throw new Exception($"button {label} is disabled");
+                button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                await Task.Delay(waitMs);
+            }
+            const string expired = "這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。";
+            try
+            {
+                // New install: welcome -> connect -> verify -> ready, then back twice.
+                updating = false; saved = null; savedDevice = null; url = serverUrl; token = goodToken;
+                ShowWelcome(); Expect("install welcome", "安裝 DeviceHub Agent");
+                await Click("下一步"); Expect("install connect", "連線到 DeviceHub", "上一步 | 確認");
+                await Click("確認", 2000); Expect("install verified", "連線到 DeviceHub", "上一步 | 下一步");
+                await Click("下一步"); Expect("install ready", "準備安裝", "上一步 | 安裝");
+                await Click("上一步"); Expect("ready -> back", "連線到 DeviceHub", "上一步 | 確認");
+                await Click("確認", 2000); await Click("下一步"); Expect("confirm again", "準備安裝");
+                await Click("上一步"); await Click("上一步"); Expect("connect -> back", "安裝 DeviceHub Agent");
+
+                // Update with working saved settings: detour to a new token and back.
+                updating = true;
+                saved = new AgentSettings { Url = serverUrl, Token = goodToken };
+                var check = await Server.CheckAsync(serverUrl, goodToken);
+                savedDevice = check.Device;
+                ShowUpdate(); Expect("update", "更新 DeviceHub Agent", "取消 | 更新");
+                var link = ((TextBlock)PageBody.Children.OfType<TextBlock>().Last()).Inlines.OfType<System.Windows.Documents.Hyperlink>().First();
+                link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await Task.Delay(200);
+                Expect("other token", "連線到 DeviceHub", "上一步 | 確認(off)");
+                await Click("上一步"); Expect("other token -> back", "更新 DeviceHub Agent", "取消 | 更新");
+                if (token != goodToken || device == null) throw new Exception("update page lost the saved token or device");
+
+                // Saved token revoked: paste a new one, go to ready, come back.
+                saved = new AgentSettings { Url = serverUrl, Token = "dh_revoked" }; savedDevice = null; token = "";
+                ShowConnect(expired); Expect("expired", "需要新的 Token", "取消 | 確認(off)");
+                token = goodToken; ShowConnect(expired); await Click("確認", 2000); await Click("下一步");
+                Expect("expired ready", "準備更新", "上一步 | 更新");
+                await Click("上一步"); Expect("expired ready -> back", "需要新的 Token", "取消 | 確認");
+                log.AppendLine("PASS");
+            }
+            catch (Exception ex)
+            {
+                log.AppendLine("FAIL " + ex);
+            }
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "backtest.txt"), log.ToString());
         }
 #endif
 
@@ -415,8 +488,7 @@ namespace DeviceHubSetup
             var check = await Server.CheckAsync(saved.Url, saved.Token);
             if (check.Ok)
             {
-                token = saved.Token;
-                device = check.Device;
+                savedDevice = check.Device;
                 ShowUpdate();
             }
             else if (!check.ServerOk)
@@ -448,6 +520,7 @@ namespace DeviceHubSetup
         void ShowConnect(string note)
         {
             device = null;
+            connectNote = note;
             Rail(updating ? UpdateSteps : InstallSteps, updating ? 0 : 1);
             Page(updating && note != null ? "需要新的 Token" : "連線到 DeviceHub");
             if (note != null) PageBody.Children.Add(Banner(note, warn: true));
@@ -458,7 +531,8 @@ namespace DeviceHubSetup
 
             var hidden = new PasswordBox
             {
-                Password = note == null ? token : "", PasswordChar = '•',
+                // What was typed before (coming back from the ready page); empty the first time.
+                Password = token, PasswordChar = '•',
                 FontFamily = (FontFamily)FindResource("MonoFont"),
             };
             var shown = new TextBox { Visibility = Visibility.Collapsed };
@@ -494,8 +568,11 @@ namespace DeviceHubSetup
 
             FootNote.Text = "可以用 Ctrl+V 或右鍵貼上";
             Button back = null;
+            // Back goes to the page this one was reached from: the welcome page on a new
+            // install, the update page when the saved settings still work. Otherwise this is
+            // the first page, so there is only 取消.
             if (!updating) back = Foot("上一步", ShowWelcome);
-            else if (saved != null && note == null) back = Foot("上一步", ShowUpdate);
+            else if (savedDevice != null) back = Foot("上一步", ShowUpdate);
             else Foot("取消", Close);
             var confirm = Foot("確認", null, "BtnPrimary");
 
@@ -594,7 +671,7 @@ namespace DeviceHubSetup
                 Row("啟動方式", "開機時以 SYSTEM 執行，不需登入；停止後自動重啟"),
                 Row("回報間隔", "15 秒"))));
             PageBody.Children.Add(Text("Token 只存在這台電腦的 agent.env，只有系統管理員能讀取。", "#8A919A", 12, top: 12));
-            Foot("上一步", () => ShowConnect(null));
+            Foot("上一步", () => ShowConnect(connectNote));
             Foot(updating ? "更新" : "安裝", () => _ = InstallAsync(), "BtnPrimary").Focus();
         }
 
@@ -603,6 +680,11 @@ namespace DeviceHubSetup
         void ShowUpdate()
         {
             updating = true;
+            // Updating keeps what this computer has: put the saved settings back, also after
+            // a detour through 「改用其他伺服器或 Token」 that was abandoned with 上一步.
+            url = saved.Url;
+            token = saved.Token;
+            device = savedDevice;
             Rail(UpdateSteps, 0);
             Page("更新 DeviceHub Agent", "這台電腦已經裝過 Agent。更新只會換掉程式，伺服器網址和 Token 照舊沿用。");
             string seen = device.SecondsSinceSeen == null ? "尚未回報"
