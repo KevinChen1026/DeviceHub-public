@@ -1423,7 +1423,7 @@ Discord：
 -   [ ] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
 -   [ ] 建立簡單 Web Dashboard（輪詢更新），顯示桌機與 Pi 狀態，提供喚醒按鈕。
 -   [x] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
--   [ ] 建立原始資料保留清理排程。
+-   [x] 建立原始資料保留清理排程。
 -   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量。
 -   [ ] 建立每日資料庫備份。
 -   [ ] 以 systemd 部署 FastAPI。
@@ -1450,7 +1450,7 @@ Discord：
 -   [ ] 加入筆電基本監控與休眠通知。
 -   [ ] 以 SNMP v3 加入 NAS 基本狀態；必要時評估 DSM API。
 -   [ ] 依 `device_config` 呈現設備個別監控項目。
--   [ ] 建立 5 分鐘與每日彙整（`metrics_rollup`）及其保留清理。
+-   [x] 建立 5 分鐘與每日彙整（`metrics_rollup`）及其保留清理。
 -   [ ] 加入基本歷史圖表與在線紀錄。
 
 完成標準：
