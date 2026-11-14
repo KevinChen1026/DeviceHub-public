@@ -202,13 +202,22 @@ if ($url -notmatch '^https://') {
 # Check the token with the server before changing anything on this computer.
 if ($ResetToken) { $token = $null }
 $device = $null
-for ($attempt = 1; -not $device; $attempt++) {
-    if (-not $token) { $token = Read-Token }
-    if (-not $token) { throw 'No token given.' }
+if ($token) {
+    # A token from an earlier install (agent.env or -FromEnvFile). Say so, so a
+    # rejection is not mistaken for a problem with a token just pasted.
+    Write-Host 'Checking the token already saved on this computer...'
     $device = Get-TokenDevice $url $token
     if (-not $device) {
+        Write-Host 'The saved token no longer works. Paste the new token from the Settings page.' -ForegroundColor Yellow
         $token = $null
-        if ($attempt -ge 3) { throw 'Giving up after 3 tokens. Issue a new one on the DeviceHub Settings page.' }
+    }
+}
+for ($attempt = 1; -not $device; $attempt++) {
+    $token = Read-Token
+    if (-not $token) { throw 'No token given.' }
+    $device = Get-TokenDevice $url $token
+    if (-not $device -and $attempt -ge 3) {
+        throw 'Giving up after 3 tokens. Issue a new one on the DeviceHub Settings page.'
     }
 }
 Write-Host "Token belongs to: $($device.device_name)" -ForegroundColor Green
