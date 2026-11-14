@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     db_path: Path = SERVER_DIR / "data" / "devicehub.db"
+    # Agent installers (DeviceHub-Agent-Setup-<version>.exe) offered on the 設定 page.
+    # deploy/windows/build-agent-installer.ps1 -Upload copies them here.
+    downloads_dir: Path = SERVER_DIR / "data" / "downloads"
 
     # Comma separated Tailscale logins.
     allowed_users: str = ""

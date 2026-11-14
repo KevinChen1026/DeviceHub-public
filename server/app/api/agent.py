@@ -47,9 +47,16 @@ def whoami(
     server URL and token before installing anything; it records no heartbeat."""
     with request.app.state.session_factory() as session:
         device = session.get(Device, agent.device_id)
-        return {
+        info = {
             "device_id": device.id,
             "device_name": device.name,
             "device_type": device.device_type,
+            "network_location": device.network_location,
             "protocol_version": PROTOCOL_VERSION,
         }
+    # The installer polls this to see the new agent's first heartbeat arrive.
+    live = request.app.state.store.get(agent.device_id)
+    seen = live.last_seen_at if live else None
+    info["last_seen_at"] = seen.isoformat() if seen else None
+    info["seconds_since_seen"] = (utcnow() - seen).total_seconds() if seen else None
+    return info

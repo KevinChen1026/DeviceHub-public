@@ -121,6 +121,12 @@ def test_whoami_names_the_device_without_recording_a_heartbeat(client, admin):
     body = client.get("/api/agent/whoami", headers=bearer(token)).json()
     assert (body["device_id"], body["device_name"]) == (device_id, "LAPTOP")
     assert devices_by_name(client)["LAPTOP"]["last_seen_at"] is None
+    assert body["last_seen_at"] is None
+
+    client.post(URL, json=heartbeat_body(), headers=bearer(token))
+    after = client.get("/api/agent/whoami", headers=bearer(token)).json()
+    assert after["last_seen_at"] is not None
+    assert 0 <= after["seconds_since_seen"] < 5
 
 
 def test_whoami_rejects_a_bad_token(client):
