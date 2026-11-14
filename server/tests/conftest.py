@@ -25,6 +25,8 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "rollup_interval_s": 3600,
         # And for the server's own metrics: tests call SelfMonitor.tick().
         "self_interval_s": 3600,
+        # No scheduled backup at startup: tests call BackupService themselves.
+        "backup_time": "off",
     }
     values.update(overrides)
     # _env_file=None: tests must not pick up the developer's real .env.

@@ -26,7 +26,15 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.history import METRICS, Sample, combine, local_midnight
 from app.core.timeutil import utcnow
-from app.models import BUCKET_1D, BUCKET_5M, AuditLog, Metric, MetricRollup, StatusHistory
+from app.models import (
+    BUCKET_1D,
+    BUCKET_5M,
+    AuditLog,
+    Backup,
+    Metric,
+    MetricRollup,
+    StatusHistory,
+)
 
 log = logging.getLogger(__name__)
 
@@ -192,6 +200,12 @@ def apply_retention(session: Session, now: datetime, settings: Settings) -> int:
     deleted += session.execute(
         delete(AuditLog).where(
             AuditLog.occurred_at < now - timedelta(days=settings.audit_retention_days)
+        )
+    ).rowcount
+    # Only the records; the backup files themselves are pruned by count (core/backup.py).
+    deleted += session.execute(
+        delete(Backup).where(
+            Backup.started_at < now - timedelta(days=settings.backup_history_retention_days)
         )
     ).rowcount
     return deleted

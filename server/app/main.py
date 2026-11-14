@@ -19,9 +19,11 @@ from app import __version__
 from app.api import agent, devices, downloads, health, tasks
 from app.api import settings as settings_api
 from app.config import Settings
+from app.core import dblock
+from app.core.backup import BackupService, backup_loop
 from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
-from app.core.selfmon import self_monitor_loop
+from app.core.selfmon import SelfMonitor, self_monitor_loop
 from app.core.state import StateStore
 from app.core.wake import WakeService
 from app.database import make_engine, make_session_factory, run_migrations
@@ -76,12 +78,22 @@ async def _flush_loop(app: FastAPI) -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     settings: Settings = app.state.settings
+    # Held until shutdown: a second server on the same file, or a restore while
+    # this one runs, is refused (core/dblock.py).
+    try:
+        db_lock = dblock.acquire(settings.db_path)
+    except dblock.DatabaseInUse:
+        raise RuntimeError(
+            f"{settings.db_path} is in use by another DeviceHub server or a restore"
+        ) from None
     run_migrations(settings.database_url)
     engine = make_engine(settings.database_url)
     app.state.session_factory = make_session_factory(engine)
     app.state.store = StateStore()
     app.state.store.load(app.state.session_factory)
     app.state.wake = WakeService(app.state)
+    app.state.backups = BackupService(settings, app.state.session_factory)
+    app.state.selfmon = SelfMonitor(app.state)
     interrupted = app.state.wake.fail_interrupted()
     if interrupted:
         log.warning("closed %d task(s) left unfinished by the previous run", interrupted)
@@ -91,6 +103,7 @@ async def _lifespan(app: FastAPI):
         asyncio.create_task(monitor_loop(app.state)),
         asyncio.create_task(maintenance_loop(app.state)),
         asyncio.create_task(self_monitor_loop(app.state)),
+        asyncio.create_task(backup_loop(app.state)),
     ]
     try:
         yield
@@ -99,10 +112,15 @@ async def _lifespan(app: FastAPI):
             loop.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
         await app.state.wake.shutdown()
+        # Work in a worker thread is not cancelled with its loop: let it finish
+        # before the engine goes, or it can reopen a connection to the database.
+        await asyncio.to_thread(app.state.backups.wait)
+        await asyncio.to_thread(app.state.selfmon.stop)
         # Persist whatever arrived since the last tick before shutting down.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)
         engine.dispose()
+        dblock.release(db_lock)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

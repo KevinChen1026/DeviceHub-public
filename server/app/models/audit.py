@@ -12,6 +12,7 @@ AUDIT_DEVICE_DELETED = "device_deleted"
 AUDIT_TOKEN_ISSUED = "token_issued"
 AUDIT_TOKEN_REVOKED = "token_revoked"
 AUDIT_TOKEN_REMOVED = "token_removed"
+AUDIT_BACKUP_REQUESTED = "backup_requested"
 
 
 class AuditLog(Base):

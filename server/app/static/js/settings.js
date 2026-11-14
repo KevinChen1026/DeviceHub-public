@@ -1,4 +1,4 @@
-// 設定 page: device list and the add / edit form.
+// 設定 page: devices, agent tokens, database backups and the audit trail.
 //
 // Addresses are stored exactly where the user types them. Which one the
 // server probes follows from the network location the user picks, never from
@@ -466,6 +466,7 @@ const AUDIT_LABEL = {
   token_issued: "發行 Token",
   token_revoked: "撤銷 Token",
   token_removed: "移除 Token",
+  backup_requested: "立即備份",
 };
 
 const auditRows = document.getElementById("audit-rows");
@@ -499,6 +500,137 @@ async function loadAudit() {
   }
 }
 
+// ---------- backups ----------
+
+const BACKUP_API = "/api/settings/backups";
+const backupNow = document.getElementById("backup-now");
+const backupNote = document.getElementById("backup-note");
+const backupWarning = document.getElementById("backup-warning");
+const backupSummary = document.getElementById("backup-summary");
+const backupRows = document.getElementById("backup-rows");
+const noBackups = document.getElementById("no-backups");
+const BACKUP_NOW_LABEL = backupNow.textContent;
+
+function fileSize(bytes) {
+  if (bytes === null || bytes === undefined) return "—";
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+}
+
+/** One box of the summary row; `tone` is ok, warn or empty. */
+function backupCell(title, value, tone, detail) {
+  return el(
+    "div",
+    { className: "status-cell" },
+    el("span", { className: "status-cell-title" }, title),
+    el("span", { className: `status-cell-value ${tone}`.trim() }, value),
+    el("span", { className: "status-cell-detail" }, detail ?? ""),
+  );
+}
+
+function resultCell(latest) {
+  if (!latest) return backupCell("結果", "尚未備份", "warn");
+  if (latest.status === "succeeded") return backupCell("結果", "成功", "ok", "已通過完整性檢查");
+  return backupCell("結果", "失敗", "warn", "沒有留下備份檔");
+}
+
+function copyCell(info) {
+  const latest = info.latest;
+  if (!info.copy_configured) return backupCell("第二份複本", "未設定", "", "設定 DEVICEHUB_BACKUP_COPY_DIR 後啟用");
+  if (!latest) return backupCell("第二份複本", "—", "", "已設定，等第一次備份");
+  if (latest.copy_status === "succeeded") return backupCell("第二份複本", "已複製", "ok", "NAS 上保留同樣的份數");
+  if (latest.copy_status === "failed") return backupCell("第二份複本", "失敗", "warn", "本機備份不受影響");
+  return backupCell("第二份複本", "沒有複製", "warn", "本機備份失敗，沒有檔案可複製");
+}
+
+/** Why the card is in the warning colour, or null when all is well. */
+function backupProblem(info) {
+  const latest = info.latest;
+  if (!latest) return "還沒有任何備份。";
+  if (latest.status === "failed") return `最近一次備份失敗：${latest.error_message ?? "原因不明"}`;
+  if (info.stale) {
+    const last = info.last_success_at ? `上一次成功是 ${when(info.last_success_at)}` : "從來沒有成功過";
+    return `超過 26 小時沒有成功的備份（${last}）。`;
+  }
+  if (latest.copy_status === "failed") {
+    // The server stores a copy failure as "複本：…".
+    return `第二份複本失敗：${(latest.error_message ?? "原因不明").replace(/^複本：/, "")}`;
+  }
+  return null;
+}
+
+function renderBackups(info) {
+  const latest = info.latest;
+  const schedule = info.schedule_time
+    ? `每天 ${info.schedule_time} 備份一次；當時伺服器沒有在跑的話，啟動後補做。`
+    : "排程備份已關閉（DEVICEHUB_BACKUP_TIME=off），只能手動備份。";
+  backupNote.textContent = `${schedule}本機保留最近 ${info.keep} 份。備份檔包含設備資訊、操作紀錄與 Token 雜湊。`;
+
+  const problem = backupProblem(info);
+  backupWarning.hidden = problem === null;
+  backupWarning.textContent = problem ?? "";
+
+  const who = latest ? (latest.trigger === "manual" ? `手動 · ${latest.requested_by}` : "每日排程") : "";
+  backupSummary.replaceChildren(
+    backupCell("最近一次備份", latest ? when(latest.finished_at) : "—", info.stale ? "warn" : "", who),
+    backupCell("大小", latest ? fileSize(latest.size_bytes) : "—", "", latest?.file_name ?? ""),
+    resultCell(latest),
+    copyCell(info),
+  );
+
+  backupRows.replaceChildren(
+    ...info.files.map((file) =>
+      el(
+        "tr",
+        {},
+        el("td", { className: "num" }, file.name),
+        el("td", { className: "num muted" }, when(file.modified_at)),
+        el("td", { className: "num muted" }, fileSize(file.size_bytes)),
+      ),
+    ),
+  );
+  noBackups.hidden = info.files.length > 0;
+  setBackupBusy(info.running);
+}
+
+function setBackupBusy(busy) {
+  backupNow.disabled = busy;
+  backupNow.textContent = busy ? "備份中…" : BACKUP_NOW_LABEL;
+}
+
+async function loadBackups() {
+  try {
+    const response = await fetch(BACKUP_API, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    renderBackups(await response.json());
+  } catch (error) {
+    backupWarning.hidden = false;
+    backupWarning.textContent = `無法讀取備份狀態（${error.message}）。`;
+  }
+}
+
+backupNow.addEventListener("click", async () => {
+  // The request answers when the backup is done, so the button stays busy until then.
+  setBackupBusy(true);
+  let failure = null;
+  try {
+    const response = await fetch(BACKUP_API, { method: "POST", headers: WRITE_HEADERS });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    }
+  } catch (error) {
+    failure = `立即備份沒有完成（${error.message}）。`;
+  }
+  // A backup that ran and failed is shown by the card itself.
+  await Promise.all([loadBackups(), loadAudit()]);
+  if (failure) {
+    backupWarning.hidden = false;
+    backupWarning.textContent = failure;
+    setBackupBusy(false);
+  }
+});
+
 document.getElementById("issue-token").addEventListener("click", () => {
   if (issueDevice.value) issueToken(issueDevice.value);
 });
@@ -530,6 +662,7 @@ document.getElementById("reveal-close").addEventListener("click", () => {
 
 await loadDevices();
 await loadTokens();
+await loadBackups();
 await loadAudit();
 
 // /settings?device=3 opens that device's form (linked from the detail page).

@@ -12,6 +12,7 @@ page. With none ticked, nothing is collected.
 
 import asyncio
 import logging
+import threading
 from datetime import datetime
 
 from sqlalchemy import select
@@ -31,6 +32,17 @@ class SelfMonitor:
         self._collector = collector or Collector(__version__, extra_metrics=ServerSensors())
         # The device the measurement windows were started for.
         self._primed_for: int | None = None
+        # A tick runs in a worker thread, which cancelling the loop does not
+        # stop; it may even start after the loop was cancelled. Shutdown calls
+        # stop() before disposing the engine, so no tick opens a connection
+        # afterwards and keeps the database file open (locked, on Windows).
+        self._busy = threading.Lock()
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Wait for a running tick, and make every later tick do nothing."""
+        with self._busy:
+            self._stopped = True
 
     def _server_device_id(self) -> int | None:
         with self._state.session_factory() as session:
@@ -38,6 +50,12 @@ class SelfMonitor:
 
     def tick(self, now: datetime | None = None) -> int | None:
         """Collect once. Returns the device reported on, or None without one."""
+        with self._busy:
+            if self._stopped:
+                return None
+            return self._tick(now)
+
+    def _tick(self, now: datetime | None) -> int | None:
         device_id = self._server_device_id()
         if device_id is None:
             self._primed_for = None
@@ -62,7 +80,7 @@ class SelfMonitor:
 
 
 async def self_monitor_loop(state) -> None:
-    monitor = SelfMonitor(state)
+    monitor = state.selfmon
     while True:
         try:
             await asyncio.to_thread(monitor.tick)

@@ -187,6 +187,53 @@ class AuditListOut(BaseModel):
     entries: list[AuditEntryOut]
 
 
+class BackupOut(BaseModel):
+    """One row of `backups` (plan 9.11)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    started_at: datetime
+    finished_at: datetime
+    trigger: str
+    requested_by: str
+    status: str
+    file_name: str | None
+    size_bytes: int | None
+    copy_status: str
+    error_message: str | None
+
+
+class BackupFileOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    size_bytes: int
+    modified_at: datetime
+
+
+class BackupStatusOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    latest: BackupOut | None
+    last_success_at: datetime | None
+    # No successful backup in the last 26 hours, or the latest one failed.
+    stale: bool
+    running: bool
+    # Backups kept in the local directory, newest first.
+    files: list[BackupFileOut]
+    copy_configured: bool
+    # "HH:MM" local time, or null when scheduled backups are switched off.
+    schedule_time: str | None
+    keep: int
+
+
+class BackupRunOut(BaseModel):
+    backup: BackupOut
+    # False when another backup was already running: `backup` is that one.
+    started: bool
+
+
 class IssuedTokenOut(BaseModel):
     """Returned once, when the token is created. Only its hash is stored."""
 

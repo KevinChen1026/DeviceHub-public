@@ -1,15 +1,21 @@
 """Server settings, read from environment variables and the repo-root `.env`."""
 
+import re
+from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SERVER_DIR.parent
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+# DEVICEHUB_BACKUP_TIME: 24-hour HH:MM, or "off" for no scheduled backups.
+BACKUP_TIME_OFF = "off"
+_BACKUP_TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 class Settings(BaseSettings):
@@ -65,6 +71,46 @@ class Settings(BaseSettings):
     status_history_retention_days: int = Field(default=730, ge=30)
     # Who changed which device or token (the 設定 page's 操作紀錄).
     audit_retention_days: int = Field(default=730, ge=30)
+
+    # Daily database backups (plan 11.5). Unset, BACKUP_DIR is `backups/` next
+    # to the database: server/data/backups with the default DB_PATH.
+    backup_dir: Path | None = None
+    # Local time in `timezone`. "off" leaves only the 設定 page's 立即備份.
+    backup_time: str = "03:30"
+    backup_keep: int = Field(default=7, ge=1)
+    # Second copy: the mount point of a NAS share. A directory that is not a
+    # mount point is never written to.
+    backup_copy_dir: Path | None = None
+    # How long the results of past backups (the `backups` table) are kept.
+    backup_history_retention_days: int = Field(default=365, ge=30)
+
+    @field_validator("backup_dir", "backup_copy_dir", mode="before")
+    @classmethod
+    def _blank_path(cls, value):
+        # `DEVICEHUB_BACKUP_COPY_DIR=` in .env means "not set", not the current directory.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("backup_time")
+    @classmethod
+    def _backup_time(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value != BACKUP_TIME_OFF and not _BACKUP_TIME.match(value):
+            raise ValueError('must be HH:MM in 24-hour time, for example 03:30, or "off"')
+        return value
+
+    @property
+    def backup_path(self) -> Path:
+        return self.backup_dir or self.db_path.parent / "backups"
+
+    @property
+    def backup_clock(self) -> time | None:
+        """When the daily backup runs, local time; None when it is switched off."""
+        if self.backup_time == BACKUP_TIME_OFF:
+            return None
+        hour, minute = self.backup_time.split(":")
+        return time(int(hour), int(minute))
 
     @property
     def tz(self) -> ZoneInfo:

@@ -180,6 +180,147 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 
 資料庫 schema 會在服務啟動時自動升級。
 
+## 資料庫備份
+
+伺服器每天自己備份資料庫，不需要另外設 cron（規劃書 11.5）。設定頁的「備份」卡片顯示最近一次的結果，也可以按「立即備份」。
+
+- 備份是 SQLite 線上快照，不是直接複製使用中的檔案；寫成暫存檔、通過 `PRAGMA integrity_check` 後才改名為 `devicehub-YYYYMMDD-HHMM.db`（當地時間）。目錄裡有這個檔名的，都是完整且檢查過的備份。
+- 每天在 `DEVICEHUB_BACKUP_TIME` 執行。當時伺服器沒有在跑，啟動後發現當天還沒有成功的備份就會補做；失敗的話每小時重試一次。
+- 備份檔包含設備資訊、操作紀錄與 Token 雜湊：目錄權限 700、檔案 600。
+
+`.env` 的設定：
+
+| 設定 | 預設 | 說明 |
+| --- | --- | --- |
+| `DEVICEHUB_BACKUP_DIR` | 資料庫旁的 `backups/`（`server/data/backups`） | 本機備份的位置 |
+| `DEVICEHUB_BACKUP_TIME` | `03:30` | 每天備份的時間（`DEVICEHUB_TIMEZONE` 的當地時間，24 小時制 `HH:MM`）。填 `off` 關閉排程，只留「立即備份」 |
+| `DEVICEHUB_BACKUP_KEEP` | `7` | 保留最近幾份，本機與複本目錄各自計算 |
+| `DEVICEHUB_BACKUP_COPY_DIR` | 空白（不做複本） | 第二份複本的目錄，必須是掛載點，見下一節 |
+
+改完 `.env` 之後 `sudo systemctl restart devicehub-api`。
+
+### 第二份複本：掛載 NAS 共用資料夾
+
+本機備份和資料庫在同一張 microSD 上，卡壞了會一起不見，所以再複製一份到 NAS。`DEVICEHUB_BACKUP_COPY_DIR` 要指到 NAS 共用資料夾在 Pi 上的**掛載點**：目錄不是掛載點時（例如 NAS 沒掛上），伺服器不會寫入，並把複本記為失敗，備份不會悄悄寫回 microSD。複本失敗不影響本機備份。
+
+1. 在 DSM 建立一個專用的共用資料夾（例如 `devicehub-backup`）和一個只對它有讀寫權限的帳號（例如 `devicehub`）。不要用管理員帳號。
+
+2. 在 Pi 上安裝 CIFS 工具並建立掛載點：
+
+   ```bash
+   sudo apt install -y cifs-utils
+   ```
+
+   ```bash
+   sudo mkdir -p /mnt/nas-devicehub
+   ```
+
+3. 把 NAS 帳號密碼存成只有 root 能讀的檔案，不要直接寫在 fstab 裡：
+
+   ```bash
+   sudo nano /etc/devicehub-nas.cred
+   ```
+
+   內容：
+
+   ```
+   username=devicehub
+   password=<NAS 帳號的密碼>
+   ```
+
+   ```bash
+   sudo chown root:root /etc/devicehub-nas.cred && sudo chmod 600 /etc/devicehub-nas.cred
+   ```
+
+4. 在 `/etc/fstab` 加一行（`sudo nano /etc/fstab`；一整行，換成 NAS 的 IP、共用資料夾名稱，以及執行服務的使用者）：
+
+   ```
+   //192.168.0.50/devicehub-backup  /mnt/nas-devicehub  cifs  credentials=/etc/devicehub-nas.cred,uid=kevin,gid=kevin,file_mode=0600,dir_mode=0700,vers=3.0,nofail,_netdev,x-systemd.automount,x-systemd.mount-timeout=30,x-systemd.idle-timeout=600  0  0
+   ```
+
+   - `nofail`、`_netdev`：NAS 沒開或網路還沒好時，Pi 照常開機，不會卡在掛載。
+   - `x-systemd.automount`：第一次有人讀寫這個目錄時才掛載，NAS 晚一點開機也沒關係；`x-systemd.mount-timeout=30` 讓連不上時 30 秒就放棄。
+   - `uid`／`gid`：檔案算在執行 `devicehub-api` 的使用者名下，服務才寫得進去。
+   - DSM 的 SMB 版本設定比較舊時，把 `vers=3.0` 改成 `vers=2.1`。
+
+5. 套用並確認：
+
+   ```bash
+   sudo systemctl daemon-reload && sudo systemctl restart remote-fs.target
+   ```
+
+   ```bash
+   ls /mnt/nas-devicehub && findmnt /mnt/nas-devicehub
+   ```
+
+   ```bash
+   touch /mnt/nas-devicehub/write-test && rm /mnt/nas-devicehub/write-test
+   ```
+
+   `findmnt` 要看得到 `cifs` 那一列。
+
+6. 在 `.env` 設定 `DEVICEHUB_BACKUP_COPY_DIR=/mnt/nas-devicehub`，重啟服務，到設定頁按「立即備份」：「第二份複本」應顯示「已複製」，NAS 上會出現同一個檔案。
+
+使用 `x-systemd.automount` 時，掛載點本身一直存在（autofs），NAS 關機時伺服器是在寫入那一刻才失敗（等到逾時），一樣不會寫到 microSD，卡片上會顯示複本失敗的原因。
+
+改用 NFS 的話（DSM 要啟用 NFS 並在共用資料夾的 NFS 權限加入 Pi 的 IP，Squash 選「對應所有使用者為 admin」），fstab 改成：
+
+```
+192.168.0.50:/volume1/devicehub-backup  /mnt/nas-devicehub  nfs  nofail,_netdev,soft,timeo=100,x-systemd.automount,x-systemd.mount-timeout=30  0  0
+```
+
+### 還原
+
+還原會把整個資料庫換成備份當時的內容：備份之後的指標、紀錄與新發行的 Token 都會消失（那些 Token 的 Agent 要重新發行）。
+
+1. 停止服務。伺服器還在執行時，`restore` 會拒絕動作：
+
+   ```bash
+   sudo systemctl stop devicehub-api
+   ```
+
+2. 選一份備份（本機在 `server/data/backups/`，NAS 上在 `/mnt/nas-devicehub/`）並還原：
+
+   ```bash
+   ls -lh ~/devicehub/server/data/backups/
+   ```
+
+   ```bash
+   cd ~/devicehub && .venv/bin/devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
+   ```
+
+   指令會先檢查備份檔的完整性，把目前的資料庫（連同 `-wal`、`-shm`）改名為 `devicehub.db.before-restore-<時間>` 留在原地，再換上備份，並印出它做了什麼。檢查沒過就什麼都不會動。
+
+3. 啟動服務。比較舊的備份會在啟動時自動升級到目前的 schema：
+
+   ```bash
+   sudo systemctl start devicehub-api
+   ```
+
+4. 確認：
+
+   ```bash
+   systemctl is-active devicehub-api && curl -fsS http://127.0.0.1:8000/health && echo
+   ```
+
+   ```bash
+   journalctl -u devicehub-api -n 30 --no-pager
+   ```
+
+   打開 Dashboard，確認設備都在、Agent 恢復回報，設定頁的「備份」卡片正常。
+
+5. 確定沒問題之後，刪掉留下來的舊資料庫：
+
+   ```bash
+   rm ~/devicehub/server/data/devicehub.db.before-restore-*
+   ```
+
+   還原錯了想換回去：停止服務，對 `devicehub.db.before-restore-<時間>` 再執行一次 `restore`。
+
+換新的 microSD 或新的 Pi：照本文件第 1～5 節裝好（先不要啟動服務），掛上 NAS，直接對 NAS 上的備份執行第 2 步，再啟動服務。`.env` 不在備份裡，要從密碼管理器取回。
+
+每個 Phase 結束時至少做一次還原測試。
+
 ## 疑難排解
 
 | 症狀 | 檢查 |
@@ -190,8 +331,10 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 | 瀏覽器顯示 403 | 登入帳號不在 `DEVICEHUB_ALLOWED_USERS`，見「找出登入帳號」 |
 | Agent 顯示 `server rejected the agent token` | Token 不是在 Pi 上發行的，或已被撤銷 |
 | 憑證錯誤 | Tailscale 後台尚未啟用 HTTPS Certificates |
+| 啟動時出現 `is in use by another DeviceHub server or a restore` | 同一個資料庫已經有一個伺服器在跑（或正在還原）。`systemctl status devicehub-api`、`pgrep -af devicehub-server` 找出另一個並停掉 |
+| 設定頁「備份」顯示複本失敗、不是掛載點 | NAS 沒有掛上：`findmnt /mnt/nas-devicehub`、`sudo mount -a`，再按「立即備份」 |
+| `restore` 說伺服器還在執行 | `sudo systemctl stop devicehub-api`；確定已停止卻還是被拒絕，表示有別的程式佔用 `DEVICEHUB_PORT` |
 
 ## 已知限制
 
 - 能登入 Pi 的本機使用者可以直接連 `127.0.0.1:8000` 並自行加上身分 header。Pi 只有單一使用者時不成問題。
-- 尚未設定資料庫備份與資料保留清理（Phase 1 後續項目）。
