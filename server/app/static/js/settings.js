@@ -63,7 +63,7 @@ function row(device) {
 async function deleteDevice(device) {
   const typed = window.prompt(
     `刪除「${device.name}」會連同它的歷史資料、任務與 Token 一併移除，無法復原。\n` +
-      "如果只是暫時不用，改用「編輯」把它停用就好。\n\n" +
+      "如果只是暫時不用，按「編輯」取消勾選「納入監控」就好，資料會保留。\n\n" +
       "確定要刪除，請輸入設備名稱：",
   );
   if (typed === null) return;
