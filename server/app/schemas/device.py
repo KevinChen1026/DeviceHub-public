@@ -3,6 +3,12 @@ from datetime import datetime
 from pydantic import BaseModel
 
 
+class DiskOut(BaseModel):
+    mount: str
+    used_bytes: int
+    total_bytes: int
+
+
 class DeviceOut(BaseModel):
     id: int
     name: str
@@ -26,6 +32,34 @@ class DeviceOut(BaseModel):
     cpu_percent: float | None
     ram_used_bytes: int | None
     ram_total_bytes: int | None
+    # Network rate from the latest heartbeat; null on the first one.
+    net_rx_bps: float | None
+    net_tx_bps: float | None
+    # The C: drive or /, else the first disk reported; null when no disks are known.
+    system_disk: DiskOut | None
+
+
+class DeviceDetailOut(DeviceOut):
+    """One device with what the detail page shows beyond the list."""
+
+    # "host:port" the monitor connects to, or null without a probe target.
+    probe_target: str | None
+    consecutive_failures: int
+    # Failed probes in a row before the network counts as down.
+    offline_after_failures: int
+    last_probe_at: datetime | None
+    # Last time the overall status was online / was not.
+    last_success_at: datetime | None
+    last_failure_at: datetime | None
+    protocol_version: int | None
+    server_protocol_version: int
+    lan_ip: str | None
+    mac_address: str | None
+    tailscale_address: str | None
+    # "host:port" for Remote Desktop, or null when no RDP port is set.
+    rdp_address: str | None
+    wol_enabled: bool
+    power_control: str
 
 
 class DeviceListOut(BaseModel):
@@ -64,12 +98,6 @@ class MetricSeriesOut(BaseModel):
     start: datetime
     end: datetime
     points: list[MetricPointOut]
-
-
-class DiskOut(BaseModel):
-    mount: str
-    used_bytes: int
-    total_bytes: int
 
 
 class DisksOut(BaseModel):
