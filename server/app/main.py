@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import agent, devices, health
 from app.config import Settings
 from app.core.monitor import monitor_loop
+from app.core.rollup import maintenance_loop
 from app.core.state import StateStore
 from app.database import make_engine, make_session_factory, run_migrations
 from app.web import APP_DIR
@@ -58,6 +59,7 @@ async def _lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(_flush_loop(app)),
         asyncio.create_task(monitor_loop(app.state)),
+        asyncio.create_task(maintenance_loop(app.state)),
     ]
     try:
         yield

@@ -22,10 +22,12 @@ Windows Agent 可安裝為開機時以 SYSTEM 啟動（不需登入），見 [do
 
 Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一列；這段時間沒有心跳就不寫，查詢時是空白而不是 0。磁碟用量每 5 分鐘回報一次。
 
-- `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx&range=1h|24h|7d`：分段的平均、最小、最大值，沒有資料的區段為 `null`。
+每 5 分鐘把原始資料彙整成 5 分鐘一筆，每天再彙整成每日一筆（以 `DEVICEHUB_TIMEZONE` 的日期為準）。每天清理一次過期資料：原始 7 天、5 分鐘彙整 90 天、每日彙整與狀態紀錄 2 年（規劃書 4.3）；還沒彙整的資料不會被刪。
+
+- `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx&range=1h|24h|7d|30d|90d|1y`：分段的平均、最小、最大值，沒有資料的區段為 `null`。1h～7d 讀原始資料，30d 讀 5 分鐘彙整（每 6 小時一段），90d、1y 讀每日彙整（今天要等過完才有值）。
 - `GET /api/devices/{id}/disks`：最新的磁碟用量。
 
-尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、指標彙整與清理（目前原始資料不刪除）、Dashboard 圖表、備份。
+尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、Dashboard 圖表、備份。
 
 ## 專案結構
 

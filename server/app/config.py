@@ -1,6 +1,7 @@
 """Server settings, read from environment variables and the repo-root `.env`."""
 
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,21 @@ class Settings(BaseSettings):
     probe_timeout_s: float = Field(default=3, gt=0)
     offline_after_failures: int = Field(default=3, gt=0)
 
+    # Daily rollups and the 30-day chart buckets follow local days.
+    timezone: str = "Asia/Taipei"
+
+    # Rollups and retention (plan 4.3). Rollups run every `rollup_interval_s`;
+    # retention cleanup once a day.
+    rollup_interval_s: int = Field(default=300, gt=0)
+    raw_retention_days: int = Field(default=7, ge=7)
+    rollup_5m_retention_days: int = Field(default=90, ge=30)
+    rollup_1d_retention_days: int = Field(default=730, ge=365)
+    status_history_retention_days: int = Field(default=730, ge=30)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
     @property
     def database_url(self) -> str:
         return f"sqlite:///{self.db_path.as_posix()}"
@@ -46,6 +62,7 @@ class Settings(BaseSettings):
 
     def check(self) -> None:
         """Refuse configurations that would silently disable authentication."""
+        self.tz  # noqa: B018 - raises ZoneInfoNotFoundError for an unknown name
         if self.dev_user and self.host not in LOOPBACK_HOSTS:
             raise RuntimeError(
                 "DEVICEHUB_DEV_USER is set while DEVICEHUB_HOST is not a loopback address. "

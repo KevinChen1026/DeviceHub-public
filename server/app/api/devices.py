@@ -102,12 +102,14 @@ def metrics_history(
     request: Request,
     _user: Annotated[str, Depends(require_user)],
     metric: Literal["cpu", "ram", "net_rx", "net_tx"] = "cpu",
-    range: Literal["1h", "24h", "7d"] = "24h",  # noqa: A002 - public query name
+    range: Literal["1h", "24h", "7d", "30d", "90d", "1y"] = "24h",  # noqa: A002 - public query name
 ) -> MetricSeriesOut:
     """One metric over time, in fixed buckets; empty buckets are null, not zero."""
     with request.app.state.session_factory() as session:
         _require_device(session, device_id)
-        series = metric_series(session, device_id, metric, range, utcnow())
+        series = metric_series(
+            session, device_id, metric, range, utcnow(), request.app.state.settings.tz
+        )
     return MetricSeriesOut(
         device_id=device_id,
         metric=metric,

@@ -15,7 +15,11 @@ class Metric(Base):
     """
 
     __tablename__ = "metrics"
-    __table_args__ = (Index("ix_metrics_device_collected", "device_id", "collected_at"),)
+    __table_args__ = (
+        Index("ix_metrics_device_collected", "device_id", "collected_at"),
+        # Retention deletes by time across all devices.
+        Index("ix_metrics_collected", "collected_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[int] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"))

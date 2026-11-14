@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.core.history import bucketize
+from app.core.history import Sample, bucketize
 from app.core.timeutil import utcnow
 from app.main import create_app
 from app.models import Metric
@@ -153,12 +153,15 @@ def _add_rows(client, device_id: int, rows: list[tuple[datetime, float]]) -> Non
 def test_history_buckets_values_and_leaves_gaps_empty(client, admin):
     device_id = admin.add_device("DESKTOP", "desktop")
     now = utcnow()
+    # Two rows inside one 2-minute bucket (buckets are aligned to the clock).
+    ts = int((now - timedelta(minutes=50)).timestamp())
+    in_bucket = datetime.fromtimestamp(ts - ts % 120 + 10, UTC)
     _add_rows(
         client,
         device_id,
         [
-            (now - timedelta(minutes=50), 10),
-            (now - timedelta(minutes=50, seconds=-30), 30),
+            (in_bucket, 10),
+            (in_bucket + timedelta(seconds=30), 30),
             (now - timedelta(minutes=5), 80),
             (now - timedelta(hours=2), 99),  # outside the range
         ],
@@ -187,7 +190,7 @@ def test_ram_history_is_a_percentage(client, admin):
     assert [p["avg"] for p in body["points"] if p["avg"] is not None] == [50]
 
 
-@pytest.mark.parametrize("query", ["metric=gpu", "range=30d"])
+@pytest.mark.parametrize("query", ["metric=gpu", "range=2y"])
 def test_unknown_metric_or_range_is_rejected(client, admin, query):
     device_id = admin.add_device("DESKTOP", "desktop")
     assert client.get(f"/api/devices/{device_id}/metrics?{query}").status_code == 422
@@ -198,20 +201,23 @@ def test_unknown_device_is_404(client, path):
     assert client.get(f"/api/devices/999/{path}").status_code == 404
 
 
-def test_bucketize_skips_missing_values_and_out_of_range_samples():
-    start = int(datetime(2026, 11, 14, tzinfo=UTC).timestamp())
-    at = lambda s: datetime.fromtimestamp(start + s, UTC)  # noqa: E731
+def test_bucketize_skips_out_of_range_samples_and_weights_averages():
+    start = datetime(2026, 11, 14, tzinfo=UTC)
 
+    def at(seconds: int) -> datetime:
+        return start + timedelta(seconds=seconds)
+
+    def raw(seconds: int, value: float, weight: int = 4) -> Sample:
+        return Sample(at(seconds), value, value, value, weight)
+
+    edges = [at(0), at(60), at(120)]
     points = bucketize(
-        [(at(-1), 50), (at(0), 10), (at(59), None), (at(61), 30), (at(120), 70), (at(121), 99)],
-        start,
-        start + 120,
-        60,
+        [raw(-1, 50), raw(0, 10, weight=1), raw(30, 40, weight=3), raw(120, 70), raw(121, 99)],
+        edges,
     )
 
-    assert [(p.avg, p.min, p.max) for p in points] == [
-        (10, 10, 10),
-        (30, 30, 30),
-        (70, 70, 70),
+    assert [(p.t, p.avg, p.min, p.max) for p in points] == [
+        (at(0), pytest.approx(32.5), 10, 40),
+        # A sample exactly at the end belongs to the last bucket.
+        (at(60), 70, 70, 70),
     ]
-    assert points[0].t == at(0)

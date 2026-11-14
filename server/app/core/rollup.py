@@ -1,0 +1,236 @@
+"""Rollups and retention (plan 4.3, 9.6).
+
+Every few minutes:
+- raw metrics become 5-minute rollups, one row per device and metric;
+- finished local days of 5-minute rollups become daily rollups.
+
+Once a day, data past its retention period is deleted. A source is never
+deleted before it has been rolled up, so a stalled rollup cannot lose data.
+
+Progress is the newest rollup in the table, so a restart picks up where the
+last run stopped. A bucket is rolled up only once its raw rows can no longer
+change: raw rows land at most one flush interval after their heartbeat, so
+5-minute buckets wait `lag` past their end.
+"""
+
+import asyncio
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.core.history import METRICS, Sample, combine, local_midnight
+from app.core.timeutil import utcnow
+from app.models import BUCKET_1D, BUCKET_5M, Metric, MetricRollup, StatusHistory
+
+log = logging.getLogger(__name__)
+
+STEP_5M = 300
+
+
+@dataclass(frozen=True)
+class MaintenanceResult:
+    rollups_5m: int = 0
+    rollups_1d: int = 0
+    deleted: int = 0
+
+
+def _newest(session: Session, bucket: str) -> datetime | None:
+    return session.scalar(
+        select(MetricRollup.bucket_start)
+        .where(MetricRollup.bucket == bucket)
+        .order_by(MetricRollup.bucket_start.desc())
+        .limit(1)
+    )
+
+
+def coverage_end(session: Session, bucket: str, tz: ZoneInfo) -> datetime | None:
+    """Where rolled-up data of a bucket ends: sources before it are safe to drop."""
+    newest = _newest(session, bucket)
+    if newest is None:
+        return None
+    if bucket == BUCKET_5M:
+        return newest + timedelta(seconds=STEP_5M)
+    return local_midnight(newest.astimezone(tz).date() + timedelta(days=1), tz)
+
+
+def _floor_5m(at: datetime) -> datetime:
+    ts = int(at.timestamp())
+    return datetime.fromtimestamp(ts - ts % STEP_5M, UTC)
+
+
+def _add_rollups(
+    session: Session,
+    groups: dict[tuple[int, datetime, str], list[Sample]],
+    bucket: str,
+) -> int:
+    for (device_id, start, metric), samples in groups.items():
+        avg, low, high, weight = combine(samples)
+        session.add(
+            MetricRollup(
+                device_id=device_id,
+                bucket=bucket,
+                bucket_start=start,
+                metric_name=metric,
+                avg_value=avg,
+                min_value=low,
+                max_value=high,
+                sample_count=weight,
+            )
+        )
+    return len(groups)
+
+
+def rollup_5m(session: Session, end: datetime) -> int:
+    """Roll up raw rows of every 5-minute bucket that ends by `end`."""
+    newest = _newest(session, BUCKET_5M)
+    if newest is not None:
+        start = newest + timedelta(seconds=STEP_5M)
+    else:
+        first = session.scalar(select(Metric.collected_at).order_by(Metric.collected_at).limit(1))
+        if first is None:
+            return 0
+        start = _floor_5m(first)
+    if start >= end:
+        return 0
+
+    rows = session.scalars(
+        select(Metric).where(Metric.collected_at >= start, Metric.collected_at < end)
+    )
+    groups: dict[tuple[int, datetime, str], list[Sample]] = defaultdict(list)
+    for row in rows:
+        bucket_start = _floor_5m(row.collected_at)
+        for name, definition in METRICS.items():
+            value = definition.value(row)
+            if value is not None:
+                groups[row.device_id, bucket_start, name].append(
+                    Sample(row.collected_at, value, value, value, row.sample_count)
+                )
+    return _add_rollups(session, groups, BUCKET_5M)
+
+
+def rollup_1d(session: Session, final_until: datetime, tz: ZoneInfo) -> int:
+    """Roll up every local day that ends by `final_until` (5-minute rollups are final)."""
+    newest = _newest(session, BUCKET_1D)
+    if newest is not None:
+        first_day = newest.astimezone(tz).date() + timedelta(days=1)
+    else:
+        first_5m = session.scalar(
+            select(MetricRollup.bucket_start)
+            .where(MetricRollup.bucket == BUCKET_5M)
+            .order_by(MetricRollup.bucket_start)
+            .limit(1)
+        )
+        if first_5m is None:
+            return 0
+        first_day = first_5m.astimezone(tz).date()
+    last_day = _last_complete_day(final_until, tz)
+    if last_day < first_day:
+        return 0
+
+    start = local_midnight(first_day, tz)
+    end = local_midnight(last_day + timedelta(days=1), tz)
+    rows = session.scalars(
+        select(MetricRollup).where(
+            MetricRollup.bucket == BUCKET_5M,
+            MetricRollup.bucket_start >= start,
+            MetricRollup.bucket_start < end,
+        )
+    )
+    groups: dict[tuple[int, datetime, str], list[Sample]] = defaultdict(list)
+    for row in rows:
+        day_start = local_midnight(row.bucket_start.astimezone(tz).date(), tz)
+        groups[row.device_id, day_start, row.metric_name].append(
+            Sample(row.bucket_start, row.avg_value, row.min_value, row.max_value, row.sample_count)
+        )
+    return _add_rollups(session, groups, BUCKET_1D)
+
+
+def _last_complete_day(limit: datetime, tz: ZoneInfo) -> date:
+    """The last local day that ends at or before `limit`."""
+    return limit.astimezone(tz).date() - timedelta(days=1)
+
+
+def apply_retention(session: Session, now: datetime, settings: Settings) -> int:
+    tz = settings.tz
+    deleted = 0
+
+    def older_than(days: int, safe_until: datetime | None) -> datetime | None:
+        cutoff = now - timedelta(days=days)
+        if safe_until is None:
+            return None
+        return min(cutoff, safe_until)
+
+    raw_cutoff = older_than(settings.raw_retention_days, coverage_end(session, BUCKET_5M, tz))
+    if raw_cutoff is not None:
+        deleted += session.execute(delete(Metric).where(Metric.collected_at < raw_cutoff)).rowcount
+    five_cutoff = older_than(
+        settings.rollup_5m_retention_days, coverage_end(session, BUCKET_1D, tz)
+    )
+    if five_cutoff is not None:
+        deleted += session.execute(
+            delete(MetricRollup).where(
+                MetricRollup.bucket == BUCKET_5M, MetricRollup.bucket_start < five_cutoff
+            )
+        ).rowcount
+    deleted += session.execute(
+        delete(MetricRollup).where(
+            MetricRollup.bucket == BUCKET_1D,
+            MetricRollup.bucket_start < now - timedelta(days=settings.rollup_1d_retention_days),
+        )
+    ).rowcount
+    deleted += session.execute(
+        delete(StatusHistory).where(
+            StatusHistory.changed_at < now - timedelta(days=settings.status_history_retention_days)
+        )
+    ).rowcount
+    return deleted
+
+
+class Maintenance:
+    """Runs rollups on every call and retention once per local day."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._retention_day: date | None = None
+
+    def run(self, session_factory, now: datetime | None = None) -> MaintenanceResult:
+        settings = self._settings
+        now = now or utcnow()
+        tz = settings.tz
+        # Raw rows can land up to one flush late; one more interval of margin
+        # covers a flush that was retried.
+        lag = timedelta(seconds=2 * settings.flush_interval_s + 30)
+        today = now.astimezone(tz).date()
+        with session_factory.begin() as session:
+            # Everything before this is final, with or without data in it.
+            final_until = _floor_5m(now - lag)
+            five = rollup_5m(session, final_until)
+            # Daily rollups must see this tick's 5-minute rows.
+            session.flush()
+            daily = rollup_1d(session, final_until, tz)
+            session.flush()
+            deleted = 0
+            if self._retention_day != today:
+                deleted = apply_retention(session, now, settings)
+        # Only after the commit, so a failed run retries retention next tick.
+        if self._retention_day != today:
+            self._retention_day = today
+        if five or daily or deleted:
+            log.info("rollups: %d 5m, %d daily; %d expired rows deleted", five, daily, deleted)
+        return MaintenanceResult(five, daily, deleted)
+
+
+async def maintenance_loop(state) -> None:
+    maintenance = Maintenance(state.settings)
+    while True:
+        try:
+            await asyncio.to_thread(maintenance.run, state.session_factory)
+        except Exception:
+            log.exception("rollup/retention run failed")
+        await asyncio.sleep(state.settings.rollup_interval_s)

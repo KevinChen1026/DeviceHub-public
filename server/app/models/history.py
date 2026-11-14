@@ -10,7 +10,10 @@ class StatusHistory(Base):
     """One row per overall-status transition (plan 9.4)."""
 
     __tablename__ = "status_history"
-    __table_args__ = (Index("ix_status_history_device_changed", "device_id", "changed_at"),)
+    __table_args__ = (
+        Index("ix_status_history_device_changed", "device_id", "changed_at"),
+        Index("ix_status_history_changed", "changed_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[int] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"))

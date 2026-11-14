@@ -59,6 +59,7 @@ class MetricSeriesOut(BaseModel):
     # percent / bytes_per_second
     unit: str
     range: str
+    # Bucket width; 86400 means local calendar days (the last one is today).
     bucket_s: int
     start: datetime
     end: datetime
