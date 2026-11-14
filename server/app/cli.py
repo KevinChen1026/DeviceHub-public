@@ -17,11 +17,21 @@ from datetime import datetime
 from sqlalchemy import select
 
 from app.config import Settings
+from app.core.audit import CLI_ACTOR, record
 from app.core.auth import new_agent_token
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
 from app.database import make_engine, make_session_factory, run_migrations
-from app.models import DEVICE_TYPES, NETWORK_LOCATIONS, ApiToken, Device
+from app.models import (
+    AUDIT_DEVICE_ADDED,
+    AUDIT_DEVICE_UPDATED,
+    AUDIT_TOKEN_ISSUED,
+    AUDIT_TOKEN_REVOKED,
+    DEVICE_TYPES,
+    NETWORK_LOCATIONS,
+    ApiToken,
+    Device,
+)
 
 
 def _fail(message: str) -> int:
@@ -43,8 +53,9 @@ def add_device(session, args) -> int:
     device = Device(name=args.name, device_type=args.type, network_location=args.location)
     _apply_address_options(device, args)
     session.add(device)
-    session.commit()
     where = f"{args.type}, {device.network_location}"
+    record(session, CLI_ACTOR, AUDIT_DEVICE_ADDED, args.name, where)
+    session.commit()
     print(f"added device {args.name!r} ({where}), {_probe_summary(device)}")
     return 0
 
@@ -59,6 +70,7 @@ def set_device(session, args) -> int:
     if args.location is not None:
         device.network_location = args.location
     _apply_address_options(device, args)
+    record(session, CLI_ACTOR, AUDIT_DEVICE_UPDATED, device.name, "位址或探測埠")
     session.commit()
     print(f"updated {device.name!r} ({device.network_location}): {_probe_summary(device)}")
     return 0
@@ -108,6 +120,7 @@ def issue_token(session, args) -> int:
         return _fail(f"device {args.device!r} not found; run add-device first")
     row, token = new_agent_token(device)
     session.add(row)
+    record(session, CLI_ACTOR, AUDIT_TOKEN_ISSUED, device.name, f"{row.token_prefix}…")
     session.commit()
     print(f"agent token for {device.name!r} (shown once, store it in the agent's .env):")
     print(token)
@@ -126,6 +139,9 @@ def revoke_token(session, args) -> int:
     if len(matches) > 1:
         return _fail(f"{len(matches)} tokens start with {args.prefix!r}; use a longer prefix")
     matches[0].revoked_at = utcnow()
+    device = session.get(Device, matches[0].device_id) if matches[0].device_id else None
+    subject = device.name if device else matches[0].name
+    record(session, CLI_ACTOR, AUDIT_TOKEN_REVOKED, subject, f"{matches[0].token_prefix}…")
     session.commit()
     print(f"revoked {matches[0].name} ({matches[0].token_prefix}...)")
     return 0

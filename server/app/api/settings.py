@@ -1,33 +1,65 @@
-"""設定 page: devices (list, add, edit) and agent tokens (list, issue, revoke).
+"""設定 page: devices (list, add, edit, delete), agent tokens (list, issue, revoke,
+remove) and the audit trail of those changes.
 
 Changes need the dashboard user and the dashboard's own request header
-(require_dashboard_write). Devices are switched off with `enabled`, never
-deleted here, so their history stays.
+(require_dashboard_write). Switching a device off with `enabled` keeps its
+history; deleting it removes the history and tokens too. Every change is
+written to audit_log in the same transaction, which outlives what it names.
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.audit import record
 from app.core.auth import new_agent_token, require_dashboard_write, require_user
 from app.core.monitor import probe_host
 from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
-from app.models import ApiToken, Device
+from app.models import (
+    ACTIVE_TASK_STATUSES,
+    AUDIT_DEVICE_ADDED,
+    AUDIT_DEVICE_DELETED,
+    AUDIT_DEVICE_UPDATED,
+    AUDIT_TOKEN_ISSUED,
+    AUDIT_TOKEN_REMOVED,
+    AUDIT_TOKEN_REVOKED,
+    ApiToken,
+    AuditLog,
+    Device,
+    Task,
+)
 from app.schemas.settings import (
+    AuditListOut,
     DeviceSettingsIn,
     DeviceSettingsListOut,
     DeviceSettingsOut,
     IssuedTokenOut,
     TokenListOut,
     TokenOut,
+    TokensRemovedOut,
 )
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 User = Annotated[str, Depends(require_user)]
+
+# Field names as the audit trail shows them. Values are never written to it.
+_FIELD_LABEL = {
+    "name": "名稱",
+    "device_type": "類型",
+    "network_location": "網路位置",
+    "lan_ip": "區網 IP",
+    "tailscale_address": "Tailscale 位址",
+    "mac_address": "MAC 位址",
+    "wol_broadcast": "WOL 廣播位址",
+    "probe_port": "探測埠",
+    "rdp_port": "RDP 埠",
+    "wol_enabled": "允許 WOL",
+    "enabled": "納入監控",
+}
 
 
 def _out(device: Device) -> DeviceSettingsOut:
@@ -75,11 +107,13 @@ def list_device_settings(request: Request, _user: User) -> DeviceSettingsListOut
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_dashboard_write)],
 )
-def add_device(data: DeviceSettingsIn, request: Request, _user: User) -> DeviceSettingsOut:
+def add_device(data: DeviceSettingsIn, request: Request, user: User) -> DeviceSettingsOut:
     with request.app.state.session_factory() as session:
         device = Device()
         _apply(device, data)
         session.add(device)
+        detail = f"{data.device_type}, {data.network_location}"
+        record(session, user, AUDIT_DEVICE_ADDED, data.name, detail)
         try:
             session.commit()
         except IntegrityError:
@@ -94,20 +128,72 @@ def add_device(data: DeviceSettingsIn, request: Request, _user: User) -> DeviceS
     dependencies=[Depends(require_dashboard_write)],
 )
 def update_device(
-    device_id: int, data: DeviceSettingsIn, request: Request, _user: User
+    device_id: int, data: DeviceSettingsIn, request: Request, user: User
 ) -> DeviceSettingsOut:
     """Replace the editable fields. The monitor uses them from its next tick."""
     with request.app.state.session_factory() as session:
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        old_name = device.name
+        changed = [
+            _FIELD_LABEL[field]
+            for field, value in data.model_dump().items()
+            if getattr(device, field) != value
+        ]
         _apply(device, data)
+        if changed:
+            detail = "、".join(changed)
+            if old_name != data.name:
+                detail += f"（原名稱 {old_name}）"
+            record(session, user, AUDIT_DEVICE_UPDATED, data.name, detail)
         try:
             session.commit()
         except IntegrityError:
             raise _name_taken() from None
         session.refresh(device)
         return _out(device)
+
+
+@router.delete(
+    "/devices/{device_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def delete_device(
+    device_id: int,
+    request: Request,
+    user: User,
+    confirm_name: Annotated[str, Query(description="the device's name, to confirm")] = "",
+) -> None:
+    """Delete a device with its history, tasks and tokens. Cannot be undone.
+
+    The name has to be passed back, so a script cannot delete by id alone.
+    """
+    with request.app.state.session_factory() as session:
+        device = session.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        if confirm_name != device.name:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "設備名稱不符，沒有刪除")
+        running = session.scalar(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.device_id == device_id, Task.status.in_(ACTIVE_TASK_STATUSES))
+        )
+        if running:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "這台設備還有進行中的任務，等它結束再刪除"
+            )
+        token_ids = list(
+            session.scalars(select(ApiToken.id).where(ApiToken.device_id == device_id))
+        )
+        detail = f"連同 {len(token_ids)} 個 Token 與所有歷史資料"
+        record(session, user, AUDIT_DEVICE_DELETED, device.name, detail)
+        # The database removes its history, tasks and tokens (ON DELETE CASCADE).
+        session.delete(device)
+        session.commit()
+    request.app.state.store.forget(device_id, token_ids)
 
 
 # ---------- tokens ----------
@@ -134,9 +220,14 @@ def _device_names(session) -> dict[int, str]:
     return dict(session.execute(select(Device.id, Device.name)).all())
 
 
+def _subject(token: ApiToken, names: dict[int, str]) -> str:
+    """What the audit trail calls the token: its device, else its own name."""
+    return names.get(token.device_id, token.name)
+
+
 @router.get("/tokens", response_model=TokenListOut)
 def list_tokens(request: Request, _user: User) -> TokenListOut:
-    """All tokens, newest first; revoked ones stay listed for reference."""
+    """All tokens, newest first; revoked ones stay listed until removed."""
     used = request.app.state.store.token_last_used()
     with request.app.state.session_factory() as session:
         tokens = session.scalars(select(ApiToken).order_by(ApiToken.id.desc())).all()
@@ -150,7 +241,7 @@ def list_tokens(request: Request, _user: User) -> TokenListOut:
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_dashboard_write)],
 )
-def issue_agent_token(device_id: int, request: Request, _user: User) -> IssuedTokenOut:
+def issue_agent_token(device_id: int, request: Request, user: User) -> IssuedTokenOut:
     """A new agent token for the device. Older tokens keep working until revoked,
     so the agent can be switched over before the old one is turned off."""
     with request.app.state.session_factory() as session:
@@ -161,6 +252,7 @@ def issue_agent_token(device_id: int, request: Request, _user: User) -> IssuedTo
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "這類設備不使用 Agent")
         row, token = new_agent_token(device)
         session.add(row)
+        record(session, user, AUDIT_TOKEN_ISSUED, device.name, f"{row.token_prefix}…")
         session.commit()
         session.refresh(row)
         return IssuedTokenOut(token=token, info=_token_out(row, {device.id: device.name}, {}))
@@ -171,14 +263,84 @@ def issue_agent_token(device_id: int, request: Request, _user: User) -> IssuedTo
     response_model=TokenOut,
     dependencies=[Depends(require_dashboard_write)],
 )
-def revoke_token(token_id: int, request: Request, _user: User) -> TokenOut:
+def revoke_token(token_id: int, request: Request, user: User) -> TokenOut:
     """Stop accepting a token at once. Revoking twice keeps the first time."""
     with request.app.state.session_factory() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "token not found")
+        names = _device_names(session)
         if token.revoked_at is None:
             token.revoked_at = utcnow()
+            record(
+                session, user, AUDIT_TOKEN_REVOKED, _subject(token, names), f"{token.token_prefix}…"
+            )
             session.commit()
             session.refresh(token)
-        return _token_out(token, _device_names(session), {})
+        return _token_out(token, names, {})
+
+
+def _removal_detail(token: ApiToken) -> str:
+    why = "已撤銷" if token.revoked_at else "從未使用"
+    return f"{token.token_prefix}…（{why}）"
+
+
+@router.delete(
+    "/tokens/{token_id}",
+    response_model=TokensRemovedOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def remove_token(token_id: int, request: Request, user: User) -> TokensRemovedOut:
+    """Delete a token from the list. Only one that is revoked or was never used:
+    a valid token that an agent has used has to be revoked first."""
+    used = request.app.state.store.token_last_used()
+    with request.app.state.session_factory() as session:
+        token = session.get(ApiToken, token_id)
+        if token is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "token not found")
+        in_use = token.revoked_at is None and (used.get(token.id) or token.last_used_at)
+        if in_use:
+            raise HTTPException(status.HTTP_409_CONFLICT, "這個 Token 還有效而且用過，請先撤銷")
+        subject = _subject(token, _device_names(session))
+        record(session, user, AUDIT_TOKEN_REMOVED, subject, _removal_detail(token))
+        session.delete(token)
+        session.commit()
+    request.app.state.store.forget_token(token_id)
+    return TokensRemovedOut(removed=1)
+
+
+@router.post(
+    "/tokens/remove-revoked",
+    response_model=TokensRemovedOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+def remove_revoked_tokens(request: Request, user: User) -> TokensRemovedOut:
+    """Delete every revoked token from the list."""
+    with request.app.state.session_factory() as session:
+        tokens = session.scalars(select(ApiToken).where(ApiToken.revoked_at.is_not(None))).all()
+        names = _device_names(session)
+        ids = [t.id for t in tokens]
+        for token in tokens:
+            record(
+                session, user, AUDIT_TOKEN_REMOVED, _subject(token, names), _removal_detail(token)
+            )
+            session.delete(token)
+        session.commit()
+    for token_id in ids:
+        request.app.state.store.forget_token(token_id)
+    return TokensRemovedOut(removed=len(ids))
+
+
+# ---------- audit trail ----------
+
+
+@router.get("/audit", response_model=AuditListOut)
+def list_audit(
+    request: Request, _user: User, limit: Annotated[int, Query(ge=1, le=500)] = 100
+) -> AuditListOut:
+    """Newest first."""
+    with request.app.state.session_factory() as session:
+        entries = session.scalars(
+            select(AuditLog).order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc()).limit(limit)
+        ).all()
+        return AuditListOut(entries=list(entries))

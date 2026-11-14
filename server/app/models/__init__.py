@@ -1,3 +1,12 @@
+from app.models.audit import (
+    AUDIT_DEVICE_ADDED,
+    AUDIT_DEVICE_DELETED,
+    AUDIT_DEVICE_UPDATED,
+    AUDIT_TOKEN_ISSUED,
+    AUDIT_TOKEN_REMOVED,
+    AUDIT_TOKEN_REVOKED,
+    AuditLog,
+)
 from app.models.base import Base
 from app.models.device import (
     DEVICE_TYPES,
@@ -25,6 +34,12 @@ from app.models.token import TOKEN_TYPE_AGENT, TOKEN_TYPE_SERVICE, ApiToken
 __all__ = [
     "ACTION_WOL",
     "ACTIVE_TASK_STATUSES",
+    "AUDIT_DEVICE_ADDED",
+    "AUDIT_DEVICE_DELETED",
+    "AUDIT_DEVICE_UPDATED",
+    "AUDIT_TOKEN_ISSUED",
+    "AUDIT_TOKEN_REMOVED",
+    "AUDIT_TOKEN_REVOKED",
     "BUCKET_1D",
     "BUCKET_5M",
     "DEVICE_TYPES",
@@ -39,6 +54,7 @@ __all__ = [
     "TOKEN_TYPE_AGENT",
     "TOKEN_TYPE_SERVICE",
     "ApiToken",
+    "AuditLog",
     "Base",
     "Device",
     "DeviceStatus",

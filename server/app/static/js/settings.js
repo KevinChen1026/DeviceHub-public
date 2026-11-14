@@ -44,6 +44,8 @@ function row(device) {
   const edit = el("button", { type: "button", className: "button" }, "編輯");
   edit.addEventListener("click", () => openForm(device));
   const name = el("a", { href: `/devices/${device.id}` }, device.name);
+  const remove = el("button", { type: "button", className: "button is-danger" }, "刪除");
+  remove.addEventListener("click", () => deleteDevice(device));
   return el(
     "tr",
     { className: device.enabled ? "" : "is-disabled" },
@@ -53,8 +55,35 @@ function row(device) {
     el("td", {}, probeText(device)),
     el("td", { className: "muted" }, device.wol_enabled ? "允許" : "—"),
     el("td", { className: device.enabled ? "" : "faint" }, device.enabled ? "是" : "已停用"),
-    el("td", { className: "row-actions" }, edit),
+    el("td", { className: "row-actions" }, edit, remove),
   );
+}
+
+/** Delete a device with its history and tokens. The user types its name first. */
+async function deleteDevice(device) {
+  const typed = window.prompt(
+    `刪除「${device.name}」會連同它的歷史資料、任務與 Token 一併移除，無法復原。\n` +
+      "如果只是暫時不用，改用「編輯」把它停用就好。\n\n" +
+      "確定要刪除，請輸入設備名稱：",
+  );
+  if (typed === null) return;
+  try {
+    const response = await fetch(`${API}/${device.id}?confirm_name=${encodeURIComponent(typed.trim())}`, {
+      method: "DELETE",
+      headers: WRITE_HEADERS,
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    }
+    if (editingId === device.id) closeForm();
+    nextStep.hidden = true;
+    notice.hidden = true;
+    await Promise.all([loadDevices(), loadTokens(), loadAudit()]);
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `刪除失敗（${error.message}）。`;
+  }
 }
 
 async function loadDevices() {
@@ -221,7 +250,7 @@ form.addEventListener("submit", async (event) => {
       return;
     }
     closeForm();
-    await loadDevices();
+    await Promise.all([loadDevices(), loadAudit()]);
     if (adding) {
       const agentless = AGENTLESS.has(body.device_type);
       nextStep.hidden = false;
@@ -254,6 +283,8 @@ const tokenRows = document.getElementById("token-rows");
 const noTokens = document.getElementById("no-tokens");
 const issueDevice = document.getElementById("issue-device");
 const reveal = document.getElementById("token-reveal");
+const removeRevoked = document.getElementById("remove-revoked");
+let revokedCount = 0;
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -270,10 +301,17 @@ function tokenRow(token) {
   const state = revoked
     ? el("span", { className: "faint" }, `已撤銷 ${when(token.revoked_at)}`)
     : el("span", { className: "status-text online" }, "有效");
-  let action = null;
+  const actions = [];
   if (!revoked) {
-    action = el("button", { type: "button", className: "button" }, "撤銷");
-    action.addEventListener("click", () => revokeToken(token));
+    const revoke = el("button", { type: "button", className: "button" }, "撤銷");
+    revoke.addEventListener("click", () => revokeToken(token));
+    actions.push(revoke);
+  }
+  // A valid token an agent has used must be revoked first; the server enforces it too.
+  if (revoked || !token.last_used_at) {
+    const remove = el("button", { type: "button", className: "button is-danger" }, "移除");
+    remove.addEventListener("click", () => removeToken(token));
+    actions.push(remove);
   }
   return el(
     "tr",
@@ -283,7 +321,7 @@ function tokenRow(token) {
     el("td", { className: "num muted" }, when(token.created_at)),
     el("td", { className: "num muted" }, token.last_used_at ? when(token.last_used_at) : "尚未使用"),
     el("td", {}, state),
-    el("td", { className: "row-actions" }, action),
+    el("td", { className: "row-actions" }, ...actions),
   );
 }
 
@@ -294,6 +332,9 @@ async function loadTokens() {
     const { tokens } = await response.json();
     tokenRows.replaceChildren(...tokens.map(tokenRow));
     noTokens.hidden = tokens.length > 0;
+    revokedCount = tokens.filter((t) => t.revoked_at !== null).length;
+    removeRevoked.hidden = revokedCount === 0;
+    removeRevoked.textContent = `清除已撤銷（${revokedCount}）`;
   } catch (error) {
     notice.hidden = false;
     noticeText.textContent = `無法讀取 Token 清單（${error.message}）。`;
@@ -353,7 +394,7 @@ async function issueToken(deviceId) {
     if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
     nextStep.hidden = true;
     showToken(body.token, body.info.device_name);
-    await loadTokens();
+    await Promise.all([loadTokens(), loadAudit()]);
   } catch (error) {
     notice.hidden = false;
     noticeText.textContent = `發行失敗（${error.message}）。`;
@@ -366,10 +407,79 @@ async function revokeToken(token) {
   try {
     const response = await fetch(`${TOKEN_API}/${token.id}/revoke`, { method: "POST", headers: WRITE_HEADERS });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    await loadTokens();
+    await Promise.all([loadTokens(), loadAudit()]);
   } catch (error) {
     notice.hidden = false;
     noticeText.textContent = `撤銷失敗（${error.message}）。`;
+  }
+}
+
+/** Run a token removal request, then refresh the lists. */
+async function sendRemoval(url, method, failure) {
+  try {
+    const response = await fetch(url, { method, headers: WRITE_HEADERS });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    }
+    notice.hidden = true;
+    await Promise.all([loadTokens(), loadAudit()]);
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `${failure}（${error.message}）。`;
+  }
+}
+
+function removeToken(token) {
+  const label = `${token.device_name ?? token.name}（${token.token_prefix}…）`;
+  if (!window.confirm(`從清單移除 ${label}？\n操作紀錄會保留這筆。`)) return;
+  return sendRemoval(`${TOKEN_API}/${token.id}`, "DELETE", "移除失敗");
+}
+
+removeRevoked.addEventListener("click", () => {
+  if (!window.confirm(`移除全部 ${revokedCount} 個已撤銷的 Token？\n操作紀錄會保留。`)) return;
+  return sendRemoval(`${TOKEN_API}/remove-revoked`, "POST", "清除失敗");
+});
+
+// ---------- audit trail ----------
+
+const AUDIT_LABEL = {
+  device_added: "新增設備",
+  device_updated: "修改設備",
+  device_deleted: "刪除設備",
+  token_issued: "發行 Token",
+  token_revoked: "撤銷 Token",
+  token_removed: "移除 Token",
+};
+
+const auditRows = document.getElementById("audit-rows");
+const noAudit = document.getElementById("no-audit");
+
+function auditRow(entry) {
+  const destructive = entry.action === "device_deleted" || entry.action === "token_removed";
+  return el(
+    "tr",
+    {},
+    el("td", { className: "num muted" }, when(entry.occurred_at)),
+    el("td", { className: "muted" }, entry.actor),
+    el("td", { className: destructive ? "" : "muted" }, AUDIT_LABEL[entry.action] ?? entry.action),
+    el("td", {}, entry.subject),
+    el("td", { className: "muted" }, entry.detail ?? ""),
+  );
+}
+
+async function loadAudit() {
+  try {
+    const response = await fetch("/api/settings/audit?limit=100", {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const { entries } = await response.json();
+    auditRows.replaceChildren(...entries.map(auditRow));
+    noAudit.hidden = entries.length > 0;
+  } catch (error) {
+    notice.hidden = false;
+    noticeText.textContent = `無法讀取操作紀錄（${error.message}）。`;
   }
 }
 
@@ -404,6 +514,7 @@ document.getElementById("reveal-close").addEventListener("click", () => {
 
 await loadDevices();
 await loadTokens();
+await loadAudit();
 
 // /settings?device=3 opens that device's form (linked from the detail page).
 const wanted = Number(new URLSearchParams(window.location.search).get("device"));

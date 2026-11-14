@@ -228,6 +228,19 @@ class StateStore:
         live.dirty = True
         return True
 
+    def forget(self, device_id: int, token_ids: Iterable[int] = ()) -> None:
+        """Drop everything held in memory for a device that was deleted."""
+        with self._lock:
+            self._devices.pop(device_id, None)
+            self._windows.pop(device_id, None)
+            self._transitions = [t for t in self._transitions if t.device_id != device_id]
+            for token_id in token_ids:
+                self._token_last_used.pop(token_id, None)
+
+    def forget_token(self, token_id: int) -> None:
+        with self._lock:
+            self._token_last_used.pop(token_id, None)
+
     def token_last_used(self) -> dict[int, datetime]:
         """Token uses seen since the last flush (newer than the database)."""
         with self._lock:

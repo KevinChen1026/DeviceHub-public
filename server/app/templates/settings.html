@@ -9,7 +9,7 @@
   <div class="section-head">
     <div>
       <h2 id="devices-title">設備</h2>
-      <p class="section-note">停用的設備保留資料，但不再檢查。</p>
+      <p class="section-note">停用的設備保留資料，但不再檢查。刪除會連同歷史資料與 Token 一併移除，無法復原。</p>
     </div>
     <button type="button" class="button is-primary" id="add-device">新增設備</button>
   </div>
@@ -150,9 +150,10 @@
   <div class="section-head">
     <div>
       <h2 id="tokens-title">Agent Token</h2>
-      <p class="section-note">只儲存雜湊值，完整 Token 只在發行時顯示一次。舊 Token 在撤銷前仍可使用。</p>
+      <p class="section-note">只儲存雜湊值，完整 Token 只在發行時顯示一次。舊 Token 在撤銷前仍可使用。已撤銷或從未使用的 Token 可以移除，移除的紀錄會留在下方的操作紀錄。</p>
     </div>
     <div class="issue-controls">
+      <button type="button" class="button" id="remove-revoked" hidden>清除已撤銷</button>
       <label class="visually-hidden" for="issue-device">要發行 Token 的設備</label>
       <select id="issue-device" class="select"></select>
       <button type="button" class="button is-primary" id="issue-token">發行 Token</button>
@@ -174,6 +175,30 @@
     </table>
   </div>
   <p class="section-note" id="no-tokens" hidden>還沒有 Token。</p>
+</section>
+
+<section class="card" aria-labelledby="audit-title">
+  <div class="section-head">
+    <div>
+      <h2 id="audit-title">操作紀錄</h2>
+      <p class="section-note">誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token。只記名稱與時間，不記 Token 內容；保留 2 年。</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="settings-table audit-table">
+      <thead>
+        <tr>
+          <th>時間</th>
+          <th>操作者</th>
+          <th>操作</th>
+          <th>對象</th>
+          <th>內容</th>
+        </tr>
+      </thead>
+      <tbody id="audit-rows"></tbody>
+    </table>
+  </div>
+  <p class="section-note" id="no-audit" hidden>還沒有紀錄。</p>
 </section>
 {% endblock %}
 

@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     rollup_5m_retention_days: int = Field(default=90, ge=30)
     rollup_1d_retention_days: int = Field(default=730, ge=365)
     status_history_retention_days: int = Field(default=730, ge=30)
+    # Who changed which device or token (the 設定 page's 操作紀錄).
+    audit_retention_days: int = Field(default=730, ge=30)
 
     @property
     def tz(self) -> ZoneInfo:

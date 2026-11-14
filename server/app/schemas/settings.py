@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DeviceType = Literal["desktop", "laptop", "nas", "raspberry_pi"]
 NetworkLocation = Literal["home", "remote"]
@@ -159,6 +159,25 @@ class TokenOut(BaseModel):
 
 class TokenListOut(BaseModel):
     tokens: list[TokenOut]
+
+
+class TokensRemovedOut(BaseModel):
+    removed: int
+
+
+class AuditEntryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    occurred_at: datetime
+    actor: str
+    action: str
+    subject: str
+    detail: str | None
+
+
+class AuditListOut(BaseModel):
+    entries: list[AuditEntryOut]
 
 
 class IssuedTokenOut(BaseModel):

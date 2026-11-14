@@ -685,6 +685,11 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 .button.is-primary { border-color: #3d5068; background: #22303f; color: #e3ecf7; }
 .button.is-primary:hover { border-color: #516a88; }
 .button[disabled] { opacity: 0.6; cursor: progress; }
+.button.is-danger { color: #e7a39b; }
+.button.is-danger:hover { border-color: #7a4a45; }
+.row-actions .button + .button { margin-left: 6px; }
+/* The detail column of the audit trail can be long. */
+.audit-table td:nth-child(5) { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
 
 .settings-table tr.is-disabled td { color: var(--text-faint); }
 .row-actions { text-align: right; }

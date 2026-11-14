@@ -2,6 +2,24 @@
 
 整個專案共用一個版本號（`VERSION`），伺服器、Agent 與安裝程式一起跳號。發版步驟見 README 的「發版」。
 
+## 0.4.1 — 2026-11-14
+
+設定頁可以刪除設備、移除 Token，並留下操作紀錄。
+
+### Dashboard
+
+- 設定頁：設備可以刪除。刪除會連同它的歷史資料、任務與 Token 一併移除，必須輸入設備名稱確認；還有進行中任務的設備不能刪。
+- 設定頁：已撤銷或從未使用的 Token 可以移除，也可以按「清除已撤銷」一次移除全部；還有效而且用過的 Token 要先撤銷。
+- 設定頁新增「操作紀錄」：誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token。只記名稱與時間，不記欄位值與 Token 內容。
+
+### 伺服器
+
+- 新的 `audit_log` 資料表（規劃書 9.10）。紀錄寫在變更的同一個交易裡，設備或 Token 刪除後仍然保留；`devicehub-admin` 的操作也會記錄（操作者為 `cli`）。
+- `DELETE /api/settings/devices/{id}?confirm_name=`、`DELETE /api/settings/tokens/{id}`、`POST /api/settings/tokens/remove-revoked`、`GET /api/settings/audit`。
+- 新設定：`DEVICEHUB_AUDIT_RETENTION_DAYS`（預設 730 天）。
+
+Windows Agent 沒有變更，不需要重新安裝。
+
 ## 0.4.0 — 2026-11-14
 
 從網頁喚醒設備，並追蹤它是否真的上線。

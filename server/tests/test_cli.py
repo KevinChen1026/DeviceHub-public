@@ -5,7 +5,7 @@ from sqlalchemy import select
 from app import cli
 from app.config import Settings
 from app.database import make_engine, make_session_factory
-from app.models import Device
+from app.models import AuditLog, Device
 
 
 def test_times_are_shown_in_the_local_timezone(monkeypatch):
@@ -68,3 +68,21 @@ def test_addresses_are_stored_where_given_and_location_picks_the_probe(
     assert run_cli(tmp_path, monkeypatch, "set-device", "DESKTOP", "--location", "remote") == 0
     assert "probe 192.168.0.9:22" in capsys.readouterr().out
     assert _device(tmp_path, "DESKTOP").network_location == "remote"
+
+
+def test_cli_changes_are_recorded_in_the_audit_trail(tmp_path, monkeypatch, capsys):
+    run_cli(tmp_path, monkeypatch, "add-device", "PC", "--type", "desktop", "--location", "home")
+    run_cli(tmp_path, monkeypatch, "set-device", "PC", "--lan-ip", "192.168.0.5")
+    run_cli(tmp_path, monkeypatch, "issue-token", "PC")
+    prefix = capsys.readouterr().out.strip().splitlines()[-1][:10]
+    run_cli(tmp_path, monkeypatch, "revoke-token", prefix)
+
+    settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
+    with make_session_factory(make_engine(settings.database_url))() as session:
+        rows = session.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+    assert [(r.actor, r.action, r.subject) for r in rows] == [
+        ("cli", "device_added", "PC"),
+        ("cli", "device_updated", "PC"),
+        ("cli", "token_issued", "PC"),
+        ("cli", "token_revoked", "PC"),
+    ]
