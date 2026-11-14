@@ -167,6 +167,8 @@ namespace DeviceHubSetup
             {
                 Text = text, Foreground = Brush(color), FontSize = size, TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, top, 0, 0), LineHeight = size * 1.55,
+                // Every line exactly LineHeight tall whatever the font, so mixed fonts line up.
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
             };
             if (mono) block.FontFamily = (FontFamily)Application.Current.FindResource("MonoFont");
             return block;
@@ -190,6 +192,8 @@ namespace DeviceHubSetup
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(118) });
                 grid.ColumnDefinitions.Add(new ColumnDefinition());
                 var label = Text(rows[i].label, "#8A919A");
+                label.VerticalAlignment = VerticalAlignment.Center;
+                if (rows[i].value is FrameworkElement value) value.VerticalAlignment = VerticalAlignment.Center;
                 grid.Children.Add(label);
                 Grid.SetColumn((UIElement)rows[i].value, 1);
                 grid.Children.Add(rows[i].value);
@@ -378,7 +382,11 @@ namespace DeviceHubSetup
             var urlBox = new TextBox { Text = url };
             var urlField = new Field("伺服器網址", "你開 Dashboard 用的網址", urlBox);
 
-            var hidden = new PasswordBox { Password = note == null ? token : "" };
+            var hidden = new PasswordBox
+            {
+                Password = note == null ? token : "", PasswordChar = '•',
+                FontFamily = (FontFamily)FindResource("MonoFont"),
+            };
             var shown = new TextBox { Visibility = Visibility.Collapsed };
             var eye = new Button { Content = "顯示", Style = (Style)FindResource("BtnPlain"), Margin = new Thickness(0) };
             var tokenInputs = new Grid();
@@ -509,7 +517,7 @@ namespace DeviceHubSetup
                 Row("伺服器", url, mono: true),
                 Row("程式", Paths.AppDir, mono: true),
                 Row("設定與記錄", Paths.DataDir, mono: true),
-                Row("啟動方式", "開機時以 SYSTEM 執行，不需登入；停止時 5 分鐘內自動重啟"),
+                Row("啟動方式", "開機時以 SYSTEM 執行，不需登入；停止後自動重啟"),
                 Row("回報間隔", "15 秒"))));
             PageBody.Children.Add(Text("Token 只存在這台電腦的 agent.env，只有系統管理員能讀取。", "#8A919A", 12, top: 12));
             Foot("上一步", () => ShowConnect(null));

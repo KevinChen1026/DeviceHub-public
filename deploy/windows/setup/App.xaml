@@ -3,8 +3,9 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <!-- Colours and controls follow the DeviceHub dashboard (server/app/static/css/style.css). -->
   <Application.Resources>
-    <FontFamily x:Key="UiFont">Segoe UI, Microsoft JhengHei UI</FontFamily>
-    <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Microsoft JhengHei UI</FontFamily>
+    <!-- Bundled fonts (Fonts/*.ttf, see make_fonts.py), same as the dashboard; system fonts as fallback. -->
+    <FontFamily x:Key="UiFont">pack://application:,,,/Fonts/#Inter, pack://application:,,,/Fonts/#Noto Sans TC, Microsoft JhengHei UI</FontFamily>
+    <FontFamily x:Key="MonoFont">pack://application:,,,/Fonts/#JetBrains Mono, pack://application:,,,/Fonts/#Noto Sans TC, Consolas</FontFamily>
 
     <SolidColorBrush x:Key="Bg" Color="#0F1113" />
     <SolidColorBrush x:Key="Rail" Color="#13161A" />

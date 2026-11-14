@@ -55,6 +55,10 @@ try {
         '--distpath', "$Build\dist", '--workpath', "$Build\work", '--specpath', $Build,
         'agents\windows\packaging\agent_entry.py')
 
+    Write-Step 'Preparing fonts (Inter, Noto Sans TC subset, JetBrains Mono)'
+    Invoke-Native uv @('run', '--no-project', '--with', 'fonttools==4.68.0', '--with', 'brotli==1.2.1',
+        'python', 'deploy\windows\setup\make_fonts.py', "$Build\fonts", "$Build\fonts-src")
+
     $project = Join-Path $Repo 'deploy\windows\setup\DeviceHubSetup.csproj'
 
     Write-Step 'Building the setup app (without engine)'

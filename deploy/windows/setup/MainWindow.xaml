@@ -5,7 +5,7 @@
         WindowStyle="None" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
         Background="{StaticResource Bg}" BorderBrush="#2A3036" BorderThickness="1"
         FontFamily="{StaticResource UiFont}" FontSize="14" Foreground="{StaticResource Text}"
-        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Ideal">
   <!-- Pages are built in MainWindow.xaml.cs; this file is the frame they share. -->
   <Grid Background="{StaticResource Bg}">
     <Grid.RowDefinitions>

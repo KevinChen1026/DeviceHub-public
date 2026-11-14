@@ -34,6 +34,14 @@
     <Reference Include="System.Runtime.Serialization" />
   </ItemGroup>
 
+  <!-- Static TTFs made by make_fonts.py (Inter, Noto Sans TC subset, JetBrains Mono). -->
+  <PropertyGroup>
+    <FontsDir Condition="'$(FontsDir)' == ''">..\..\..\build\fonts</FontsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="$(FontsDir)\*.ttf" Link="Fonts\%(Filename)%(Extension)" />
+  </ItemGroup>
+
   <ItemGroup Condition="Exists('$(EngineExe)')">
     <EmbeddedResource Include="$(EngineExe)" LogicalName="DeviceHubAgentEngine.exe" />
   </ItemGroup>
