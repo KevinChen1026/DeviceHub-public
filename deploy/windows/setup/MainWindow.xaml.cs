@@ -42,6 +42,7 @@ namespace DeviceHubSetup
             int n = 0;
             async Task Shot(string name)
             {
+                System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "log.txt"), $"{DateTime.Now:HH:mm:ss} {name}\r\n");
                 await Task.Delay(400);
                 UpdateLayout();
                 var root = (FrameworkElement)((Window)this).Content;
@@ -61,22 +62,37 @@ namespace DeviceHubSetup
                 await Task.Delay(waitMs);
             }
 
-            ShowWelcome(); await Shot("welcome");
-            url = ""; token = ""; ShowConnect(null); await Shot("connect-empty");
-            url = "http://10.255.255.1:8000"; token = goodToken; ShowConnect(null); await Confirm(50); await Shot("checking");
-            await Task.Delay(11000); await Shot("unreachable");
-            url = serverUrl; token = "dh_wrong_token"; ShowConnect(null); await Confirm(2000); await Shot("token-rejected");
-            url = serverUrl; token = goodToken; ShowConnect(null); await Confirm(2000); await Shot("verified");
-            ShowReady(); await Shot("ready");
-            ShowDone(DateTime.Now); await Shot("done");
-            ShowNoHeartbeat(); await Shot("no-heartbeat");
+            demo = true;
+            // Install
+            Rail(InstallSteps, 0); Page("DeviceHub Agent", "正在檢查這台電腦…"); await Shot("install-detecting");
+            ShowWelcome(); await Shot("install-welcome");
+            url = ""; token = ""; ShowConnect(null); await Shot("install-connect-empty");
+            url = "http://10.255.255.1:8000"; token = goodToken; ShowConnect(null); await Confirm(50); await Shot("install-checking");
+            await Task.Delay(11000); await Shot("install-unreachable");
+            url = serverUrl; token = "dh_wrong_token"; ShowConnect(null); await Confirm(2000); await Shot("install-token-rejected");
+            url = serverUrl; token = goodToken; ShowConnect(null); await Confirm(2000); await Shot("install-verified");
+            var verifiedDevice = device;
+            ShowReady(); await Shot("install-ready");
+            demoStopAt = 3; await InstallAsync(); await Shot("install-progress");
+            demoStopAt = -1; demoFailAt = 3; await InstallAsync(); await Shot("install-step-failed");
+            demoFailAt = -1; SetBusy(false);
+            ShowDone(DateTime.Now); await Shot("install-done");
+            ShowNoHeartbeat(); await Shot("install-no-heartbeat");
+            // Update
             updating = true;
             saved = new AgentSettings { Url = url, Token = token };
             device.SecondsSinceSeen = 12;
-            ShowUpdate(); await Shot("update");
+            ShowUpdate(); await Shot("update-detected");
             ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
-            await Shot("token-expired");
-            ShowUninstall(); await Shot("uninstall");
+            await Shot("update-token-expired");
+            // The real flow gets the device back from confirming the new token.
+            device = verifiedDevice;
+            demoStopAt = 2; await InstallAsync(); await Shot("update-progress");
+            demoStopAt = -1; SetBusy(false);
+            ShowDone(DateTime.Now); await Shot("update-done");
+            // Uninstall
+            ShowUninstall(); await Shot("uninstall-confirm");
+            await UninstallAsync(keepData: true); await Shot("uninstall-done");
         }
 #endif
 
@@ -554,6 +570,18 @@ namespace DeviceHubSetup
 
         // ---------------------------------------------------------------- install
 
+        // Snapshot mode: steps do nothing; stop (still running) or fail at that step.
+        int demoStopAt = -1;
+        int demoFailAt = -1;
+        bool demo;
+
+        Task Work(Action action, int step)
+        {
+            if (!demo) return Task.Run(action);
+            if (step == demoFailAt) throw new InvalidOperationException("建立開機排程工作失敗：存取被拒。");
+            return Task.CompletedTask;
+        }
+
         async Task InstallAsync()
         {
             var steps = updating ? UpdateSteps : InstallSteps;
@@ -582,28 +610,33 @@ namespace DeviceHubSetup
             try
             {
                 status.Text = "停止舊版 Agent…"; stop.Running();
-                bool existed = await Task.Run(() => Agent.Stop());
+                bool existed = demo ? false : await Task.Run(() => Agent.Stop());
                 if (existed) stop.Done(); else stop.Skipped("沒有舊版，略過");
                 bar.Value = 1;
 
                 current = copy; status.Text = "複製程式檔案…"; copy.Running();
-                await Task.Run(() => Agent.CopyFiles());
+                if (demoStopAt == 1) return;
+                await Work(() => Agent.CopyFiles(), 1);
                 copy.Done(); bar.Value = 2;
 
                 current = write; status.Text = "寫入設定…"; write.Running();
-                await Task.Run(() => settings.Save());
+                if (demoStopAt == 2) return;
+                await Work(() => settings.Save(), 2);
                 write.Done(); bar.Value = 3;
 
                 current = task; status.Text = "建立開機排程工作…"; task.Running();
-                await Task.Run(() => Agent.CreateTask());
+                if (demoStopAt == 3) return;
+                await Work(() => Agent.CreateTask(), 3);
                 task.Done(); bar.Value = 4;
 
                 current = start; status.Text = "啟動 Agent…"; start.Running();
                 var startedAt = DateTime.Now;
-                await Task.Run(() => Agent.Start());
+                if (demoStopAt == 4) return;
+                await Work(() => Agent.Start(), 4);
                 start.Done(); bar.Value = 5;
 
                 current = wait; status.Text = "等待伺服器收到第一次回報…"; wait.Running("最多 30 秒");
+                if (demoStopAt == 5) return;
                 bool reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(30));
                 SetBusy(false);
                 if (reported) { wait.Done(); bar.Value = 6; ShowDone(DateTime.Now); }
@@ -741,12 +774,12 @@ namespace DeviceHubSetup
             CheckLine current = stop;
             try
             {
-                stop.Running(); await Task.Run(() => Agent.Stop()); stop.Done();
-                current = task; task.Running(); await Task.Run(() => Agent.RemoveTask()); task.Done();
-                current = files; files.Running(); await Task.Run(() => Agent.RemoveFiles()); files.Done();
+                stop.Running(); await Work(() => Agent.Stop(), 10); stop.Done();
+                current = task; task.Running(); await Work(() => Agent.RemoveTask(), 11); task.Done();
+                current = files; files.Running(); await Work(() => Agent.RemoveFiles(), 12); files.Done();
                 current = data;
                 if (keepData) data.Skipped("依你的選擇保留");
-                else { data.Running(); await Task.Run(() => Agent.RemoveData()); data.Done("已刪除"); }
+                else { data.Running(); await Work(() => Agent.RemoveData(), 13); data.Done("已刪除"); }
                 SetBusy(false);
                 PageBody.Children.Insert(0, Text(keepData ? "之後要重新安裝，執行安裝程式即可，會沿用保留的設定。" : "DeviceHub Agent 已從這台電腦移除。", "#A3AAB2", 13, top: 6));
                 PageBody.Children.Insert(0, Heading("已解除安裝"));

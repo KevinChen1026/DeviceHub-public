@@ -21,7 +21,11 @@ namespace DeviceHubSetup
                 shots.Show();
                 shots.Dispatcher.InvokeAsync(async () =>
                 {
-                    await shots.SnapshotAsync(e.Args[snap + 1], e.Args[snap + 2], e.Args[snap + 3]);
+                    try { await shots.SnapshotAsync(e.Args[snap + 1], e.Args[snap + 2], e.Args[snap + 3]); }
+                    catch (Exception ex)
+                    {
+                        File.AppendAllText(Path.Combine(e.Args[snap + 1], "log.txt"), ex + "\r\n");
+                    }
                     Shutdown();
                 });
                 return;
