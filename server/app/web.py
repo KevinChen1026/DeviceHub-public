@@ -56,15 +56,7 @@ PAGES = (
         pending="CPU、記憶體等指標的歷史圖表會顯示在這裡。等伺服器開始儲存指標後開放。",
         wide_only=True,
     ),
-    Page(
-        "settings",
-        "/settings",
-        "設定",
-        pending=(
-            "設備、通知與資料保存的設定會顯示在這裡。"
-            "目前請在 Pi 上用 devicehub-admin 管理設備與 Token。"
-        ),
-    ),
+    Page("settings", "/settings", "設定", template="settings.html"),
 )
 
 

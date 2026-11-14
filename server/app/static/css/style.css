@@ -84,6 +84,18 @@
 
 * { box-sizing: border-box; }
 
+/* `hidden` always wins over a component's own display value. */
+[hidden] { display: none !important; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 html { background: var(--bg); }
 
 body {
@@ -665,6 +677,75 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 }
 .info-list dt { color: var(--text-faint); }
 .info-list dd { margin: 0; overflow-wrap: anywhere; }
+
+/* ---------- Settings: device list and form ---------- */
+
+.button.is-primary { border-color: #3d5068; background: #22303f; color: #e3ecf7; }
+.button.is-primary:hover { border-color: #516a88; }
+.button[disabled] { opacity: 0.6; cursor: progress; }
+
+.settings-table tr.is-disabled td { color: var(--text-faint); }
+.row-actions { text-align: right; }
+/* Long MagicDNS names wrap instead of pushing 編輯 out of view. */
+.settings-table td:nth-child(4) { white-space: normal; overflow-wrap: anywhere; min-width: 160px; }
+
+.form { display: flex; flex-direction: column; gap: 18px; }
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px 18px;
+}
+
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.field-label { color: var(--text-muted); font-size: 12px; }
+.req, .opt { margin-left: 4px; font-size: 11px; }
+.req { color: var(--warn); }
+.opt { color: var(--text-faint); }
+
+.field input, .field select {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.field input.num { font-family: var(--font-num); font-size: 13px; }
+.field input::placeholder { color: #5f6770; }
+.field input:focus, .field select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+.choice-group { gap: 8px; }
+.choice-group .field-label { margin-bottom: 2px; }
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.choice:has(input:checked) { border-color: #3d5068; background: #1a222c; }
+.choice input { margin-top: 3px; accent-color: var(--accent); }
+.choice > span { display: flex; flex-direction: column; gap: 2px; }
+.choice-note { color: var(--text-muted); font-size: 12px; }
+
+.checks { display: flex; flex-wrap: wrap; gap: 10px 24px; }
+.check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.check input { accent-color: var(--accent); }
+
+.form-preview { margin: 0; color: var(--text-muted); font-size: 13px; }
+.form-error {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-control);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 13px;
+}
+.form-actions { display: flex; gap: 8px; }
 
 /* ---------- Small screens: sidebar becomes a bottom tab bar ---------- */
 

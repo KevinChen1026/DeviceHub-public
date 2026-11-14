@@ -120,6 +120,7 @@ def device_detail(
         last_failure_at=live.last_failure_at,
         protocol_version=live.protocol_version,
         server_protocol_version=PROTOCOL_VERSION,
+        network_location=device.network_location,
         lan_ip=device.lan_ip,
         mac_address=device.mac_address,
         tailscale_address=device.tailscale_address,

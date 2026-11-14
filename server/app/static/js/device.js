@@ -204,6 +204,7 @@ function renderInfo(d) {
   const rows = [
     ["主機名稱", d.hostname],
     ["類型", TYPE_LABEL[d.device_type] ?? d.device_type],
+    ["網路位置", { home: "家中（與 Pi 同區網）", remote: "外地（經 Tailscale）" }[d.network_location] ?? null],
     ["作業系統", [d.os_name, d.os_version].filter(Boolean).join(" ") || null],
     ["區網 IP", d.lan_ip],
     ["Tailscale", d.tailscale_address],

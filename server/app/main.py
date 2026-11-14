@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import agent, devices, health
+from app.api import settings as settings_api
 from app.config import Settings
 from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
@@ -106,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(agent.router)
     app.include_router(devices.router)
+    app.include_router(settings_api.router)
     app.include_router(web_router)
     app.mount("/static", RevalidatedStaticFiles(directory=APP_DIR / "static"), name="static")
     return app

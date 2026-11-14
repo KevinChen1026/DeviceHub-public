@@ -37,7 +37,7 @@ def test_placeholder_page_says_what_it_is_waiting_for(client):
 
 
 @pytest.mark.parametrize(
-    "script", ["core.js", "overview.js", "devices.js", "device.js", "chart.js"]
+    "script", ["core.js", "overview.js", "devices.js", "device.js", "chart.js", "settings.js"]
 )
 def test_page_scripts_are_served(client, script):
     response = client.get(f"/static/js/{script}")

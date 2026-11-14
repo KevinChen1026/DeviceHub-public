@@ -93,3 +93,22 @@ def require_user(request: Request) -> str:
         log.warning("user %r is not in DEVICEHUB_ALLOWED_USERS", login)
         raise HTTPException(status.HTTP_403_FORBIDDEN, "user is not allowed")
     return login
+
+
+# Sent by the dashboard's own scripts on every change request (plan 11.2).
+CSRF_HEADER = "X-DeviceHub-Request"
+
+
+def require_dashboard_write(request: Request) -> None:
+    """Refuse change requests that did not come from the dashboard's own scripts.
+
+    `tailscale serve` adds the user's identity to any request the browser
+    sends, including ones a different site triggers (CSRF). A browser only
+    lets a page add a custom header on a cross-origin request after a CORS
+    preflight, which this server never approves, so requiring the header
+    shuts those out. Sec-Fetch-Site, when sent, is checked as well.
+    """
+    if request.headers.get(CSRF_HEADER) != "1":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing {CSRF_HEADER} header")
+    if request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-site request refused")

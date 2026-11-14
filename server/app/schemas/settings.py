@@ -1,0 +1,129 @@
+"""Device settings as edited on the 設定 page."""
+
+import ipaddress
+import re
+from datetime import datetime
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+DeviceType = Literal["desktop", "laptop", "nas", "raspberry_pi"]
+NetworkLocation = Literal["home", "remote"]
+
+# One DNS label; a host name is one or more of them separated by dots.
+_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$", re.IGNORECASE)
+_MAC = re.compile(r"^[0-9a-f]{2}([:-]?)[0-9a-f]{2}(\1[0-9a-f]{2}){4}$", re.IGNORECASE)
+
+
+def _blank_to_none(value):
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
+
+class DeviceSettingsIn(BaseModel):
+    """Everything the form edits. Addresses are stored exactly where given."""
+
+    name: str = Field(min_length=1, max_length=64)
+    device_type: DeviceType
+    # home: same LAN as the Pi, probed on lan_ip, can be woken with WOL.
+    # remote: only over Tailscale, probed on tailscale_address.
+    network_location: NetworkLocation
+    lan_ip: str | None = None
+    tailscale_address: str | None = Field(default=None, max_length=255)
+    mac_address: str | None = None
+    probe_port: int | None = Field(default=None, ge=1, le=65535)
+    rdp_port: int | None = Field(default=None, ge=1, le=65535)
+    wol_enabled: bool = False
+    enabled: bool = True
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("lan_ip", "tailscale_address", "mac_address", mode="before")
+    @classmethod
+    def _blank(cls, value):
+        return _blank_to_none(value)
+
+    @field_validator("probe_port", "rdp_port", mode="before")
+    @classmethod
+    def _blank_port(cls, value):
+        return None if value in ("", None) else value
+
+    @field_validator("lan_ip")
+    @classmethod
+    def _lan_ip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ValueError("區網 IP 格式不正確，例如 192.168.0.123") from None
+
+    @field_validator("tailscale_address")
+    @classmethod
+    def _tailscale(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            pass
+        labels = value.rstrip(".").split(".")
+        if not all(_LABEL.match(label) for label in labels):
+            raise ValueError("Tailscale 位址需為 IP 或主機名稱，例如 laptop.tail1234.ts.net")
+        return value.rstrip(".").lower()
+
+    @field_validator("mac_address")
+    @classmethod
+    def _mac(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _MAC.match(value):
+            raise ValueError("MAC 位址格式不正確，例如 AA:BB:CC:DD:EE:FF")
+        digits = re.sub(r"[^0-9a-f]", "", value.lower())
+        return ":".join(digits[i : i + 2] for i in range(0, 12, 2)).upper()
+
+    @model_validator(mode="after")
+    def _by_location(self) -> Self:
+        # Which fields apply follows from where the user says the device is.
+        if self.network_location == "home":
+            if self.lan_ip is None:
+                raise ValueError("家中設備需要填寫區網 IP")
+        else:
+            if self.tailscale_address is None:
+                raise ValueError("外地設備需要填寫 Tailscale 位址")
+            # LAN-only settings do not apply away from home (WOL cannot cross networks).
+            self.lan_ip = None
+            self.mac_address = None
+            self.wol_enabled = False
+        if self.wol_enabled and self.mac_address is None:
+            raise ValueError("啟用 Wake-on-LAN 需要填寫 MAC 位址")
+        return self
+
+
+class DeviceSettingsOut(BaseModel):
+    id: int
+    name: str
+    device_type: str
+    network_location: str
+    lan_ip: str | None
+    tailscale_address: str | None
+    mac_address: str | None
+    probe_port: int | None
+    rdp_port: int | None
+    wol_enabled: bool
+    enabled: bool
+    # Read-only here until power control moves into the server (Phase 3).
+    power_control: str
+    # "host:port" the monitor connects to, derived from the location.
+    probe_target: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DeviceSettingsListOut(BaseModel):
+    devices: list[DeviceSettingsOut]

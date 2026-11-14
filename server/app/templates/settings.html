@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_head %}
+
+{% block content %}
+{{ page_head(page.title, user, summary="設備與連線方式。通知、Token 與資料保存之後加入。") }}
+<p class="banner" id="notice" role="status" hidden><span id="notice-text"></span></p>
+
+<section class="card" aria-labelledby="devices-title">
+  <div class="section-head">
+    <div>
+      <h2 id="devices-title">設備</h2>
+      <p class="section-note">停用的設備保留資料，但不再檢查。</p>
+    </div>
+    <button type="button" class="button is-primary" id="add-device">新增設備</button>
+  </div>
+  <div class="table-wrap">
+    <table class="settings-table">
+      <thead>
+        <tr>
+          <th>名稱</th>
+          <th>類型</th>
+          <th>網路位置</th>
+          <th>可達性檢查</th>
+          <th>Wake-on-LAN</th>
+          <th>納入監控</th>
+          <th><span class="visually-hidden">操作</span></th>
+        </tr>
+      </thead>
+      <tbody id="device-rows"></tbody>
+    </table>
+  </div>
+  <p class="section-note" id="no-devices" hidden>還沒有設備。按「新增設備」開始。</p>
+</section>
+
+<section class="card" id="device-form-card" aria-labelledby="form-title" hidden>
+  <div class="section-head">
+    <h2 id="form-title">新增設備</h2>
+  </div>
+
+  <form id="device-form" class="form" novalidate>
+    <div class="form-grid">
+      <label class="field">
+        <span class="field-label">名稱</span>
+        <input name="name" required maxlength="64" autocomplete="off">
+      </label>
+      <label class="field">
+        <span class="field-label">類型</span>
+        <select name="device_type">
+          <option value="desktop">桌機</option>
+          <option value="laptop">筆電</option>
+          <option value="nas">NAS</option>
+          <option value="raspberry_pi">Raspberry Pi</option>
+        </select>
+      </label>
+    </div>
+
+    <fieldset class="field choice-group">
+      <legend class="field-label">網路位置</legend>
+      <label class="choice">
+        <input type="radio" name="network_location" value="home">
+        <span><strong>家中</strong><span class="choice-note">與 Pi 在同一個區網。以區網 IP 檢查，可用 Wake-on-LAN。</span></span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="network_location" value="remote">
+        <span><strong>外地</strong><span class="choice-note">只能經 Tailscale 連到。以 Tailscale 位址檢查。</span></span>
+      </label>
+    </fieldset>
+
+    <div class="form-grid">
+      <label class="field" data-show="home">
+        <span class="field-label">區網 IP <span class="req">必填</span></span>
+        <input name="lan_ip" class="num" placeholder="192.168.0.123" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span class="field-label">Tailscale 位址 <span class="req" data-show="remote">必填</span><span class="opt" data-show="home">選填</span></span>
+        <input name="tailscale_address" class="num" placeholder="100.x.y.z 或 主機.tailnet.ts.net" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span class="field-label">探測埠（TCP）</span>
+        <input name="probe_port" class="num" inputmode="numeric" placeholder="例如 22（SSH）、5000（DSM）">
+      </label>
+      <label class="field">
+        <span class="field-label">RDP 埠</span>
+        <input name="rdp_port" class="num" inputmode="numeric" placeholder="3389">
+      </label>
+      <label class="field" data-show="home">
+        <span class="field-label">MAC 位址</span>
+        <input name="mac_address" class="num" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+
+    <div class="checks">
+      <label class="check" data-show="home"><input type="checkbox" name="wol_enabled"> 允許 Wake-on-LAN</label>
+      <label class="check"><input type="checkbox" name="enabled"> 納入監控</label>
+    </div>
+
+    <p class="form-preview" id="probe-preview"></p>
+    <p class="form-error" id="form-error" role="alert" hidden></p>
+
+    <div class="form-actions">
+      <button type="submit" class="button is-primary" id="save">儲存</button>
+      <button type="button" class="button" id="cancel">取消</button>
+    </div>
+  </form>
+</section>
+
+<section class="card" id="next-step" hidden>
+  <h2>下一步：安裝 Agent</h2>
+  <p class="section-note" id="next-step-text"></p>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', path='js/settings.js') }}"></script>
+{% endblock %}

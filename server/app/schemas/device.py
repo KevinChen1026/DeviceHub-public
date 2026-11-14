@@ -53,6 +53,8 @@ class DeviceDetailOut(DeviceOut):
     last_failure_at: datetime | None
     protocol_version: int | None
     server_protocol_version: int
+    # home / remote: set by the user on the 設定 page.
+    network_location: str
     lan_ip: str | None
     mac_address: str | None
     tailscale_address: str | None

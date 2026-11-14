@@ -1519,7 +1519,10 @@ Discord：
 -   [ ] 網路拓樸視覺化。
 -   [ ] HWiNFO／LibreHardwareMonitor 感測整合。
 -   [ ] 響應式手機介面。
--   [ ] 設備監控設定頁。可編輯目前 `devicehub-admin set-device` 不支援的欄位：RDP 埠、MAC、Tailscale 位址、WOL 廣播位址與啟用、電源控制方式與 SSH 使用者（詳細頁已會顯示，未設定時標示「未設定」）。
+-   [x] 設備設定頁（新增／編輯設備）：使用者選擇網路位置（家中／外地），區網 IP 與 Tailscale 位址分欄填寫，可達性檢查依網路位置決定，不從位址格式推測。
+-   [ ] 在網頁發行與撤銷 Agent Token（只顯示一次）。
+-   [ ] Agent 安裝程式改為詢問伺服器網址與 Token，不需手動編輯 `.env`。
+-   [ ] 設定頁補上電源控制方式、SSH 使用者、WOL 廣播位址（Phase 3 電源控制移入後端時）。
 -   [ ] Token 與白名單管理介面。
 
 完成標準：
