@@ -66,8 +66,8 @@ winget install Microsoft.DotNet.SDK.8
 ```
 
 產出 `build\out\DeviceHub-Agent-Setup-<版本>.exe`，`-Upload` 會用 scp 傳到 Pi 的
-`~/devicehub/server/data/downloads/`，設定頁就會提供下載。版本號取自
-`agents/windows/devicehub_agent/__init__.py`。
+`~/devicehub/server/data/downloads/`，設定頁就會提供下載。版本號取自根目錄的
+`VERSION`（見 README「發版」）。
 
 組成：PyInstaller 打包 Agent → Inno Setup 做檔案引擎（`deploy/windows/installer/engine.iss`）
 → WPF 安裝程式（`deploy/windows/setup/`，.NET Framework 4.8，Windows 內建）把引擎包進去。

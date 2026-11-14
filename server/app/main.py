@@ -15,6 +15,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app import __version__
 from app.api import agent, devices, downloads, health
 from app.api import settings as settings_api
 from app.config import Settings
@@ -100,7 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     settings.check()
 
-    app = FastAPI(title="DeviceHub", version="0.1.0", lifespan=_lifespan)
+    app = FastAPI(title="DeviceHub", version=__version__, lifespan=_lifespan)
     app.state.settings = settings
     app.add_exception_handler(StarletteHTTPException, _http_error)
 

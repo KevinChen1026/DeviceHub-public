@@ -12,7 +12,7 @@
                                            -> build\out\DeviceHub-Agent-Setup-<version>.exe
 
     Needs uv, the .NET 8 SDK and Inno Setup 6 (winget install JRSoftware.InnoSetup).
-    The version comes from agents\windows\devicehub_agent\__init__.py.
+    The version comes from VERSION in the repository root.
 
 .PARAMETER Upload
     Also copy the result to the Pi (scp over Tailscale) so the dashboard offers it.
@@ -35,9 +35,8 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$File failed (exit code $LASTEXITCODE)" }
 }
 
-$init = Get-Content (Join-Path $Repo 'agents\windows\devicehub_agent\__init__.py') -Raw
-if ($init -notmatch '__version__\s*=\s*"([^"]+)"') { throw 'Cannot read __version__.' }
-$Version = $Matches[1]
+$Version = (Get-Content (Join-Path $Repo 'VERSION') -Raw).Trim()
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION does not hold X.Y.Z: '$Version'" }
 Write-Host "DeviceHub Agent $Version"
 
 $iscc = @(

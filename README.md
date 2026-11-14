@@ -119,6 +119,38 @@ uv run ruff check .
 uv run ruff format .
 ```
 
+## 發版
+
+整個專案只有一個版本號，寫在根目錄的 `VERSION`；網站側欄、Agent 和安裝程式都顯示它，`CHANGELOG.md` 記錄每一版改了什麼。
+
+- **什麼時候發版**：要更新 Pi，或要發新的 Agent 安裝程式時。平常的 commit 不跳號。
+- **怎麼跳號**：有新功能時加第二位（0.3.0 → 0.4.0），只修錯時加第三位（0.3.0 → 0.3.1）。
+
+步驟：
+
+1. 改版本號（會一併更新各個 `pyproject.toml`、程式內的版本與 `uv.lock`）：
+
+   ```bash
+   uv run python scripts/bump_version.py 0.4.0
+   ```
+
+2. 在 `CHANGELOG.md` 最上面寫這一版的內容，跑 `uv run pytest`（版本不一致時會失敗）。
+3. commit，打標籤並推送：
+
+   ```bash
+   git tag v0.4.0
+   ```
+
+   ```bash
+   git push origin main --tags
+   ```
+
+4. 在 Pi 上執行 `scripts/update-devicehub.sh`；Agent 有改的話，在 Windows 建置並上傳安裝程式：
+
+   ```powershell
+   .\deploy\windows\build-agent-installer.ps1 -Upload kevin-pi
+   ```
+
 ## 安全設計
 
 - **使用者驗證**：正式環境中 FastAPI 只綁定 `127.0.0.1`，對外由 `tailscale serve` 提供 HTTPS，並以它附加的 `Tailscale-User-Login` header 比對 `DEVICEHUB_ALLOWED_USERS`。允許清單為空時拒絕所有人。
