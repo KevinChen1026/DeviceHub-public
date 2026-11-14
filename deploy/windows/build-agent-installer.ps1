@@ -51,6 +51,7 @@ try {
     Write-Step 'Packaging the agent (PyInstaller)'
     Invoke-Native uv @('run', '--package', 'devicehub-agent', '--with', 'pyinstaller==6.16.0',
         'pyinstaller', '--noconfirm', '--clean', '--onedir', '--console', '--name', 'devicehub-agent',
+        '--icon', (Join-Path $Repo 'deploy\windows\setup\DeviceHub.ico'),
         '--distpath', "$Build\dist", '--workpath', "$Build\work", '--specpath', $Build,
         'agents\windows\packaging\agent_entry.py')
 
@@ -67,6 +68,7 @@ try {
     Write-Step 'Building the file engine (Inno Setup)'
     Invoke-Native $iscc @('/Q', "/DAppVersion=$Version", "/DAgentDir=$Build\dist\devicehub-agent",
         "/DSetupExe=$Build\setup-bare\DeviceHubSetup.exe", "/DOutputDir=$Build\engine",
+        "/DIconFile=$Repo\deploy\windows\setup\DeviceHub.ico",
         (Join-Path $Repo 'deploy\windows\installer\engine.iss'))
 
     Write-Step 'Building the setup app (with engine)'

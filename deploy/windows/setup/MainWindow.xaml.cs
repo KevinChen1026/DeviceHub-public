@@ -28,6 +28,7 @@ namespace DeviceHubSetup
         public MainWindow(bool uninstall = false, bool snapshot = false)
         {
             InitializeComponent();
+            SourceInitialized += (s, e) => RoundCorners();
             RailFoot.Text = $"DeviceHub Agent {Paths.Version}\nWindows 10 / 11 · 64 位元";
             if (snapshot) return;
             if (uninstall) ShowUninstall();
@@ -46,8 +47,9 @@ namespace DeviceHubSetup
                 await Task.Delay(400);
                 UpdateLayout();
                 var root = (FrameworkElement)((Window)this).Content;
+                // 2x, like a 200% display, so details can be checked.
                 var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(
-                    (int)root.ActualWidth, (int)root.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+                    (int)root.ActualWidth * 2, (int)root.ActualHeight * 2, 192, 192, PixelFormats.Pbgra32);
                 bitmap.Render(root);
                 var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
                 png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
@@ -98,6 +100,27 @@ namespace DeviceHubSetup
 
         // ---------------------------------------------------------------- frame
 
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        const int DWMWA_BORDER_COLOR = 34;
+        const int DWMWCP_ROUND = 2;
+
+        /// <summary>
+        /// Windows 11 rounds the window (and draws its edge and shadow) for us. On Windows 10
+        /// the call fails and the square window keeps the 1px edge from the XAML.
+        /// </summary>
+        void RoundCorners()
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            int round = DWMWCP_ROUND;
+            if (DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int)) != 0) return;
+            int edge = 0x36302A;  // #2A3036 as COLORREF (0x00BBGGRR)
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref edge, sizeof(int));
+            BorderThickness = new Thickness(0);
+        }
+
         void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => DragMove();
 
         void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
@@ -124,19 +147,8 @@ namespace DeviceHubSetup
             for (int i = 0; i < steps.Length; i++)
             {
                 bool done = i < current, now = i == current;
-                var dot = new Border
-                {
-                    Width = 20, Height = 20, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
-                    BorderBrush = Brush(done ? "#3B5A45" : now ? "#9DB9E0" : "#2E343B"),
-                    Background = Brush(done ? "#1B2A21" : "#00000000"),
-                    Child = done
-                        ? (UIElement)Tick("#8DD3A6", 10)
-                        : new TextBlock
-                        {
-                            Text = (i + 1).ToString(), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center, Foreground = Brush(now ? "#E7E9EC" : "#8A919A"),
-                        },
-                };
+                var dot = Circle(20, done ? "#3B5A45" : now ? "#9DB9E0" : "#2E343B", done ? "#1B2A21" : "#00000000",
+                    done ? (UIElement)Tick("#8DD3A6", 10) : CenteredNumber(i + 1, now ? "#E7E9EC" : "#8A919A"));
                 var row = new StackPanel { Orientation = Orientation.Horizontal };
                 row.Children.Add(dot);
                 row.Children.Add(new TextBlock
@@ -190,13 +202,49 @@ namespace DeviceHubSetup
             return block;
         }
 
-        static Border Card(UIElement child, string border = "#262B31", string background = "#171A1E", double top = 16) =>
-            new Border
+        /// <summary>
+        /// A rounded box with a 1px edge. Drawn as two nested Borders (edge colour, then fill)
+        /// rather than one Border with BorderBrush: WPF paints a single Border's background
+        /// under the anti-aliased stroke, which leaves uneven, smudged rounded corners.
+        /// </summary>
+        static Border Box(string edge, string fill, double radius, Thickness padding, UIElement child, Thickness margin = default)
+        {
+            var inner = new Border
             {
-                BorderBrush = Brush(border), Background = Brush(background), BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 16, 10),
-                Margin = new Thickness(0, top, 0, 0), Child = child,
+                Background = Brush(fill), CornerRadius = new CornerRadius(Math.Max(0, radius - 1)),
+                Padding = padding, Child = child,
             };
+            return new Border
+            {
+                Background = Brush(edge), CornerRadius = new CornerRadius(radius), Padding = new Thickness(1),
+                Margin = margin, Child = inner,
+            };
+        }
+
+        /// <summary>Set a Box's edge colour (e.g. red for an error).</summary>
+        static void SetEdge(Border box, string edge) => box.Background = Brush(edge);
+
+        /// <summary>A circle with a 1px ring and something centred in it; vector ellipses stay round at any scale.</summary>
+        static Grid Circle(double size, string ring, string fill, UIElement content)
+        {
+            var grid = new Grid { Width = size, Height = size, VerticalAlignment = VerticalAlignment.Center };
+            grid.Children.Add(new Ellipse { Fill = Brush(fill), Stroke = Brush(ring), StrokeThickness = 1 });
+            grid.Children.Add(content);
+            return grid;
+        }
+
+        /// <summary>A step number centred in its circle: fixed line box, centred both ways.</summary>
+        static TextBlock CenteredNumber(int n, string color) => new TextBlock
+        {
+            Text = n.ToString(), FontSize = 11, Foreground = Brush(color),
+            FontFamily = (FontFamily)Application.Current.FindResource("MonoFont"),
+            TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            LineHeight = 12, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+        };
+
+        static Border Card(UIElement child, string border = "#262B31", string background = "#171A1E", double top = 16) =>
+            Box(border, background, 10, new Thickness(16, 10, 16, 10), child, new Thickness(0, top, 0, 0));
 
         /// <summary>Two-column label/value rows separated by thin lines.</summary>
         static StackPanel Rows(params (string label, UIElement value)[] rows)
@@ -237,12 +285,9 @@ namespace DeviceHubSetup
             VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
         };
 
-        static Border Banner(string text, bool warn) => new Border
-        {
-            Background = Brush(warn ? "#221D14" : "#161B24"), BorderBrush = Brush(warn ? "#4A3B1E" : "#2B3A52"),
-            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 9, 12, 9),
-            Margin = new Thickness(0, 14, 0, 0), Child = Text(text, warn ? "#EBD3A2" : "#C3D2EA", 12.5),
-        };
+        static Border Banner(string text, bool warn) =>
+            Box(warn ? "#4A3B1E" : "#2B3A52", warn ? "#221D14" : "#161B24", 8, new Thickness(12, 9, 12, 9),
+                Text(text, warn ? "#EBD3A2" : "#C3D2EA", 12.5), new Thickness(0, 14, 0, 0));
 
         /// <summary>One line of a progress checklist.</summary>
         class CheckLine
@@ -319,12 +364,8 @@ namespace DeviceHubSetup
                 var inner = new DockPanel();
                 if (trailing != null) { DockPanel.SetDock(trailing, Dock.Right); inner.Children.Add(trailing); }
                 inner.Children.Add(input);
-                Box = new Border
-                {
-                    Height = 38, Margin = new Thickness(0, 6, 0, 0), Padding = new Thickness(10, 0, 4, 0),
-                    CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Background = Brush("#0B0D0F"),
-                    BorderBrush = Brush("#2A3036"), Child = inner,
-                };
+                Box = Box("#2A3036", "#0B0D0F", 8, new Thickness(10, 0, 4, 0), inner, new Thickness(0, 6, 0, 0));
+                Box.Height = 38;
                 Element.Children.Add(Box);
                 Message = Text("", "#F2A396", 12, top: 6);
                 Message.Visibility = Visibility.Collapsed;
@@ -333,7 +374,7 @@ namespace DeviceHubSetup
 
             public void State(string kind, string message = null)
             {
-                Box.BorderBrush = Brush(kind == "err" ? "#7A4A3A" : kind == "ok" ? "#3B5A45" : "#2A3036");
+                SetEdge(Box, kind == "err" ? "#7A4A3A" : kind == "ok" ? "#3B5A45" : "#2A3036");
                 Message.Text = message ?? "";
                 Message.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
             }
@@ -379,7 +420,7 @@ namespace DeviceHubSetup
             Rail(InstallSteps, 0);
             Page("安裝 DeviceHub Agent", "Agent 會在這台電腦背景執行，每 15 秒把 CPU、記憶體、磁碟和網路狀態回報給你的 DeviceHub 伺服器。");
             PageBody.Children.Add(Card(Rows(
-                Row("開始前準備", "在 Dashboard 的「設定」新增這台設備，並發行一個 Agent Token"),
+                Row("開始前準備", "在 Dashboard 的「設定」新增這台設備，\n並發行一個 Agent Token"),
                 Row("需要", "這台電腦已連上 Tailscale，連得到 Pi 上的 DeviceHub"),
                 Row("執行方式", "開機時自動啟動，不需要登入，不會出現視窗"),
                 Row("不需要", "Python 或其他套件，程式都包含在安裝檔裡"))));
@@ -680,11 +721,8 @@ namespace DeviceHubSetup
             head.Children.Add(path);
             head.Children.Add(Text("記錄檔最後幾行", "#A3AAB2", 12));
             PageBody.Children.Add(head);
-            PageBody.Children.Add(new Border
-            {
-                Background = Brush("#0B0D0F"), BorderBrush = Brush("#22262B"), BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 6, 0, 0),
-                Child = new TextBlock
+            PageBody.Children.Add(Box("#22262B", "#0B0D0F", 8, new Thickness(12, 10, 12, 10),
+                new TextBlock
                 {
                     // "2026-11-14 16:37:05,112 ERROR ..." -> "16:37:05 ERROR ..."
                     Text = System.Text.RegularExpressions.Regex.Replace(
@@ -692,7 +730,7 @@ namespace DeviceHubSetup
                     FontFamily = (FontFamily)FindResource("MonoFont"), FontSize = 11.5,
                     Foreground = Brush("#A3AAB2"), TextWrapping = TextWrapping.Wrap, LineHeight = 18,
                 },
-            });
+                new Thickness(0, 6, 0, 0)));
             string log = Agent.LogTail(4);
             string hint = log.Contains("rejected the agent token")
                 ? "伺服器拒絕了 Token：可能已在「設定」頁撤銷。發行新的 Token，再執行一次安裝程式貼上。"
@@ -716,15 +754,17 @@ namespace DeviceHubSetup
 
         static UIElement Outcome(bool ok, string title, string lead)
         {
-            var badge = new Border
-            {
-                Width = 40, Height = 40, CornerRadius = new CornerRadius(20), BorderThickness = new Thickness(1),
-                Background = Brush(ok ? "#1B2A21" : "#221D14"), BorderBrush = Brush(ok ? "#3B5A45" : "#4A3B1E"),
-                VerticalAlignment = VerticalAlignment.Top,
-                Child = ok ? (UIElement)Tick("#8DD3A6", 16)
-                    : new TextBlock { Text = "!", Foreground = Brush("#E2B04A"), FontSize = 18, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
-            };
-            var text = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
+            // The badge sits centred against the title and lead beside it.
+            var badge = Circle(40, ok ? "#3B5A45" : "#4A3B1E", ok ? "#1B2A21" : "#221D14",
+                ok ? (UIElement)Tick("#8DD3A6", 16)
+                    : new Path
+                    {
+                        // An exclamation mark drawn as lines, so it is centred exactly (glyphs sit on a baseline).
+                        Data = Geometry.Parse("M0,0 L0,9 M0,14 L0,14.5"), Stroke = Brush("#E2B04A"), StrokeThickness = 2.4,
+                        StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                    });
+            var text = new StackPanel { Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             text.Children.Add(Heading(title));
             text.Children.Add(Text(lead, "#A3AAB2", 13, top: 2));
             var grid = new Grid();

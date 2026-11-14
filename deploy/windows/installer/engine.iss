@@ -12,7 +12,7 @@
 ;     silent uninstaller the setup app calls when uninstalling
 ;   - removes the folders of the old PowerShell-based install
 ;
-; Defines passed by the build script: AppVersion, AgentDir, SetupExe, OutputDir.
+; Defines passed by the build script: AppVersion, AgentDir, SetupExe, OutputDir, IconFile.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -44,6 +44,7 @@ RestartApplications=no
 UninstallDisplayName=DeviceHub Agent
 UninstallDisplayIcon={app}\DeviceHubSetup.exe
 SetupLogging=yes
+SetupIconFile={#IconFile}
 
 [Files]
 Source: "{#AgentDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

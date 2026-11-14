@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="DeviceHub Agent 安裝程式" Width="760" Height="520"
         WindowStyle="None" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        Icon="pack://application:,,,/DeviceHub.ico"
         Background="{StaticResource Bg}" BorderBrush="#2A3036" BorderThickness="1"
         FontFamily="{StaticResource UiFont}" FontSize="14" Foreground="{StaticResource Text}"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Ideal">

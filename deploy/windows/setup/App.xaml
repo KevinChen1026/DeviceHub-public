@@ -31,16 +31,18 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="1" CornerRadius="7" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <!-- Edge and fill as two nested borders: one Border with both leaves smudged rounded corners. -->
+            <Border x:Name="B" Background="{TemplateBinding BorderBrush}" CornerRadius="7" Padding="1">
+              <Border Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+              </Border>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="B" Property="BorderBrush" Value="#4A535D" />
+                <Setter TargetName="B" Property="Background" Value="#4A535D" />
               </Trigger>
               <Trigger Property="IsKeyboardFocused" Value="True">
-                <Setter TargetName="B" Property="BorderBrush" Value="#9DB9E0" />
+                <Setter TargetName="B" Property="Background" Value="#9DB9E0" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter TargetName="B" Property="Opacity" Value="0.45" />
