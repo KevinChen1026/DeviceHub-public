@@ -29,6 +29,13 @@
   /* Neutral accent for data marks (bars, lines) and focus */
   --accent: #9db9e0;
 
+  /* Chart series. CPU uses the accent; RAM is the one warm neutral. */
+  --chart-cpu: #9db9e0;
+  --chart-ram: #d8b27a;
+  --chart-net-rx: #9db9e0;
+  --chart-net-tx: #b6a4d8;
+  --chart-shade: #1a1d21;
+
   /* Status: dot / text / background */
   --ok: #6cc08b;
   --ok-text: #8dd3a6;
@@ -378,6 +385,95 @@ tbody tr { border-top: 1px solid var(--line-soft); }
   color: var(--text-muted);
 }
 .empty strong { color: var(--text); font-size: 15px; font-weight: 600; }
+
+/* ---------- Charts (static/js/chart.js) ---------- */
+
+.chart {
+  display: grid;
+  grid-template-columns: minmax(28px, max-content) minmax(0, 1fr);
+  gap: 8px;
+}
+.chart.is-compact { display: block; }
+
+.chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-main { min-width: 0; }
+
+.chart-area { position: relative; }
+.chart-area svg { display: block; overflow: hidden; }
+
+.chart-x {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.chart-grid { stroke: var(--line-soft); vector-effect: non-scaling-stroke; }
+.chart-base { stroke: var(--line-strong); vector-effect: non-scaling-stroke; }
+.chart-shade { fill: var(--chart-shade); }
+.chart-line {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.is-compact .chart-line { stroke-width: 1.4; }
+.chart-band { opacity: 0.14; }
+
+.chart-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--line-strong);
+  pointer-events: none;
+}
+
+.chart-tip {
+  position: absolute;
+  top: 6px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 130px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  font-size: 12px;
+  pointer-events: none;
+}
+.chart-tip[hidden], .chart-guide[hidden] { display: none; }
+.chart-tip-time { color: var(--text-faint); }
+.chart-tip-row { display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 8px; }
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.chart-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+
+.chart-key { display: inline-block; width: 10px; height: 2px; }
+.chart-key.is-shade {
+  height: 8px;
+  border: 1px dashed var(--line-strong);
+  background: var(--chart-shade);
+}
 
 /* ---------- Small screens: sidebar becomes a bottom tab bar ---------- */
 

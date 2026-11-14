@@ -55,6 +55,19 @@ export function formatGb(bytes) {
   return (bytes / 1024 ** 3).toFixed(1);
 }
 
+/** Bytes per second as "12.4 MB/s" (decimal units, like most network tools). */
+export function formatRate(bps) {
+  if (bps === null || bps === undefined) return "—";
+  const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+  let value = bps;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
 export function ramPercent(device) {
   if (device.ram_used_bytes === null || !device.ram_total_bytes) return null;
   return (device.ram_used_bytes / device.ram_total_bytes) * 100;
