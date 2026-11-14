@@ -55,6 +55,21 @@ def test_addresses_are_kept_where_the_user_put_them(client):
     assert (body["lan_ip"], body["probe_target"]) == ("100.70.0.5", "100.70.0.5:22")
 
 
+def test_broadcast_address_is_kept_for_home_devices_only(client):
+    body = client.post(URL, json=_home(wol_broadcast=" 192.168.0.255 "), headers=WRITE).json()
+    assert body["wol_broadcast"] == "192.168.0.255"
+
+    cleared = client.put(f"{URL}/{body['id']}", json=_home(wol_broadcast=""), headers=WRITE)
+    assert cleared.json()["wol_broadcast"] is None
+
+    bad = client.post(URL, json=_home(name="B", wol_broadcast="lan"), headers=WRITE)
+    assert bad.status_code == 422
+    assert "廣播位址格式不正確" in bad.text
+
+    remote = client.post(URL, json=_remote(wol_broadcast="192.168.0.255"), headers=WRITE).json()
+    assert remote["wol_broadcast"] is None
+
+
 def test_remote_device_probes_tailscale_and_drops_lan_settings(client):
     data = _remote(lan_ip="192.168.0.50", mac_address="AA:BB:CC:DD:EE:FF", wol_enabled=True)
     body = client.post(URL, json=data, headers=WRITE).json()

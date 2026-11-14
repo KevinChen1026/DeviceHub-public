@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_head, connection_banner, empty %}
+
+{% block content %}
+{{ page_head(page.title, user, live=true) }}
+{{ connection_banner() }}
+
+<section class="card" id="task-table" aria-label="任務紀錄" hidden>
+  <div class="table-wrap">
+    <table class="task-table">
+      <thead>
+        <tr>
+          <th>時間</th>
+          <th>設備</th>
+          <th>操作</th>
+          <th>狀態</th>
+          <th>結果</th>
+          <th>發起者</th>
+        </tr>
+      </thead>
+      <tbody id="tasks"></tbody>
+    </table>
+  </div>
+</section>
+
+<div id="empty" hidden>
+  {% call empty("還沒有任何任務") %}
+  <span>在設備頁按「喚醒」之後，執行紀錄會顯示在這裡。睡眠與關機等電源控制接進伺服器後加入。</span>
+  {% endcall %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', path='js/tasks.js') }}"></script>
+{% endblock %}

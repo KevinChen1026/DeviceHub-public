@@ -32,12 +32,13 @@ def test_page_requires_a_user(tmp_path, path):
 
 
 def test_placeholder_page_says_what_it_is_waiting_for(client):
-    page = next(page for page in PAGES if page.key == "tasks")
+    page = next(page for page in PAGES if page.key == "events")
     assert page.pending in client.get(page.path).text
 
 
 @pytest.mark.parametrize(
-    "script", ["core.js", "overview.js", "devices.js", "device.js", "chart.js", "settings.js"]
+    "script",
+    ["core.js", "overview.js", "devices.js", "device.js", "chart.js", "settings.js", "tasks.js"],
 )
 def test_page_scripts_are_served(client, script):
     response = client.get(f"/static/js/{script}")

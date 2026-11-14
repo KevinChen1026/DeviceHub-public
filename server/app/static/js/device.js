@@ -6,6 +6,7 @@ import {
   AGENT_LABEL,
   REASON_TEXT,
   STATUS_LABEL,
+  TASK_ACTIVE,
   TYPE_LABEL,
   ageLabel,
   el,
@@ -17,6 +18,7 @@ import {
   startPolling,
   statusPill,
   statusReason,
+  taskSeconds,
 } from "./core.js";
 
 // History, chart and disks change slowly; the live part polls every 5 s.
@@ -125,9 +127,10 @@ function agentCell(d) {
 }
 
 function powerCell(d) {
-  // Power control (plan 6.2) is not wired into the server yet.
-  const how = d.power_control === "ssh" ? "設定為 SSH 電源通道，電源控制上線後開放" : "未設定電源控制";
-  return cell("電源通道", "尚未接上", "", how, d.wol_enabled ? "Wake-on-LAN 已啟用" : null);
+  // Waking works from here; sleep and shutdown (plan 6.2) are not wired in yet.
+  const how = d.power_control === "ssh" ? "睡眠與關機：設定為 SSH 通道，尚未接上" : "睡眠與關機：未設定";
+  if (d.wol_enabled) return cell("電源通道", "可喚醒", "", "Wake-on-LAN 已啟用", how);
+  return cell("電源通道", "尚未接上", "", how);
 }
 
 function overallCell(d) {
@@ -383,6 +386,93 @@ async function loadSlow() {
   }
 }
 
+// ---------- wake ----------
+
+// While a wake runs the task is polled this often; otherwise with the slow load.
+const WAKE_POLL_MS = 2000;
+
+const wakeButton = document.getElementById("wake");
+const wakeStatus = document.getElementById("wake-status");
+
+let wakeTask = null;
+let wakeError = null;
+let wakeTimer = null;
+// Server clock minus this browser's, so the countdown follows the server's deadline.
+let clockOffsetMs = 0;
+
+function wakeActive() {
+  return wakeTask !== null && TASK_ACTIVE.has(wakeTask.status);
+}
+
+function renderWake() {
+  document.getElementById("power-card").hidden = !device?.wol_enabled;
+  const active = wakeActive();
+  wakeButton.disabled = active;
+  wakeButton.textContent = active ? "喚醒中…" : "喚醒";
+
+  if (wakeError) {
+    wakeStatus.textContent = wakeError;
+  } else if (!wakeTask) {
+    wakeStatus.textContent = "送出 Wake-on-LAN 封包，並等到設備真的上線才算成功。";
+  } else if (active) {
+    const now = Date.now() + clockOffsetMs;
+    const waited = Math.max(0, Math.round((now - new Date(wakeTask.started_at)) / 1000));
+    const limit = Math.round((new Date(wakeTask.deadline_at) - new Date(wakeTask.started_at)) / 1000);
+    wakeStatus.replaceChildren(
+      "封包已送出，等待設備上線… ",
+      el("span", { className: "num" }, `${Math.min(waited, limit)} / ${limit} 秒`),
+    );
+  } else {
+    const took = taskSeconds(wakeTask);
+    const parts = [el("span", { className: "num" }, dayClock(wakeTask.completed_at ?? wakeTask.requested_at)), ` · ${wakeTask.result_message ?? ""}`];
+    if (wakeTask.status === "succeeded" && wakeTask.success_reason !== "already_online" && took !== null) {
+      parts.push("，花了 ", el("span", { className: "num" }, `${took} 秒`));
+    }
+    wakeStatus.replaceChildren(...parts);
+  }
+}
+
+function scheduleWake() {
+  clearTimeout(wakeTimer);
+  if (wakeActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
+}
+
+/** Latest wake of this device. */
+async function loadWake() {
+  const wasActive = wakeActive();
+  try {
+    const body = await getJson(`/api/tasks?device_id=${deviceId}&limit=20`);
+    clockOffsetMs = new Date(body.server_time) - Date.now();
+    wakeTask = body.tasks.find((task) => task.action === "wol") ?? null;
+  } catch {
+    // Keep what is shown; the live poll reports a lost connection.
+  }
+  renderWake();
+  scheduleWake();
+  // The device just came up (or did not): the status record has news.
+  if (wasActive && !wakeActive()) loadSlow();
+}
+
+wakeButton.addEventListener("click", async () => {
+  wakeButton.disabled = true;
+  wakeError = null;
+  try {
+    const response = await fetch(`${api}/wake`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    wakeTask = body;
+  } catch (error) {
+    wakeError = `無法喚醒：${error.message}`;
+  }
+  renderWake();
+  scheduleWake();
+});
+
+// Counts the wait up between polls.
+setInterval(() => {
+  if (wakeActive()) renderWake();
+}, 1000);
+
 // ---------- wiring ----------
 
 function render(d) {
@@ -406,6 +496,7 @@ function render(d) {
   renderStats(d);
   renderRdp(d);
   renderInfo(d);
+  renderWake();
 }
 
 function markRange() {
@@ -443,4 +534,8 @@ document.getElementById("refresh").addEventListener("click", loadSlow);
 
 startPolling(render, { url: api });
 loadSlow();
+loadWake();
 setInterval(loadSlow, SLOW_MS);
+setInterval(() => {
+  if (!wakeActive()) loadWake();
+}, SLOW_MS);

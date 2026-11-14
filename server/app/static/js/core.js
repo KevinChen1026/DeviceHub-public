@@ -34,6 +34,34 @@ export const TYPE_LABEL = {
   raspberry_pi: "Raspberry Pi",
 };
 
+export const ACTION_LABEL = { wol: "喚醒" };
+
+export const TASK_STATUS_LABEL = {
+  pending: "等待中",
+  running: "進行中",
+  awaiting_confirmation: "等待確認",
+  succeeded: "成功",
+  failed: "失敗",
+  timeout: "逾時",
+  cancelled: "已取消",
+};
+
+// Pill colours reuse the device ones: green for success, amber for what needs a
+// look, neutral while it runs.
+const TASK_TONE = { succeeded: "online", failed: "partial", timeout: "partial", cancelled: "unknown" };
+
+export const TASK_ACTIVE = new Set(["pending", "running", "awaiting_confirmation"]);
+
+export function taskPill(status) {
+  return el("span", { className: `pill ${TASK_TONE[status] ?? ""}` }, TASK_STATUS_LABEL[status] ?? status);
+}
+
+/** Whole seconds a task took, or null while it runs. */
+export function taskSeconds(task) {
+  if (!task.started_at || !task.completed_at) return null;
+  return Math.max(0, Math.round((new Date(task.completed_at) - new Date(task.started_at)) / 1000));
+}
+
 // Per-browser view preferences (chosen range, chosen device). Storage can be
 // unavailable (private windows, blocked site data); then nothing is kept.
 const PREF_PREFIX = "devicehub.";

@@ -636,6 +636,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 
 .history-table td { padding-top: 9px; padding-bottom: 9px; }
 .history-table td:last-child { white-space: normal; }
+/* The result sentence wraps; the other task columns stay on one line. */
+.task-table td:nth-child(5) { white-space: normal; min-width: 200px; }
 .status-text.online { color: var(--ok-text); }
 .status-text.partial { color: var(--warn); }
 

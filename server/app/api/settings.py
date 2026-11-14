@@ -40,6 +40,7 @@ def _out(device: Device) -> DeviceSettingsOut:
         lan_ip=device.lan_ip,
         tailscale_address=device.tailscale_address,
         mac_address=device.mac_address,
+        wol_broadcast=device.wol_broadcast,
         probe_port=device.probe_port,
         rdp_port=device.rdp_port,
         wol_enabled=device.wol_enabled,

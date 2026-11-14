@@ -16,12 +16,13 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
-from app.api import agent, devices, downloads, health
+from app.api import agent, devices, downloads, health, tasks
 from app.api import settings as settings_api
 from app.config import Settings
 from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
 from app.core.state import StateStore
+from app.core.wake import WakeService
 from app.database import make_engine, make_session_factory, run_migrations
 from app.web import APP_DIR, render_not_found
 from app.web import router as web_router
@@ -79,8 +80,12 @@ async def _lifespan(app: FastAPI):
     app.state.session_factory = make_session_factory(engine)
     app.state.store = StateStore()
     app.state.store.load(app.state.session_factory)
+    app.state.wake = WakeService(app.state)
+    interrupted = app.state.wake.fail_interrupted()
+    if interrupted:
+        log.warning("closed %d task(s) left unfinished by the previous run", interrupted)
 
-    tasks = [
+    loops = [
         asyncio.create_task(_flush_loop(app)),
         asyncio.create_task(monitor_loop(app.state)),
         asyncio.create_task(maintenance_loop(app.state)),
@@ -88,9 +93,10 @@ async def _lifespan(app: FastAPI):
     try:
         yield
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        for loop in loops:
+            loop.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
+        await app.state.wake.shutdown()
         # Persist whatever arrived since the last tick before shutting down.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)
@@ -108,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(agent.router)
     app.include_router(devices.router)
+    app.include_router(tasks.router)
     app.include_router(settings_api.router)
     app.include_router(downloads.router)
     app.include_router(web_router)

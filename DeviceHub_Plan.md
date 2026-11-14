@@ -18,6 +18,7 @@
 | 1.3  | 2026-11-13 | 依 Pi 檢查結果確定 Python 3.13 與 microSD 現況；新增 4.4 儲存寫入策略（心跳只進記憶體、每 60 秒批次寫入）與 Log2RAM／雲端資料庫／NAS 資料庫的評估結論 |
 | 1.4  | 2026-11-13 | 10.1 寫入 Windows Agent 開機啟動的實際做法（工作排程器、看門狗觸發、ProgramData 權限）；Phase 0 新增 Tailscale「Run unattended」 |
 | 1.5  | 2026-11-14 | 依 0.3.0 的實作勾選第 14 節已完成項目；未全部完成的項目拆成已完成與待辦兩行；更新第 20 節的下一步 |
+| 1.6  | 2026-11-14 | 0.4.0：Web 喚醒與 `tasks` 完成；6.1 補充「已在線」的判斷方式與廣播位址預設值 |
 
 ------------------------------------------------------------------------
 
@@ -497,10 +498,10 @@ Pi 5 是單一故障點，Pi 本身當機時系統無法自行發出通知，因
 
 1.  使用者從 Web Dashboard 或 Discord Bot 發出喚醒請求。
 2.  後端確認使用者身分及目標設備。
-3.  若目標設備已是 Online，直接回報「已在線」並結束任務，不送封包。
+3.  若目標設備已是 Online，直接回報「已在線」並結束任務，不送封包。判斷方式是當下對探測埠再探測一次（監控的結論最多可能是 45 秒前的）；沒有探測埠的設備則看 Agent 心跳。
 4.  若同一設備已有進行中的 WOL 任務，回傳該任務，不重複建立（避免連點產生多筆任務）。
 5.  後端建立一筆任務紀錄。
-6.  Raspberry Pi 5 在家中網路發送 Wake-on-LAN 封包（依 `devices.mac_address` 與 `devices.wol_broadcast`），間隔 0.3 秒連送 3 次，避免封包遺失。
+6.  Raspberry Pi 5 在家中網路發送 Wake-on-LAN 封包（依 `devices.mac_address` 與 `devices.wol_broadcast`；設備沒有填廣播位址時用 `DEVICEHUB_WOL_BROADCAST`，預設 `255.255.255.255`），間隔 0.3 秒連送 3 次，避免封包遺失。
 7.  系統每 3 秒探測一次，等待桌機上線（預設逾時 90 秒，沿用 `power_bot` 的實測值，可依設定調整）。
 8.  符合以下任一條件即判定成功：
     -   探測埠（預設 SSH 22）可連線：代表系統已開機，且電源控制通道可用。
@@ -1411,7 +1412,7 @@ Discord：
 -   [x] 建立 FastAPI 專案（綁定 localhost，經 `tailscale serve` 對外）。
 -   [x] 建立 SQLite 資料庫與 Alembic migration。
 -   [x] 建立 `devices`、`device_status`、`status_history`、`metrics`、`metrics_rollup`、`api_tokens` 資料模型。
--   [ ] 建立 `tasks` 資料模型（與 WOL 服務一起做）。
+-   [x] 建立 `tasks` 資料模型。
 -   [ ] 建立 `device_config` 資料模型（Phase 2 依設備呈現監控項目時需要）。
 -   [x] 建立使用者驗證（Tailscale 身分 header + 允許清單）。
 -   [x] 建立 Agent Token 發行／撤銷腳本與驗證。
@@ -1424,9 +1425,11 @@ Discord：
 -   [x] 建立依狀態矩陣判斷的綜合狀態與狀態轉換紀錄。
 -   [x] 建立 Windows 桌機 Agent 原型，並設定為開機時啟動。
 -   [ ] 建立 Pi 本機監控服務。
--   [ ] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
+-   [x] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
+-   [ ] 在 Pi 上對桌機實測 Web 喚醒（睡眠與 S5 關機各一次），確認預設廣播位址可用。
 -   [x] 建立 Web Dashboard（每 5 秒輪詢），顯示有 Agent 的設備狀態。
--   [ ] Dashboard 顯示 Pi 狀態（等 Pi 本機監控）並提供喚醒按鈕（等 WOL 服務）。
+-   [x] Dashboard 提供喚醒按鈕（設備詳細頁的「電源」卡片）。
+-   [ ] Dashboard 顯示 Pi 狀態（等 Pi 本機監控）。
 -   [x] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
 -   [x] 建立原始資料保留清理排程。
 -   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量。
@@ -1480,7 +1483,7 @@ Discord：
 -   [ ] SSH 金鑰改由後端持有，Bot 不再直接連線桌機。
 -   [ ] 新舊版並行測試，確認後移除舊版直接操作的程式碼，併入 `discord_bot/`。
 -   [ ] `powerctl.ps1` 移入 `deploy/windows/`。
--   [ ] 建立任務中心頁面。
+-   [x] 建立任務中心頁面（0.4.0 先列出喚醒紀錄；睡眠、關機接上後沿用）。
 -   [ ] 加入任務結果通知。
 
 完成標準：
@@ -1529,7 +1532,8 @@ Discord：
 -   [x] Agent 安裝程式改為詢問伺服器網址與 Token，不需手動編輯 `.env`（雙擊 `install-agent.cmd`；安裝前先向伺服器確認網址與 Token）。
 -   [x] Agent 安裝不需先 clone repo：WPF 安裝程式（內含 PyInstaller 打包的 Agent 與 Inno Setup 檔案引擎），由 Pi 在設定頁提供下載。
 -   [ ] 確認各設備改用新安裝程式後，移除舊的 `install-agent.ps1`／`.cmd`／`uninstall-agent.ps1`。
--   [ ] 設定頁補上電源控制方式、SSH 使用者、WOL 廣播位址（Phase 3 電源控制移入後端時）。
+-   [x] 設定頁補上 WOL 廣播位址。
+-   [ ] 設定頁補上電源控制方式、SSH 使用者（Phase 3 電源控制移入後端時）。
 -   [ ] Token 與白名單管理介面。
 
 完成標準：
@@ -1696,7 +1700,7 @@ MVP 的目的不是功能多，而是驗證核心架構可行、穩定、安全�
 建議開發順序：
 
 1.  補完 Phase 0 中需要在實機確認的項目，特別是修正 `power_bot` 的 IP 不一致、設定 DHCP 保留、確認 S5 喚醒。
-2.  WOL 服務與 `tasks` 資料模型：從 Web 喚醒桌機，記錄成功依據或逾時（0.4.0）。
+2.  ~~WOL 服務與 `tasks` 資料模型（0.4.0）~~ 已完成；剩下在 Pi 上對桌機實測。
 3.  Pi 本機監控與每日資料庫備份，完成 MVP（0.5.0）。
 4.  Phase 2：Agent 回報開機時間、筆電 Agent 與休眠通知、NAS SNMP。
 5.  Phase 3：`power_bot` 整合，睡眠與關機移入後端。

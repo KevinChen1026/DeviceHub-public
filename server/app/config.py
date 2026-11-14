@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     probe_timeout_s: float = Field(default=3, gt=0)
     offline_after_failures: int = Field(default=3, gt=0)
 
+    # Wake-on-LAN (plan 6.1). After the packets, the device is probed every
+    # `wol_probe_interval_s` until `wol_timeout_s` has passed; both values are
+    # power_bot's, measured on the desktop.
+    wol_timeout_s: float = Field(default=90, gt=0)
+    wol_probe_interval_s: float = Field(default=3, gt=0)
+    # Where magic packets go for devices without their own broadcast address.
+    wol_broadcast: str = "255.255.255.255"
+
     # Daily rollups and the 30-day chart buckets follow local days.
     timezone: str = "Asia/Taipei"
 

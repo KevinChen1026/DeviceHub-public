@@ -33,6 +33,8 @@ class DeviceSettingsIn(BaseModel):
     lan_ip: str | None = None
     tailscale_address: str | None = Field(default=None, max_length=255)
     mac_address: str | None = None
+    # Where the magic packet is sent; empty uses DEVICEHUB_WOL_BROADCAST.
+    wol_broadcast: str | None = None
     probe_port: int | None = Field(default=None, ge=1, le=65535)
     rdp_port: int | None = Field(default=None, ge=1, le=65535)
     wol_enabled: bool = False
@@ -43,7 +45,7 @@ class DeviceSettingsIn(BaseModel):
     def _strip_name(cls, value):
         return value.strip() if isinstance(value, str) else value
 
-    @field_validator("lan_ip", "tailscale_address", "mac_address", mode="before")
+    @field_validator("lan_ip", "tailscale_address", "mac_address", "wol_broadcast", mode="before")
     @classmethod
     def _blank(cls, value):
         return _blank_to_none(value)
@@ -62,6 +64,16 @@ class DeviceSettingsIn(BaseModel):
             return str(ipaddress.ip_address(value))
         except ValueError:
             raise ValueError("區網 IP 格式不正確，例如 192.168.0.123") from None
+
+    @field_validator("wol_broadcast")
+    @classmethod
+    def _broadcast(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value))
+        except ValueError:
+            raise ValueError("廣播位址格式不正確，例如 192.168.0.255") from None
 
     @field_validator("tailscale_address")
     @classmethod
@@ -99,6 +111,7 @@ class DeviceSettingsIn(BaseModel):
             # LAN-only settings do not apply away from home (WOL cannot cross networks).
             self.lan_ip = None
             self.mac_address = None
+            self.wol_broadcast = None
             self.wol_enabled = False
         if self.wol_enabled and self.mac_address is None:
             raise ValueError("啟用 Wake-on-LAN 需要填寫 MAC 位址")
@@ -113,6 +126,7 @@ class DeviceSettingsOut(BaseModel):
     lan_ip: str | None
     tailscale_address: str | None
     mac_address: str | None
+    wol_broadcast: str | None
     probe_port: int | None
     rdp_port: int | None
     wol_enabled: bool

@@ -128,6 +128,7 @@ function openForm(device = null) {
   field("probe_port").value = device?.probe_port ?? "";
   field("rdp_port").value = device?.rdp_port ?? "";
   field("mac_address").value = device?.mac_address ?? "";
+  field("wol_broadcast").value = device?.wol_broadcast ?? "";
   field("wol_enabled").checked = device?.wol_enabled ?? false;
   field("enabled").checked = device?.enabled ?? true;
 
@@ -158,6 +159,7 @@ function payload() {
     lan_ip: home ? field("lan_ip").value : null,
     tailscale_address: field("tailscale_address").value,
     mac_address: home ? field("mac_address").value : null,
+    wol_broadcast: home ? field("wol_broadcast").value : null,
     probe_port: port("probe_port"),
     rdp_port: port("rdp_port"),
     wol_enabled: home && field("wol_enabled").checked,
@@ -170,6 +172,7 @@ const FIELD_LABEL = {
   lan_ip: "區網 IP",
   tailscale_address: "Tailscale 位址",
   mac_address: "MAC 位址",
+  wol_broadcast: "WOL 廣播位址",
   probe_port: "探測埠",
   rdp_port: "RDP 埠",
   network_location: "網路位置",

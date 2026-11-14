@@ -37,12 +37,7 @@ class Page:
 PAGES = (
     Page("overview", "/", "總覽", template="index.html"),
     Page("devices", "/devices", "設備", template="devices.html"),
-    Page(
-        "tasks",
-        "/tasks",
-        "任務",
-        pending="喚醒、睡眠、關機的執行紀錄會顯示在這裡。等電源控制接進伺服器後開放。",
-    ),
+    Page("tasks", "/tasks", "任務", template="tasks.html"),
     Page(
         "events",
         "/events",
