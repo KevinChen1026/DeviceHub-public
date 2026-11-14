@@ -58,6 +58,8 @@
   --chart-ram: #d8b27a;
   --chart-net-rx: #9db9e0;
   --chart-net-tx: #b6a4d8;
+  --chart-temp: #d8a08a;
+  --chart-disk-write: #9cc7b0;
   --chart-shade: #1f2328;
 
   /* Status: dot / text / background */
@@ -380,6 +382,8 @@ a.nav-item:hover { background: var(--surface); color: var(--text); }
   font-size: 11px;
   white-space: nowrap;
 }
+/* A label, not a warning. */
+.tag.is-neutral { border-color: var(--line); color: var(--text-muted); }
 
 /* ---------- Meter (thin bar) ---------- */
 

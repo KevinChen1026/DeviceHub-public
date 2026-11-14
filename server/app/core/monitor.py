@@ -41,11 +41,17 @@ def probe_host(device: Device) -> str | None:
     on its LAN IP, a remote one over Tailscale. Home devices registered before
     the location existed may only have a Tailscale address: that still works.
     """
-    if not device.probe_port:
+    # The server does not probe itself: that it runs is the evidence (plan 10.2).
+    if device.is_server or not device.probe_port:
         return None
     if device.network_location == LOCATION_REMOTE:
         return device.tailscale_address or None
     return device.lan_ip or device.tailscale_address or None
+
+
+def expects_agent(device: Device) -> bool:
+    """Whether reports are expected: from an agent, or from the server about itself."""
+    return device.is_server or device.device_type not in AGENTLESS_TYPES
 
 
 def _enabled_devices(session_factory) -> list[Device]:
@@ -63,7 +69,7 @@ async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = Non
         reachable = None
         if host:
             reachable = await probe(host, device.probe_port, settings.probe_timeout_s)
-        return MonitoredDevice(device.id, device.device_type not in AGENTLESS_TYPES, reachable)
+        return MonitoredDevice(device.id, expects_agent(device), reachable)
 
     results = await asyncio.gather(*(check(device) for device in devices))
     changes = state.store.apply_checks(

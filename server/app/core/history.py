@@ -60,6 +60,10 @@ METRICS: dict[str, MetricDef] = {
     "ram": MetricDef("percent", (Metric.ram_used_bytes, Metric.ram_total_bytes), _ram_percent),
     "net_rx": MetricDef("bytes_per_second", (Metric.net_rx_bps,), lambda r: r.net_rx_bps),
     "net_tx": MetricDef("bytes_per_second", (Metric.net_tx_bps,), lambda r: r.net_tx_bps),
+    "cpu_temp": MetricDef("celsius", (Metric.cpu_temp_c,), lambda r: r.cpu_temp_c),
+    "disk_write": MetricDef(
+        "bytes_per_second", (Metric.disk_write_bps,), lambda r: r.disk_write_bps
+    ),
 }
 
 

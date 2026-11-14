@@ -25,9 +25,6 @@ const nextStep = document.getElementById("next-step");
 const nextStepText = document.getElementById("next-step-text");
 const nextStepIssue = document.getElementById("next-step-issue");
 
-// Device types that never run an agent (app/core/status.py AGENTLESS_TYPES).
-const AGENTLESS = new Set(["nas"]);
-
 let devices = [];
 // null while adding a new device.
 let editingId = null;
@@ -35,6 +32,7 @@ let editingId = null;
 // ---------- list ----------
 
 function probeText(device) {
+  if (device.is_server) return el("span", { className: "faint" }, "伺服器本機，不需要");
   if (!device.probe_port) return el("span", { className: "faint" }, "未設定探測埠");
   if (!device.probe_target) return el("span", { className: "faint" }, "缺少位址");
   return el("span", { className: "num" }, `TCP ${device.probe_target}`);
@@ -44,12 +42,13 @@ function row(device) {
   const edit = el("button", { type: "button", className: "button" }, "編輯");
   edit.addEventListener("click", () => openForm(device));
   const name = el("a", { href: `/devices/${device.id}` }, device.name);
+  const server = device.is_server ? el("span", { className: "tag is-neutral" }, "伺服器") : null;
   const remove = el("button", { type: "button", className: "button is-danger" }, "刪除");
   remove.addEventListener("click", () => deleteDevice(device));
   return el(
     "tr",
     { className: device.enabled ? "" : "is-disabled" },
-    el("td", {}, name),
+    el("td", {}, name, server),
     el("td", { className: "muted" }, TYPE_LABEL[device.device_type] ?? device.device_type),
     el("td", {}, LOCATION_LABEL[device.network_location] ?? device.network_location),
     el("td", {}, probeText(device)),
@@ -124,6 +123,10 @@ function applyLocation() {
 function updatePreview() {
   const where = chosenLocation();
   const port = field("probe_port").value.trim();
+  if (field("is_server").checked) {
+    preview.textContent = "伺服器本機：不做可達性檢查，伺服器採集得到數值就算在線。";
+    return;
+  }
   if (where === null) {
     preview.textContent = "先選擇網路位置。";
     return;
@@ -160,6 +163,7 @@ function openForm(device = null) {
   field("wol_broadcast").value = device?.wol_broadcast ?? "";
   field("wol_enabled").checked = device?.wol_enabled ?? false;
   field("enabled").checked = device?.enabled ?? true;
+  field("is_server").checked = device?.is_server ?? false;
 
   formCard.hidden = false;
   applyLocation();
@@ -193,6 +197,7 @@ function payload() {
     rdp_port: port("rdp_port"),
     wol_enabled: home && field("wol_enabled").checked,
     enabled: field("enabled").checked,
+    is_server: field("is_server").checked,
   };
 }
 
@@ -252,13 +257,16 @@ form.addEventListener("submit", async (event) => {
     closeForm();
     await Promise.all([loadDevices(), loadAudit()]);
     if (adding) {
-      const agentless = AGENTLESS.has(body.device_type);
       nextStep.hidden = false;
-      nextStepIssue.hidden = agentless;
+      nextStepIssue.hidden = !body.takes_agent_token;
       nextStepIssue.dataset.deviceId = String(body.id);
-      nextStepText.textContent = agentless
-        ? `「${body.name}」已新增。這類設備不需要 Agent，伺服器會直接檢查它。`
-        : `「${body.name}」已新增。要讓它回報狀態，先發行一個 Agent Token，再到那台電腦安裝 Agent。`;
+      if (body.is_server) {
+        nextStepText.textContent = `「${body.name}」已新增。它是 DeviceHub 伺服器，由伺服器自己採集，不需要 Agent 與 Token，不到一分鐘就會有數值。`;
+      } else if (!body.takes_agent_token) {
+        nextStepText.textContent = `「${body.name}」已新增。這類設備不需要 Agent，伺服器會直接檢查它。`;
+      } else {
+        nextStepText.textContent = `「${body.name}」已新增。要讓它回報狀態，先發行一個 Agent Token，再到那台電腦安裝 Agent。`;
+      }
     }
   } catch (error) {
     showErrors([`無法連線到伺服器（${error.message}）。`]);
@@ -273,6 +281,7 @@ for (const radio of form.querySelectorAll('input[name="network_location"]')) {
 for (const name of ["lan_ip", "tailscale_address", "probe_port"]) {
   field(name).addEventListener("input", updatePreview);
 }
+field("is_server").addEventListener("change", updatePreview);
 document.getElementById("add-device").addEventListener("click", () => openForm());
 document.getElementById("cancel").addEventListener("click", closeForm);
 
@@ -343,13 +352,20 @@ async function loadTokens() {
 
 /** Devices that can get an agent token, for the 發行 picker. */
 function fillIssuePicker() {
-  const eligible = devices.filter((d) => d.enabled && !AGENTLESS.has(d.device_type));
+  // Not devices without an agent, and not the server itself: the server says which.
+  const eligible = devices.filter((d) => d.enabled && d.takes_agent_token);
   const keep = issueDevice.value;
   issueDevice.replaceChildren(
     ...eligible.map((d) => el("option", { value: String(d.id) }, d.name)),
   );
   if (eligible.some((d) => String(d.id) === keep)) issueDevice.value = keep;
   document.getElementById("issue-token").disabled = eligible.length === 0;
+  const server = devices.find((d) => d.is_server);
+  const note = document.getElementById("server-token-note");
+  note.hidden = !server;
+  if (server) {
+    note.textContent = `「${server.name}」是 DeviceHub 伺服器，由伺服器自己採集，不需要 Token，所以不在發行清單裡。`;
+  }
 }
 
 function showToken(token, deviceName) {

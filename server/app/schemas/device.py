@@ -25,6 +25,9 @@ class DeviceOut(BaseModel):
     # ok / timeout / unknown.
     agent_status: str
     expects_agent: bool
+    # The machine DeviceHub runs on: its "agent" is the server process itself,
+    # and it is never probed (plan 10.2).
+    is_server: bool
     last_seen_at: datetime | None
     seconds_since_seen: float | None
     agent_version: str | None
@@ -35,6 +38,9 @@ class DeviceOut(BaseModel):
     # Network rate from the latest heartbeat; null on the first one.
     net_rx_bps: float | None
     net_tx_bps: float | None
+    # Only from devices that can measure them (so far the server itself); null otherwise.
+    cpu_temp_c: float | None
+    disk_write_bps: float | None
     # The C: drive or /, else the first disk reported; null when no disks are known.
     system_disk: DiskOut | None
 
@@ -92,7 +98,7 @@ class MetricPointOut(BaseModel):
 class MetricSeriesOut(BaseModel):
     device_id: int
     metric: str
-    # percent / bytes_per_second
+    # percent / bytes_per_second / celsius
     unit: str
     range: str
     # Bucket width; 86400 means local calendar days (the last one is today).

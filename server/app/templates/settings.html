@@ -96,7 +96,9 @@
     <div class="checks">
       <label class="check" data-show="home"><input type="checkbox" name="wol_enabled"> 允許 Wake-on-LAN</label>
       <label class="check"><input type="checkbox" name="enabled"> 納入監控</label>
+      <label class="check"><input type="checkbox" name="is_server"> 這台是 DeviceHub 伺服器</label>
     </div>
+    <p class="section-note">執行 DeviceHub 的那台（Raspberry Pi）才勾選「這台是 DeviceHub 伺服器」：由伺服器自己採集，不需要 Agent 與 Token。全系統只能有一台。</p>
 
     <p class="form-preview" id="probe-preview"></p>
     <p class="form-error" id="form-error" role="alert" hidden></p>
@@ -175,6 +177,7 @@
     </table>
   </div>
   <p class="section-note" id="no-tokens" hidden>還沒有 Token。</p>
+  <p class="section-note" id="server-token-note" hidden></p>
 </section>
 
 <details class="card collapsible" id="audit-card">

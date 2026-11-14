@@ -117,6 +117,25 @@ export function formatRate(bps) {
   return `${value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
+/** Degrees Celsius as "52°C". */
+export function formatTemp(celsius) {
+  if (celsius === null || celsius === undefined) return "—";
+  return `${Math.round(celsius)}°C`;
+}
+
+/** Bytes as "684 MB" (decimal units, to match formatRate). */
+export function formatBytes(bytes) {
+  if (bytes === null || bytes === undefined) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
 export function ramPercent(device) {
   if (device.ram_used_bytes === null || !device.ram_total_bytes) return null;
   return (device.ram_used_bytes / device.ram_total_bytes) * 100;

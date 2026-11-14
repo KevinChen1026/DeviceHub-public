@@ -10,8 +10,10 @@ import {
   TYPE_LABEL,
   ageLabel,
   el,
+  formatBytes,
   formatGb,
   formatRate,
+  formatTemp,
   ramPercent,
   recall,
   remember,
@@ -93,6 +95,7 @@ function cell(title, verdict, tone, ...details) {
 }
 
 function networkCell(d) {
+  if (d.is_server) return cell("網路可達性", "不需要", "", "伺服器本機，不對自己探測");
   if (!d.probe_target) {
     return cell("網路可達性", "未設定", "", "沒有探測目標，只依 Agent 心跳判斷");
   }
@@ -110,6 +113,14 @@ function networkCell(d) {
 function agentCell(d) {
   if (!d.expects_agent) return cell("Agent 心跳", "不使用", "", "這類設備不安裝 Agent");
   const tone = d.agent_status === "ok" ? "ok" : d.agent_status === "timeout" ? "bad" : "";
+  if (d.is_server) {
+    // No agent: the DeviceHub server process collects about its own machine.
+    const collected = d.seconds_since_seen === null ? "尚未採集" : ["最後 ", ageLabel(d.seconds_since_seen)];
+    const by = d.agent_version
+      ? ["由 DeviceHub 伺服器採集 ", el("span", { className: "num" }, `v${d.agent_version}`)]
+      : "由 DeviceHub 伺服器採集，不需要 Agent";
+    return cell("本機採集", AGENT_LABEL[d.agent_status], tone, collected, by);
+  }
   const seen =
     d.seconds_since_seen === null
       ? "尚未收到任何心跳"
@@ -165,7 +176,13 @@ function renderStats(d) {
   // Readings from an agent that stopped reporting are stale: not shown as current.
   const live = d.agent_status === "ok";
   const ram = live ? ramPercent(d) : null;
-  const stale = live ? null : "Agent 沒有回報，沒有目前數值";
+  const stale = live ? null : d.is_server ? "採集中斷，沒有目前數值" : "Agent 沒有回報，沒有目前數值";
+  // Shown only for a device that measures them (the server itself).
+  const sensors = [];
+  if (offered.has("cpu_temp")) sensors.push(stat("CPU 溫度", formatTemp(live ? d.cpu_temp_c : null), stale));
+  if (offered.has("disk_write")) {
+    sensors.push(stat("磁碟寫入", formatRate(live ? d.disk_write_bps : null), stale ?? "系統碟"));
+  }
   stats.replaceChildren(
     stat("CPU", percentText(live ? d.cpu_percent : null), stale),
     stat(
@@ -183,6 +200,7 @@ function renderStats(d) {
         : "—",
       stale,
     ),
+    ...sensors,
   );
 }
 
@@ -225,7 +243,8 @@ function renderInfo(d) {
 function renderDisks(body) {
   const box = document.getElementById("disks");
   if (!body.disks) {
-    box.replaceChildren(el("p", { className: "section-note" }, device?.expects_agent ? "Agent 尚未回報磁碟。" : "沒有磁碟資料。"));
+    const none = device?.is_server ? "尚未採集磁碟。" : device?.expects_agent ? "Agent 尚未回報磁碟。" : "沒有磁碟資料。";
+    box.replaceChildren(el("p", { className: "section-note" }, none));
     return;
   }
   box.replaceChildren(
@@ -263,6 +282,12 @@ function changeLabel(change) {
   );
 }
 
+function reasonText(reason) {
+  // The server cannot report on itself while it is stopped or restarting.
+  if (device?.is_server && reason === "no_heartbeat") return "伺服器沒有採集（停止或重新啟動）";
+  return REASON_TEXT[reason] ?? "";
+}
+
 function renderHistory(changes) {
   const recent = changes.slice(0, 10);
   document.getElementById("history-empty").hidden = recent.length > 0;
@@ -273,7 +298,7 @@ function renderHistory(changes) {
         {},
         el("td", { className: "num muted" }, dayClock(change.changed_at)),
         el("td", {}, changeLabel(change)),
-        el("td", { className: "muted" }, change.to_status === "online" ? "恢復正常" : (REASON_TEXT[change.reason] ?? "")),
+        el("td", { className: "muted" }, change.to_status === "online" ? "恢復正常" : reasonText(change.reason)),
       ),
     ),
   );
@@ -362,10 +387,141 @@ async function getJson(url) {
   return response.json();
 }
 
+// ---------- temperature and disk writes ----------
+
+// Charts only some devices have data for (so far the server itself). A chart
+// is offered once the device has reported that reading.
+const SENSORS = {
+  cpu_temp: {
+    label: "溫度",
+    title: "CPU 溫度",
+    color: "var(--chart-temp)",
+    format: formatTemp,
+    has: (d) => d.cpu_temp_c !== null,
+  },
+  disk_write: {
+    label: "磁碟寫入",
+    title: "系統碟寫入",
+    color: "var(--chart-disk-write)",
+    format: formatRate,
+    has: (d) => d.disk_write_bps !== null,
+  },
+};
+
+const sensorButtons = document.getElementById("sensor-metrics");
+const offered = new Set();
+let sensor = recall("detail.sensor", Object.keys(SENSORS));
+
+/** Offer the charts this device has readings for. Returns true when that changed. */
+function offerSensors(d) {
+  let changed = false;
+  for (const [key, spec] of Object.entries(SENSORS)) {
+    // Kept once seen: a single reading without the value does not drop the chart.
+    if (!offered.has(key) && spec.has(d)) {
+      offered.add(key);
+      changed = true;
+    }
+  }
+  document.getElementById("sensor-card").hidden = offered.size === 0;
+  if (changed) {
+    if (!offered.has(sensor)) sensor = [...offered][0];
+    sensorButtons.replaceChildren(
+      ...Object.keys(SENSORS)
+        .filter((key) => offered.has(key))
+        .map((key) => {
+          const button = el("button", { type: "button" }, SENSORS[key].label);
+          button.dataset.metric = key;
+          return button;
+        }),
+    );
+    markSensor();
+  }
+  return changed;
+}
+
+function markSensor() {
+  for (const button of sensorButtons.children) {
+    button.setAttribute("aria-pressed", String(button.dataset.metric === sensor));
+  }
+}
+
+/** Bytes the rate adds up to over the buckets that have data. */
+function totalWritten(series) {
+  const end = new Date(series.end).getTime();
+  let bytes = 0;
+  series.points.forEach((point, i) => {
+    if (point.avg === null) return;
+    const from = new Date(point.t).getTime();
+    const to = i + 1 < series.points.length ? new Date(series.points[i + 1].t).getTime() : end;
+    bytes += (point.avg * Math.max(0, to - from)) / 1000;
+  });
+  return bytes;
+}
+
+let sensorToken = 0;
+
+async function loadSensor() {
+  if (!offered.has(sensor)) return;
+  const token = ++sensorToken;
+  const key = sensor;
+  const spec = SENSORS[key];
+  try {
+    const [series, history] = await Promise.all([
+      getJson(`${api}/metrics?metric=${key}&range=${range}`),
+      getJson(`${api}/status-history?limit=500`),
+    ]);
+    if (token !== sensorToken) return;
+    document.getElementById("sensor-title").textContent = `${spec.title} · ${RANGE_TITLE[range]}`;
+    document.getElementById("sensor-legend").replaceChildren(
+      legend([
+        { label: spec.title, color: spec.color },
+        { label: "離線", shaded: true },
+      ]),
+    );
+    document.getElementById("sensor-chart").replaceChildren(
+      lineChart({
+        start: series.start,
+        end: series.end,
+        bucketS: series.bucket_s,
+        height: 140,
+        format: spec.format,
+        shaded: statusSpans(history.changes, series.start, series.end, ["offline"]),
+        label: `${RANGE_TITLE[range]}${spec.title}`,
+        series: [{ label: spec.title, color: spec.color, points: series.points, band: BANDED.has(range) }],
+      }),
+    );
+    const note = document.getElementById("sensor-note");
+    if (!series.points.some((p) => p.avg !== null)) {
+      note.textContent = "這段時間沒有資料。";
+    } else if (key === "disk_write") {
+      // The number plan 4.4 asks for: how much is really written to the microSD.
+      note.replaceChildren(
+        `${RANGE_TITLE[range]}有資料的時段共寫入約 `,
+        el("span", { className: "num" }, formatBytes(totalWritten(series))),
+        "（整顆系統碟，含作業系統與資料庫）。",
+      );
+    } else {
+      note.textContent = "";
+    }
+  } catch {
+    // The live poll shows the connection banner; keep what is on screen.
+  }
+}
+
+sensorButtons.addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  sensor = button.dataset.metric;
+  remember("detail.sensor", sensor);
+  markSensor();
+  loadSensor();
+});
+
 let slowToken = 0;
 
 /** Chart, status history and disks. Older responses lose to newer ones. */
 async function loadSlow() {
+  loadSensor();
   const token = ++slowToken;
   try {
     const [cpu, ram, rx, tx, history, disks] = await Promise.all([
@@ -491,6 +647,9 @@ function render(d) {
   // Devices without an agent (NAS) have no CPU, RAM or network history.
   document.getElementById("cpu-card").hidden = !d.expects_agent;
   document.getElementById("net-card").hidden = !d.expects_agent;
+
+  // Before the readings: they show what is offered.
+  if (offerSensors(d)) loadSensor();
 
   document.getElementById("status-grid").replaceChildren(networkCell(d), agentCell(d), powerCell(d), overallCell(d));
   renderStats(d);

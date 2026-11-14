@@ -77,6 +77,8 @@ class MetricWindow:
         samples = self.samples
         rx = [m.net_rx_bps for m in samples if m.net_rx_bps is not None]
         tx = [m.net_tx_bps for m in samples if m.net_tx_bps is not None]
+        temp = [m.cpu_temp_c for m in samples if m.cpu_temp_c is not None]
+        write = [m.disk_write_bps for m in samples if m.disk_write_bps is not None]
         return Metric(
             device_id=device_id,
             collected_at=self.last_at,
@@ -86,6 +88,8 @@ class MetricWindow:
             ram_total_bytes=samples[-1].ram_total_bytes,
             net_rx_bps=fmean(rx) if rx else None,
             net_tx_bps=fmean(tx) if tx else None,
+            cpu_temp_c=fmean(temp) if temp else None,
+            disk_write_bps=fmean(write) if write else None,
             extra=(
                 {"disks": [d.model_dump() for d in self.disks]} if self.disks is not None else None
             ),
@@ -153,26 +157,47 @@ class StateStore:
         """Store a heartbeat. Returns True when it changed the overall status."""
         # received_at is the server clock: agent clocks are not trusted (plan 9.0).
         with self._lock:
-            live = self._devices.setdefault(device_id, LiveDevice())
-            live.last_seen_at = received_at
-            live.agent_version = heartbeat.agent_version
-            live.protocol_version = heartbeat.protocol_version
-            live.hostname = heartbeat.hostname
-            live.os_name = heartbeat.os_name
-            live.os_version = heartbeat.os_version
-            live.metrics = heartbeat.metrics
-            if heartbeat.metrics is not None:
-                window = self._windows.setdefault(device_id, MetricWindow(received_at))
-                window.last_at = received_at
-                window.samples.append(heartbeat.metrics)
-                if heartbeat.metrics.disks is not None:
-                    window.disks = heartbeat.metrics.disks
-                    live.disks = heartbeat.metrics.disks
-                    live.disks_at = received_at
-            live.agent_status = st.AGENT_OK
-            live.dirty = True
             self._token_last_used[token_id] = received_at
-            return self._evaluate(device_id, live, received_at)
+            return self._record(device_id, heartbeat, received_at)
+
+    def record_self_report(self, device_id: int, report: Heartbeat, collected_at: datetime) -> bool:
+        """Store what the server collected about its own device (plan 10.2).
+
+        Handled like a heartbeat, but nothing was sent and no token was used.
+        Returns True when it changed the overall status.
+        """
+        with self._lock:
+            live = self._devices.setdefault(device_id, LiveDevice())
+            # Collecting in-process is this device's agent, whatever its type,
+            # and it is never probed: the monitor may not have said so yet.
+            live.expects_agent = True
+            if live.network_status is not None or live.consecutive_failures:
+                live.network_status = None
+                live.consecutive_failures = 0
+            live.probe_enabled = False
+            return self._record(device_id, report, collected_at)
+
+    def _record(self, device_id: int, heartbeat: Heartbeat, received_at: datetime) -> bool:
+        """Caller holds the lock."""
+        live = self._devices.setdefault(device_id, LiveDevice())
+        live.last_seen_at = received_at
+        live.agent_version = heartbeat.agent_version
+        live.protocol_version = heartbeat.protocol_version
+        live.hostname = heartbeat.hostname
+        live.os_name = heartbeat.os_name
+        live.os_version = heartbeat.os_version
+        live.metrics = heartbeat.metrics
+        if heartbeat.metrics is not None:
+            window = self._windows.setdefault(device_id, MetricWindow(received_at))
+            window.last_at = received_at
+            window.samples.append(heartbeat.metrics)
+            if heartbeat.metrics.disks is not None:
+                window.disks = heartbeat.metrics.disks
+                live.disks = heartbeat.metrics.disks
+                live.disks_at = received_at
+        live.agent_status = st.AGENT_OK
+        live.dirty = True
+        return self._evaluate(device_id, live, received_at)
 
     def apply_checks(
         self,
