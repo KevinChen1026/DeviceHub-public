@@ -1443,9 +1443,10 @@ Discord：
 
 工作項目：
 
--   [ ] 建立設備詳細頁。
+-   [x] 建立設備詳細頁。
 -   [ ] 加入桌機 CPU、RAM、磁碟的完整監控。
 -   [ ] 評估 GPU（pynvml）與感測器資料來源。
+-   [ ] Agent 回報開機時間（`boot_time`，需升級協定版本），詳細頁與總覽顯示已運行時間。
 -   [ ] 加入筆電 Agent。
 -   [ ] 加入筆電基本監控與休眠通知。
 -   [ ] 以 SNMP v3 加入 NAS 基本狀態；必要時評估 DSM API。
@@ -1518,7 +1519,7 @@ Discord：
 -   [ ] 網路拓樸視覺化。
 -   [ ] HWiNFO／LibreHardwareMonitor 感測整合。
 -   [ ] 響應式手機介面。
--   [ ] 設備監控設定頁。
+-   [ ] 設備監控設定頁。可編輯目前 `devicehub-admin set-device` 不支援的欄位：RDP 埠、MAC、Tailscale 位址、WOL 廣播位址與啟用、電源控制方式與 SSH 使用者（詳細頁已會顯示，未設定時標示「未設定」）。
 -   [ ] Token 與白名單管理介面。
 
 完成標準：
