@@ -1,5 +1,11 @@
 from app.models.base import Base
-from app.models.device import Device
+from app.models.device import (
+    DEVICE_TYPES,
+    LOCATION_HOME,
+    LOCATION_REMOTE,
+    NETWORK_LOCATIONS,
+    Device,
+)
 from app.models.history import StatusHistory
 from app.models.metric import Metric
 from app.models.rollup import BUCKET_1D, BUCKET_5M, MetricRollup
@@ -9,6 +15,10 @@ from app.models.token import TOKEN_TYPE_AGENT, TOKEN_TYPE_SERVICE, ApiToken
 __all__ = [
     "BUCKET_1D",
     "BUCKET_5M",
+    "DEVICE_TYPES",
+    "LOCATION_HOME",
+    "LOCATION_REMOTE",
+    "NETWORK_LOCATIONS",
     "TOKEN_TYPE_AGENT",
     "TOKEN_TYPE_SERVICE",
     "ApiToken",

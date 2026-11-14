@@ -1,7 +1,10 @@
 """Administration commands: devices and API tokens.
 
-uv run devicehub-admin add-device KEVIN-LAPTOP --type laptop
-uv run devicehub-admin set-device KEVIN-DESKTOP --address 192.168.1.20 --probe-port 22
+uv run devicehub-admin add-device KEVIN-LAPTOP --type laptop --location remote
+uv run devicehub-admin set-device KEVIN-DESKTOP --lan-ip 192.168.1.20 --probe-port 22
+uv run devicehub-admin set-device KEVIN-LAPTOP --tailscale kevin-laptop.tail1234.ts.net
+
+The dashboard's 設定 page does the same; this is for scripts and recovery.
 uv run devicehub-admin issue-token KEVIN-LAPTOP
 uv run devicehub-admin list
 uv run devicehub-admin revoke-token dh_AbCdEfG
@@ -14,14 +17,11 @@ from datetime import datetime
 from sqlalchemy import select
 
 from app.config import Settings
-from app.core.addresses import is_tailscale_address
 from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
 from app.database import make_engine, make_session_factory, run_migrations
-from app.models import TOKEN_TYPE_AGENT, ApiToken, Device
-
-DEVICE_TYPES = ("desktop", "laptop", "nas", "raspberry_pi")
+from app.models import DEVICE_TYPES, NETWORK_LOCATIONS, TOKEN_TYPE_AGENT, ApiToken, Device
 
 
 def _fail(message: str) -> int:
@@ -37,11 +37,15 @@ def _local_time(value: datetime) -> str:
 def add_device(session, args) -> int:
     if session.scalar(select(Device).where(Device.name == args.name)):
         return _fail(f"device {args.name!r} already exists")
-    device = Device(name=args.name, device_type=args.type)
-    _apply_probe_options(device, args)
+    if args.location is None:
+        # Where the device is decides which address gets probed: never guessed.
+        return _fail("pass --location home (same LAN as the Pi) or --location remote")
+    device = Device(name=args.name, device_type=args.type, network_location=args.location)
+    _apply_address_options(device, args)
     session.add(device)
     session.commit()
-    print(f"added device {args.name!r} ({args.type}), {_probe_summary(device)}")
+    where = f"{args.type}, {device.network_location}"
+    print(f"added device {args.name!r} ({where}), {_probe_summary(device)}")
     return 0
 
 
@@ -49,33 +53,31 @@ def set_device(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.name))
     if device is None:
         return _fail(f"device {args.name!r} not found")
-    if args.address is None and args.probe_port is None:
-        return _fail("nothing to change; pass --address and/or --probe-port")
-    _apply_probe_options(device, args)
+    options = (args.location, args.lan_ip, args.tailscale, args.probe_port)
+    if all(option is None for option in options):
+        return _fail("nothing to change; pass --location, --lan-ip, --tailscale or --probe-port")
+    if args.location is not None:
+        device.network_location = args.location
+    _apply_address_options(device, args)
     session.commit()
-    print(f"updated {device.name!r}: {_probe_summary(device)}")
+    print(f"updated {device.name!r} ({device.network_location}): {_probe_summary(device)}")
     return 0
 
 
-def _apply_probe_options(device: Device, args) -> None:
-    # An empty address or port 0 clears the value, which turns the probe off.
-    if args.address is not None:
-        # The given address becomes the one probed: probe_host() prefers the
-        # Tailscale address, so setting one clears the other.
-        address = args.address or None
-        tailnet = address is not None and is_tailscale_address(address)
-        device.tailscale_address = address if tailnet else None
-        device.lan_ip = None if tailnet else address
+def _apply_address_options(device: Device, args) -> None:
+    # Each address goes exactly where the user put it. An empty value or
+    # port 0 clears the field.
+    if args.lan_ip is not None:
+        device.lan_ip = args.lan_ip or None
+    if args.tailscale is not None:
+        device.tailscale_address = args.tailscale or None
     if args.probe_port is not None:
         device.probe_port = args.probe_port or None
 
 
 def _probe_summary(device: Device) -> str:
     host = probe_host(device)
-    if not host:
-        return "no reachability probe"
-    kind = "Tailscale" if host == device.tailscale_address else "LAN"
-    return f"probe {host}:{device.probe_port} ({kind})"
+    return f"probe {host}:{device.probe_port}" if host else "no reachability probe"
 
 
 def _port(value: str) -> int:
@@ -85,14 +87,14 @@ def _port(value: str) -> int:
     return port
 
 
-def _add_probe_options(parser: argparse.ArgumentParser) -> None:
+def _add_address_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--address",
-        help=(
-            "address the server probes for reachability: a Tailscale IP / MagicDNS name "
-            "or a LAN IP, stored as such (empty to clear)"
-        ),
+        "--location",
+        choices=NETWORK_LOCATIONS,
+        help="home: same LAN as the Pi, probed on --lan-ip; remote: Tailscale only",
     )
+    parser.add_argument("--lan-ip", help="LAN IP address (empty to clear)")
+    parser.add_argument("--tailscale", help="Tailscale IP or MagicDNS name (empty to clear)")
     parser.add_argument(
         "--probe-port",
         type=_port,
@@ -143,7 +145,8 @@ def list_all(session, _args) -> int:
     for device in devices:
         flag = "" if device.enabled else " [disabled]"
         probe = _probe_summary(device)
-        print(f"  {device.id:>3}  {device.name}  ({device.device_type}){flag}  {probe}")
+        kind = f"{device.device_type}, {device.network_location}"
+        print(f"  {device.id:>3}  {device.name}  ({kind}){flag}  {probe}")
     if not devices:
         print("  (none)")
 
@@ -165,12 +168,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("add-device", help="register a device")
     p.add_argument("name")
     p.add_argument("--type", required=True, choices=DEVICE_TYPES)
-    _add_probe_options(p)
+    _add_address_options(p)
     p.set_defaults(func=add_device)
 
     p = sub.add_parser("set-device", help="change how a device is probed")
     p.add_argument("name")
-    _add_probe_options(p)
+    _add_address_options(p)
     p.set_defaults(func=set_device)
 
     p = sub.add_parser("issue-token", help="issue an agent token for a device")

@@ -61,11 +61,13 @@ uv sync
 
    在 `.env` 中設定 `DEVICEHUB_DEV_USER=dev@localhost`。
 
-2. 註冊設備並發行 Agent Token（Token 只顯示一次）：
+2. 註冊設備並發行 Agent Token（Token 只顯示一次）。設備可以在 Dashboard 的「設定」頁新增，或用指令：
 
    ```bash
-   uv run devicehub-admin add-device MY-LAPTOP --type laptop
+   uv run devicehub-admin add-device MY-LAPTOP --type laptop --location remote --tailscale my-laptop.tail1234.ts.net
    ```
+
+   `--location home` 是與 Pi 同區網的設備，以 `--lan-ip` 檢查可達性；`--location remote` 只經 Tailscale，以 `--tailscale` 檢查。位址會照你填的欄位存，不會自動判斷。
 
    ```bash
    uv run devicehub-admin issue-token MY-LAPTOP

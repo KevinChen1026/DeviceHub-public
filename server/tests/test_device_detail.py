@@ -46,7 +46,8 @@ def test_detail_shows_probe_and_connection_info(client, admin):
 
     body = client.get(f"/api/devices/{device_id}").json()
     assert body["name"] == "DESKTOP"
-    assert body["probe_target"] == "desktop.example.ts.net:22"
+    # A home device is probed on its LAN IP even when it also has a Tailscale address.
+    assert body["probe_target"] == "192.168.1.20:22"
     assert body["rdp_address"] == "desktop.example.ts.net:3389"
     assert body["lan_ip"] == "192.168.1.20"
     assert body["mac_address"] == "AA:BB:CC:DD:EE:FF"

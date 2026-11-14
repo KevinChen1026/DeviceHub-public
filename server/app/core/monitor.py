@@ -15,7 +15,7 @@ from sqlalchemy import select
 from app.core.state import MonitoredDevice
 from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
-from app.models import Device
+from app.models import LOCATION_REMOTE, Device
 
 log = logging.getLogger(__name__)
 
@@ -34,10 +34,18 @@ async def tcp_probe(host: str, port: int, timeout: float) -> bool:
 
 
 def probe_host(device: Device) -> str | None:
-    """Where to probe a device, or None when it has no usable target."""
+    """Where to probe a device, or None when it has no usable target.
+
+    The user says where the device is (network_location); the address follows
+    from that, never from what the address looks like. A home device is probed
+    on its LAN IP, a remote one over Tailscale. Home devices registered before
+    the location existed may only have a Tailscale address: that still works.
+    """
     if not device.probe_port:
         return None
-    return device.tailscale_address or device.lan_ip or None
+    if device.network_location == LOCATION_REMOTE:
+        return device.tailscale_address or None
+    return device.lan_ip or device.tailscale_address or None
 
 
 def _enabled_devices(session_factory) -> list[Device]:

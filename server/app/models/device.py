@@ -6,6 +6,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.timeutil import utcnow
 from app.models.base import Base, UTCDateTime
 
+DEVICE_TYPES = ("desktop", "laptop", "nas", "raspberry_pi")
+
+LOCATION_HOME = "home"
+LOCATION_REMOTE = "remote"
+NETWORK_LOCATIONS = (LOCATION_HOME, LOCATION_REMOTE)
+
 
 class Device(Base):
     """A managed device (plan 9.1)."""
@@ -18,6 +24,9 @@ class Device(Base):
     hostname: Mapped[str | None] = mapped_column(String(255))
     os_name: Mapped[str | None] = mapped_column(String(64))
     os_version: Mapped[str | None] = mapped_column(String(128))
+    # home: on the same LAN as the Pi, probed on lan_ip, can be woken by WOL.
+    # remote: only reachable over Tailscale, probed on tailscale_address.
+    network_location: Mapped[str] = mapped_column(String(16), default=LOCATION_HOME)
     tailscale_node_id: Mapped[str | None] = mapped_column(String(64))
     tailscale_address: Mapped[str | None] = mapped_column(String(255))
     lan_ip: Mapped[str | None] = mapped_column(String(45))

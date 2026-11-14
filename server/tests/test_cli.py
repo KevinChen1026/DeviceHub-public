@@ -1,6 +1,5 @@
 from datetime import UTC, datetime, timedelta, timezone
 
-import pytest
 from sqlalchemy import select
 
 from app import cli
@@ -28,10 +27,11 @@ def run_cli(tmp_path, monkeypatch, *argv) -> int:
 
 
 def test_set_device_configures_and_clears_the_probe(tmp_path, monkeypatch, capsys):
-    assert run_cli(tmp_path, monkeypatch, "add-device", "DESKTOP", "--type", "desktop") == 0
+    args = ("add-device", "DESKTOP", "--type", "desktop", "--location", "home")
+    assert run_cli(tmp_path, monkeypatch, *args) == 0
     assert "no reachability probe" in capsys.readouterr().out
 
-    args = ("set-device", "DESKTOP", "--address", "192.168.1.20", "--probe-port", "22")
+    args = ("set-device", "DESKTOP", "--lan-ip", "192.168.1.20", "--probe-port", "22")
     assert run_cli(tmp_path, monkeypatch, *args) == 0
     assert "probe 192.168.1.20:22" in capsys.readouterr().out
 
@@ -41,26 +41,30 @@ def test_set_device_configures_and_clears_the_probe(tmp_path, monkeypatch, capsy
     assert run_cli(tmp_path, monkeypatch, "set-device", "MISSING", "--probe-port", "22") == 1
 
 
-@pytest.mark.parametrize(
-    ("address", "field"),
-    [
-        ("192.168.0.123", "lan_ip"),
-        ("10.0.0.5", "lan_ip"),
-        ("100.101.102.103", "tailscale_address"),
-        ("desktop.tail1234.ts.net", "tailscale_address"),
-        ("desktop", "tailscale_address"),
-        ("fd7a:115c:a1e0::1", "tailscale_address"),
-    ],
-)
-def test_set_device_stores_the_address_by_kind(tmp_path, monkeypatch, capsys, address, field):
-    run_cli(tmp_path, monkeypatch, "add-device", "DESKTOP", "--type", "desktop")
-    args = ("set-device", "DESKTOP", "--address", address, "--probe-port", "22")
-    assert run_cli(tmp_path, monkeypatch, *args) == 0
-    kind = "LAN" if field == "lan_ip" else "Tailscale"
-    assert f"probe {address}:22 ({kind})" in capsys.readouterr().out
+def test_add_device_needs_a_location(tmp_path, monkeypatch, capsys):
+    assert run_cli(tmp_path, monkeypatch, "add-device", "PC", "--type", "desktop") == 1
+    assert "--location" in capsys.readouterr().err
 
+
+def _device(tmp_path, name: str) -> Device:
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
     with make_session_factory(make_engine(settings.database_url))() as session:
-        device = session.scalar(select(Device).where(Device.name == "DESKTOP"))
-    other = "tailscale_address" if field == "lan_ip" else "lan_ip"
-    assert (getattr(device, field), getattr(device, other)) == (address, None)
+        return session.scalar(select(Device).where(Device.name == name))
+
+
+def test_addresses_are_stored_where_given_and_location_picks_the_probe(
+    tmp_path, monkeypatch, capsys
+):
+    # A 100.x LAN or a 192.168.x Tailscale entry is the user's call, not guessed.
+    args = (
+        "add-device", "DESKTOP", "--type", "desktop", "--location", "home",
+        "--lan-ip", "100.70.0.5", "--tailscale", "192.168.0.9", "--probe-port", "22",
+    )  # fmt: skip
+    assert run_cli(tmp_path, monkeypatch, *args) == 0
+    assert "probe 100.70.0.5:22" in capsys.readouterr().out
+    device = _device(tmp_path, "DESKTOP")
+    assert (device.lan_ip, device.tailscale_address) == ("100.70.0.5", "192.168.0.9")
+
+    assert run_cli(tmp_path, monkeypatch, "set-device", "DESKTOP", "--location", "remote") == 0
+    assert "probe 192.168.0.9:22" in capsys.readouterr().out
+    assert _device(tmp_path, "DESKTOP").network_location == "remote"
