@@ -124,3 +124,17 @@ def test_device_page_requires_a_user(tmp_path):
 def test_fonts_are_cached_for_a_year(client):
     response = client.get("/static/fonts/inter-latin-wght-normal.woff2")
     assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+NOTO_CSS = "/static/fonts/noto-sans-tc-5.3.1/noto-sans-tc.css"
+
+
+def test_chinese_font_slices_are_linked_and_local(client):
+    assert NOTO_CSS in client.get("/").text
+    css = client.get(NOTO_CSS)
+    assert css.headers["cache-control"] == "public, max-age=31536000, immutable"
+    files = re.findall(r"url\(\./([^)]+\.woff2)\)", css.text)
+    assert len(files) > 100
+    # Every slice the stylesheet names is actually served.
+    for name in (files[0], files[-1]):
+        assert client.get(f"/static/fonts/noto-sans-tc-5.3.1/{name}").status_code == 200

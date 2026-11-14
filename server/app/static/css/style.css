@@ -4,8 +4,8 @@
  * status stays neutral. No build step: edit this file directly.
  */
 
-/* Bundled fonts (static/fonts, SIL Open Font License). Latin only: Chinese
-   text falls through to the system font in --font-ui. */
+/* Bundled fonts (static/fonts, SIL Open Font License). Latin subsets here;
+   Chinese comes from the noto-sans-tc folder under static/fonts. */
 @font-face {
   font-family: Inter;
   font-style: normal;
@@ -74,9 +74,12 @@
   --radius-card: 12px;
   --radius-control: 8px;
 
-  --font-ui: Inter, "Segoe UI", system-ui, -apple-system, "Noto Sans TC",
+  /* Latin from Inter, Chinese from the bundled Noto Sans TC slices
+     (static/fonts/noto-sans-tc-*), then system fonts while those load. */
+  --font-ui: Inter, "Noto Sans TC Variable", "Segoe UI", system-ui, -apple-system,
     "PingFang TC", "Microsoft JhengHei", sans-serif;
-  --font-num: "JetBrains Mono", ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  --font-num: "JetBrains Mono", "Noto Sans TC Variable", ui-monospace, "Cascadia Mono",
+    "SF Mono", Consolas, monospace;
 }
 
 * { box-sizing: border-box; }
