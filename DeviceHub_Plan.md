@@ -17,6 +17,7 @@
 | 1.2  | 2026-11-13 | 納入現有 `power_bot`：電源操作改採 SSH forced command 通道、探測埠改為 22、新增睡眠／取消關機／強制關機與 AwaitingConfirmation 狀態、WOL 逾時依實測值、定義 power_bot 遷移步驟 |
 | 1.3  | 2026-11-13 | 依 Pi 檢查結果確定 Python 3.13 與 microSD 現況；新增 4.4 儲存寫入策略（心跳只進記憶體、每 60 秒批次寫入）與 Log2RAM／雲端資料庫／NAS 資料庫的評估結論 |
 | 1.4  | 2026-11-13 | 10.1 寫入 Windows Agent 開機啟動的實際做法（工作排程器、看門狗觸發、ProgramData 權限）；Phase 0 新增 Tailscale「Run unattended」 |
+| 1.5  | 2026-11-14 | 依 0.3.0 的實作勾選第 14 節已完成項目；未全部完成的項目拆成已完成與待辦兩行；更新第 20 節的下一步 |
 
 ------------------------------------------------------------------------
 
@@ -1359,15 +1360,15 @@ Pi 5：
 
 -   [x] 確認 Pi 5 作業系統版本與 Python 版本（Debian 13、Python 3.13.5，見 2.3）。
 -   [x] 確認 Pi 5 的儲存媒介與可用空間（microSD 116GB，已用 8%；寫入策略見 4.4）。
--   [ ] 在 Tailscale 管理後台啟用 HTTPS Certificates（目前 `CertDomains` 為空）。
+-   [x] 在 Tailscale 管理後台啟用 HTTPS Certificates（Dashboard 已經以 `https://kevin-pi.<tailnet>.ts.net/` 提供）。
 -   [ ] 確認 Pi 5 是否 24 小時常駐，以及電源是否穩定。
 
 網路與 Tailscale：
 
 -   [ ] 確認桌機與筆電的 Tailscale 連線。
 -   [ ] 確認各設備的 Tailscale 名稱、IP 與 ACL 存取權限。
--   [ ] 確認 Pi 5 可以使用 `tailscale serve` 提供 HTTPS。
--   [ ] 確認桌機 Agent 可以連線至 Pi 5。
+-   [x] 確認 Pi 5 可以使用 `tailscale serve` 提供 HTTPS（見 docs/deployment.md）。
+-   [x] 確認桌機 Agent 可以連線至 Pi 5。
 -   [ ] 桌機與筆電的 Tailscale 開啟「Run unattended」（未登入時仍保持連線，見 10.1）。
 
 桌機與 WOL：
@@ -1379,7 +1380,7 @@ Pi 5：
 -   [x] 記錄桌機 MAC 位址與區網廣播位址（已在 `power_bot` 設定中）。
 -   [ ] 確認 `power_bot` 的 SSH 控制通道正常（`/status` 顯示「控制通道正常」）。
 -   [ ] 確認桌機已啟用並測試 Windows 遠端桌面。
--   [ ] 確認桌機可以安裝開機時啟動的常駐 Agent。
+-   [x] 確認桌機可以安裝開機時啟動的常駐 Agent（SYSTEM 排程工作，見 docs/agent-windows.md）。
 -   [ ] 決定筆電是否安裝 Agent，以及希望在什麼情況下回報。
 
 NAS：
@@ -1395,7 +1396,7 @@ Discord：
 
 決策：
 
--   [ ] 確認第一版監控頻率與資料保留政策（預設值見 4.2、4.3）。
+-   [x] 確認第一版監控頻率與資料保留政策（採用 4.2、4.3 的預設值，已實作）。
 -   [ ] 選定外部存活監控服務（見 5.4）。
 
 完成標準：已知每台設備可以使用的資料來源與連線方式，且 `power_bot` 的已知小問題已修正。
@@ -1407,26 +1408,30 @@ Discord：
 工作項目：
 
 -   [x] 建立 Git Repository 與 Python 專案環境。
--   [ ] 建立 FastAPI 專案（綁定 localhost，經 `tailscale serve` 對外）。
+-   [x] 建立 FastAPI 專案（綁定 localhost，經 `tailscale serve` 對外）。
 -   [x] 建立 SQLite 資料庫與 Alembic migration。
--   [ ] 建立 `devices`、`device_config`、`device_status`、`status_history`、`metrics`、`api_tokens`、`tasks` 資料模型。
--   [ ] 建立使用者驗證（Tailscale 身分 header + 允許清單）。
+-   [x] 建立 `devices`、`device_status`、`status_history`、`metrics`、`metrics_rollup`、`api_tokens` 資料模型。
+-   [ ] 建立 `tasks` 資料模型（與 WOL 服務一起做）。
+-   [ ] 建立 `device_config` 資料模型（Phase 2 依設備呈現監控項目時需要）。
+-   [x] 建立使用者驗證（Tailscale 身分 header + 允許清單）。
 -   [x] 建立 Agent Token 發行／撤銷腳本與驗證。
 -   [x] 建立 `shared/` 協定 schema。
--   [ ] 建立設備註冊 API。
+-   [x] 建立設備註冊 API（設定頁的新增／編輯設備 API；另有 `devicehub-admin add-device`）。
 -   [x] 建立 Agent 心跳 API（含版本資訊、任務拉取欄位）。
--   [ ] 建立基本監控資料 API。
--   [ ] 建立網路可達性檢查（Tailscale 狀態與 TCP 埠；移植 `power_bot` 的 `is_online()`）。
--   [ ] 建立依狀態矩陣判斷的綜合狀態與狀態轉換紀錄。
--   [ ] 建立 Windows 桌機 Agent 原型，並設定為開機時啟動。
+-   [x] 建立基本監控資料 API（設備列表、詳細資訊、狀態紀錄、指標歷史、磁碟）。
+-   [x] 建立網路可達性檢查：TCP 埠探測（依網路位置選區網 IP 或 Tailscale 位址，連續 3 次失敗才算連不上）。
+-   [ ] 網路可達性檢查加入 Tailscale 節點狀態（目前只有 TCP 探測）。
+-   [x] 建立依狀態矩陣判斷的綜合狀態與狀態轉換紀錄。
+-   [x] 建立 Windows 桌機 Agent 原型，並設定為開機時啟動。
 -   [ ] 建立 Pi 本機監控服務。
 -   [ ] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
--   [ ] 建立簡單 Web Dashboard（輪詢更新），顯示桌機與 Pi 狀態，提供喚醒按鈕。
+-   [x] 建立 Web Dashboard（每 5 秒輪詢），顯示有 Agent 的設備狀態。
+-   [ ] Dashboard 顯示 Pi 狀態（等 Pi 本機監控）並提供喚醒按鈕（等 WOL 服務）。
 -   [x] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
 -   [x] 建立原始資料保留清理排程。
 -   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量。
 -   [ ] 建立每日資料庫備份。
--   [ ] 以 systemd 部署 FastAPI。
+-   [x] 以 systemd 部署 FastAPI（`deploy/systemd/devicehub-api.service`）。
 
 完成標準：
 
@@ -1452,7 +1457,7 @@ Discord：
 -   [ ] 以 SNMP v3 加入 NAS 基本狀態；必要時評估 DSM API。
 -   [ ] 依 `device_config` 呈現設備個別監控項目。
 -   [x] 建立 5 分鐘與每日彙整（`metrics_rollup`）及其保留清理。
--   [ ] 加入基本歷史圖表與在線紀錄。
+-   [x] 加入基本歷史圖表與在線紀錄（設備詳細頁的 CPU／RAM、網路圖表與狀態紀錄）。
 
 完成標準：
 
@@ -1686,17 +1691,15 @@ MVP 的目的不是功能多，而是驗證核心架構可行、穩定、安全�
 
 # 20. 結語與下一步
 
-目前專案方向已足以進入實作前的技術確認階段。
+0.3.0 已經完成監控部分（Agent、狀態判斷、指標、Dashboard、安裝程式）。MVP 還缺 Web 喚醒、Pi 本機監控與每日備份。
 
 建議開發順序：
 
-1.  完成 Phase 0 檢查清單，特別是修正 `power_bot` 的 IP 不一致並確認 S5 喚醒。
-2.  建立 `devicehub` Git Repository 與開發環境。
-3.  建立 FastAPI + SQLite + Alembic 基礎架構與驗證機制。
-4.  完成第一個 Windows Agent，並設定為開機時啟動。
-5.  完成設備心跳、狀態判斷與基本監控。
-6.  建立第一版 Web Dashboard 與 WOL（移植 `power_bot` 的做法）。
-7.  再逐步加入筆電、NAS、`power_bot` 整合、事件中心與歷史分析。
+1.  補完 Phase 0 中需要在實機確認的項目，特別是修正 `power_bot` 的 IP 不一致、設定 DHCP 保留、確認 S5 喚醒。
+2.  WOL 服務與 `tasks` 資料模型：從 Web 喚醒桌機，記錄成功依據或逾時（0.4.0）。
+3.  Pi 本機監控與每日資料庫備份，完成 MVP（0.5.0）。
+4.  Phase 2：Agent 回報開機時間、筆電 Agent 與休眠通知、NAS SNMP。
+5.  Phase 3：`power_bot` 整合，睡眠與關機移入後端。
 
 **核心原則：先建立可靠且安全的設備管理核心，再逐步增加遠端操作、事件通知、自動化與服務管理。**
 

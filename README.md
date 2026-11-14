@@ -6,7 +6,7 @@
 
 ## 目前進度
 
-Phase 1 的專案骨架：一條從頭到尾打通的最小流程。
+Phase 1（MVP）的監控部分已完成，目前版本見 `VERSION`。資料流程：
 
 ```
 Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶體狀態 ──每 60 秒──▶ SQLite
@@ -27,7 +27,7 @@ Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一�
 - `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx&range=1h|24h|7d|30d|90d|1y`：分段的平均、最小、最大值，沒有資料的區段為 `null`。1h～7d 讀原始資料，30d 讀 5 分鐘彙整（每 6 小時一段），90d、1y 讀每日彙整（今天要等過完才有值）。
 - `GET /api/devices/{id}/disks`：最新的磁碟用量。
 
-尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、Dashboard 圖表、備份。
+尚未包含：從網頁喚醒（WOL）與任務追蹤、Pi 本機監控、每日資料庫備份（以上完成即為 MVP），以及休眠判斷（需要 Agent 的休眠通知）。各階段的進度見規劃書第 14 節。
 
 ## 專案結構
 
