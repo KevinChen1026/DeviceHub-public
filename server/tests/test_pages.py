@@ -83,8 +83,35 @@ def test_device_name_is_escaped(client, admin):
     assert "&lt;i&gt;PC&lt;/i&gt;" in html
 
 
-def test_unknown_device_page_is_404(client):
-    assert client.get("/devices/999").status_code == 404
+def test_unknown_device_page_is_a_404_page(client):
+    response = client.get("/devices/999")
+    assert response.status_code == 404
+    assert "text/html" in response.headers["content-type"]
+    assert "找不到這台設備" in response.text
+    assert 'href="/devices">回到設備' in response.text
+
+
+def test_unknown_page_is_a_404_page(client):
+    response = client.get("/no-such-page")
+    assert response.status_code == 404
+    assert "找不到這個頁面" in response.text
+    assert "&lt;" not in client.get("/x").text  # path shown as text, not markup
+    assert "&lt;b&gt;" in client.get("/%3Cb%3E").text
+
+
+@pytest.mark.parametrize("path", ["/api/devices/999", "/api/nope", "/static/nope.css"])
+def test_api_and_static_404s_stay_plain(client, path):
+    response = client.get(path)
+    assert response.status_code == 404
+    assert "text/html" not in response.headers["content-type"]
+
+
+@pytest.mark.parametrize(
+    "font", ["inter-latin-wght-normal.woff2", "jetbrains-mono-latin-wght-normal.woff2"]
+)
+def test_fonts_are_served_and_preloaded(client, font):
+    assert client.get(f"/static/fonts/{font}").status_code == 200
+    assert f"/static/fonts/{font}" in client.get("/").text
 
 
 def test_device_page_requires_a_user(tmp_path):

@@ -34,6 +34,27 @@ export const TYPE_LABEL = {
   raspberry_pi: "Raspberry Pi",
 };
 
+// Per-browser view preferences (chosen range, chosen device). Storage can be
+// unavailable (private windows, blocked site data); then nothing is kept.
+const PREF_PREFIX = "devicehub.";
+
+export function recall(key, allowed) {
+  try {
+    const value = localStorage.getItem(PREF_PREFIX + key);
+    return allowed === undefined || allowed.includes(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function remember(key, value) {
+  try {
+    localStorage.setItem(PREF_PREFIX + key, String(value));
+  } catch {
+    // Not kept; the page works the same.
+  }
+}
+
 /** Create an element. `props` are assigned as properties; children may be strings. */
 export function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);

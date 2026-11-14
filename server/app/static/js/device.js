@@ -12,6 +12,8 @@ import {
   formatGb,
   formatRate,
   ramPercent,
+  recall,
+  remember,
   startPolling,
   statusPill,
   statusReason,
@@ -32,7 +34,7 @@ const SINCE_LABEL = { online: "上線於", partial: "異常自", offline: "離�
 
 const NETWORK_VALUE = { ok: "成功", fail: "失敗", unknown: "檢查中" };
 
-let range = "24h";
+let range = recall("detail.range", Object.keys(RANGE_TITLE)) ?? "24h";
 let device = null;
 
 // ---------- formatting ----------
@@ -323,6 +325,33 @@ function renderChart(cpu, ram, changes) {
   note.textContent = parts.join("");
 }
 
+/** Download and upload rate on the same time axis as the CPU chart. */
+function renderNetChart(rx, tx, changes) {
+  document.getElementById("net-title").textContent = `網路 · ${RANGE_TITLE[range]}`;
+  document.getElementById("net-legend").replaceChildren(
+    legend([
+      { label: "↓ 下載", color: "var(--chart-net-rx)" },
+      { label: "↑ 上傳", color: "var(--chart-net-tx)" },
+      { label: "離線", shaded: true },
+    ]),
+  );
+  document.getElementById("net-chart").replaceChildren(
+    lineChart({
+      start: rx.start,
+      end: rx.end,
+      bucketS: rx.bucket_s,
+      height: 140,
+      format: formatRate,
+      shaded: statusSpans(changes, rx.start, rx.end, ["offline"]),
+      label: `${RANGE_TITLE[range]}網路下載與上傳速率`,
+      series: [
+        { label: "↓ 下載", color: "var(--chart-net-rx)", points: rx.points },
+        { label: "↑ 上傳", color: "var(--chart-net-tx)", points: tx.points },
+      ],
+    }),
+  );
+}
+
 async function getJson(url) {
   const response = await fetch(url, { headers: { Accept: "application/json" } });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -335,14 +364,17 @@ let slowToken = 0;
 async function loadSlow() {
   const token = ++slowToken;
   try {
-    const [cpu, ram, history, disks] = await Promise.all([
+    const [cpu, ram, rx, tx, history, disks] = await Promise.all([
       getJson(`${api}/metrics?metric=cpu&range=${range}`),
       getJson(`${api}/metrics?metric=ram&range=${range}`),
+      getJson(`${api}/metrics?metric=net_rx&range=${range}`),
+      getJson(`${api}/metrics?metric=net_tx&range=${range}`),
       getJson(`${api}/status-history?limit=500`),
       getJson(`${api}/disks`),
     ]);
     if (token !== slowToken) return;
     renderChart(cpu, ram, history.changes);
+    renderNetChart(rx, tx, history.changes);
     renderHistory(history.changes);
     renderDisks(disks);
   } catch {
@@ -365,21 +397,31 @@ function render(d) {
   summary.className = "detail-summary";
   summary.replaceChildren(...parts);
 
+  // Devices without an agent (NAS) have no CPU, RAM or network history.
+  document.getElementById("cpu-card").hidden = !d.expects_agent;
+  document.getElementById("net-card").hidden = !d.expects_agent;
+
   document.getElementById("status-grid").replaceChildren(networkCell(d), agentCell(d), powerCell(d), overallCell(d));
   renderStats(d);
   renderRdp(d);
   renderInfo(d);
 }
 
+function markRange() {
+  for (const button of document.querySelectorAll("#ranges button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.range === range));
+  }
+}
+
 for (const button of document.querySelectorAll("#ranges button")) {
   button.addEventListener("click", () => {
     range = button.dataset.range;
-    for (const other of document.querySelectorAll("#ranges button")) {
-      other.setAttribute("aria-pressed", String(other === button));
-    }
+    remember("detail.range", range);
+    markRange();
     loadSlow();
   });
 }
+markRange();
 
 document.getElementById("rdp-copy").addEventListener("click", async (event) => {
   const button = event.currentTarget;

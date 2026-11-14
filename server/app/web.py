@@ -105,3 +105,28 @@ def device_page(
         "parent": _DEVICES,
     }
     return templates.TemplateResponse(request, page.template, context)
+
+
+_NOT_FOUND = Page("not_found", "", "找不到頁面", template="404.html")
+
+
+def render_not_found(request: Request) -> HTMLResponse:
+    """The 404 page for dashboard URLs (API and static paths keep JSON / plain 404s).
+
+    Raised before or after authentication alike, so it shows nothing but the
+    shell and a way back.
+    """
+    is_device = request.url.path.startswith("/devices/")
+    context = {
+        "page": _NOT_FOUND,
+        "nav": PAGES,
+        "version": request.app.version,
+        "heading": "找不到這台設備" if is_device else "找不到這個頁面",
+        "detail": (
+            "這台設備可能已被移除，或網址中的編號有誤。"
+            if is_device
+            else "網址可能打錯了，或這一頁已經移到別的地方。"
+        ),
+        "back": _DEVICES if is_device else PAGES[0],
+    }
+    return templates.TemplateResponse(request, "404.html", context, status_code=404)

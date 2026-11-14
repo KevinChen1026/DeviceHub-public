@@ -409,6 +409,9 @@ tbody tr { border-top: 1px solid var(--line-soft); }
   color: var(--text-muted);
 }
 .empty strong { color: var(--text); font-size: 15px; font-weight: 600; }
+.not-found { align-items: flex-start; gap: 10px; }
+.not-found code { overflow-wrap: anywhere; }
+a.button { display: inline-flex; align-items: center; margin-top: 6px; color: var(--text); }
 
 /* ---------- Charts (static/js/chart.js) ---------- */
 
@@ -531,7 +534,7 @@ tbody tr { border-top: 1px solid var(--line-soft); }
 .detail-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 .detail { display: flex; flex-direction: column; gap: 16px; }
-.detail[hidden] { display: none; }
+.detail[hidden], .detail .card[hidden] { display: none; }
 
 .status-grid {
   display: grid;
@@ -614,6 +617,7 @@ tbody tr { border-top: 1px solid var(--line-soft); }
 .segmented button[aria-pressed="true"] { background: var(--surface-active); color: var(--text); }
 
 .chart-slot { min-height: 240px; }
+.chart-slot.is-short { min-height: 160px; }
 
 .history-table td { padding-top: 9px; padding-bottom: 9px; }
 .history-table td:last-child { white-space: normal; }

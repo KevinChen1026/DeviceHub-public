@@ -12,12 +12,12 @@
     <div class="detail-main">
       <section class="stat-row" id="stats" aria-label="目前數值"></section>
 
-      <section class="card" aria-labelledby="chart-title">
+      <section class="card" aria-labelledby="chart-title" id="cpu-card">
         <div class="section-head">
           <h2 id="chart-title">近 24 小時</h2>
           <div class="segmented" id="ranges" role="group" aria-label="時間範圍">
             <button type="button" data-range="1h">1h</button>
-            <button type="button" data-range="24h" aria-pressed="true">24h</button>
+            <button type="button" data-range="24h">24h</button>
             <button type="button" data-range="7d">7d</button>
             <button type="button" data-range="30d">30d</button>
           </div>
@@ -25,6 +25,12 @@
         <div id="legend"></div>
         <div id="chart" class="chart-slot"></div>
         <p class="section-note" id="chart-note"></p>
+      </section>
+
+      <section class="card" aria-labelledby="net-title" id="net-card">
+        <div class="section-head"><h2 id="net-title">網路 · 近 24 小時</h2></div>
+        <div id="net-legend"></div>
+        <div id="net-chart" class="chart-slot is-short"></div>
       </section>
 
       <section class="card" aria-labelledby="history-title">

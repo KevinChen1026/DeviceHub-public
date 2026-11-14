@@ -9,8 +9,10 @@ import logging
 from contextlib import asynccontextmanager, suppress
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import agent, devices, health
 from app.config import Settings
@@ -18,7 +20,7 @@ from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
 from app.core.state import StateStore
 from app.database import make_engine, make_session_factory, run_migrations
-from app.web import APP_DIR
+from app.web import APP_DIR, render_not_found
 from app.web import router as web_router
 
 log = logging.getLogger(__name__)
@@ -36,6 +38,16 @@ class RevalidatedStaticFiles(StaticFiles):
         response = super().file_response(*args, **kwargs)
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+
+# Paths whose 404s stay machine-readable instead of getting the HTML page.
+_PLAIN_404_PREFIXES = ("/api/", "/static/")
+
+
+async def _http_error(request: Request, exc: StarletteHTTPException):
+    if exc.status_code == 404 and not request.url.path.startswith(_PLAIN_404_PREFIXES):
+        return render_not_found(request)
+    return await http_exception_handler(request, exc)
 
 
 async def _flush_loop(app: FastAPI) -> None:
@@ -79,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="DeviceHub", version="0.1.0", lifespan=_lifespan)
     app.state.settings = settings
+    app.add_exception_handler(StarletteHTTPException, _http_error)
 
     app.include_router(health.router)
     app.include_router(agent.router)

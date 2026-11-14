@@ -9,6 +9,8 @@ import {
   formatGb,
   formatRate,
   ramPercent,
+  recall,
+  remember,
   startPolling,
   statusPill,
   statusReason,
@@ -29,8 +31,10 @@ const RANGE_TITLE = { "1h": "近 1 小時", "24h": "近 24 小時", "7d": "近 7
 // what the trend panel shows.
 let devices = [];
 const sparks = new Map();
+// The last device and range picked here are kept in this browser.
+const savedId = Number(recall("trend.device")) || null;
 let trendId = null;
-let trendRange = "1h";
+let trendRange = recall("trend.range", Object.keys(RANGE_TITLE)) ?? "1h";
 
 // ---------- cards ----------
 
@@ -152,7 +156,8 @@ function renderTrendButtons() {
   trend.hidden = list.length === 0;
   if (!list.length) return;
   if (!list.some((d) => d.id === trendId)) {
-    trendId = (list.find((d) => d.agent_status === "ok") ?? list[0]).id;
+    const saved = list.find((d) => d.id === savedId);
+    trendId = (saved ?? list.find((d) => d.agent_status === "ok") ?? list[0]).id;
   }
   const same =
     trendDevices.childElementCount === list.length &&
@@ -273,20 +278,27 @@ trendDevices.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button) return;
   trendId = Number(button.dataset.id);
+  remember("trend.device", trendId);
   renderTrendButtons();
   renderTrendNow();
   loadTrend();
 });
 
+function markTrendRange() {
+  for (const button of document.querySelectorAll("#trend-ranges button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.range === trendRange));
+  }
+}
+
 for (const button of document.querySelectorAll("#trend-ranges button")) {
   button.addEventListener("click", () => {
     trendRange = button.dataset.range;
-    for (const other of document.querySelectorAll("#trend-ranges button")) {
-      other.setAttribute("aria-pressed", String(other === button));
-    }
+    remember("trend.range", trendRange);
+    markTrendRange();
     loadTrend();
   });
 }
+markTrendRange();
 
 document.getElementById("refresh").addEventListener("click", loadSlow);
 
