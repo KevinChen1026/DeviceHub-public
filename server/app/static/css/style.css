@@ -761,6 +761,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 }
 
 .token-reveal { border-color: #3d5068; }
+.steps { display: flex; flex-direction: column; gap: 12px; margin: 0; padding-left: 20px; line-height: 1.6; }
+.steps .copy-field { margin-top: 6px; }
 .form-error.is-note { background: var(--warn-bg); }
 .env-block {
   margin: 0;

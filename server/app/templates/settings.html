@@ -113,13 +113,25 @@
 <section class="card token-reveal" id="token-reveal" aria-labelledby="reveal-title" hidden>
   <h2 id="reveal-title">Agent Token</h2>
   <p class="form-error is-note">這個 Token 只顯示這一次。關閉後就看不到了；遺失的話重新發行一個即可。</p>
-  <div class="copy-field">
-    <span class="num" id="reveal-token"></span>
-    <button type="button" class="button" id="reveal-copy">複製 Token</button>
-  </div>
-  <p class="section-note">在該台 Windows 電腦以系統管理員開啟 PowerShell，於 DeviceHub 資料夾執行下面的指令，出現提示時貼上 Token：</p>
-  <pre class="env-block num" id="reveal-command"></pre>
-  <p class="section-note">已經裝過 Agent、只是要換 Token 的話，執行 <code>.\deploy\windows\install-agent.ps1 -ResetToken</code>。換好後，記得撤銷舊的 Token。</p>
+  <ol class="steps">
+    <li>在那台 Windows 電腦上打開 DeviceHub 資料夾，雙擊 <code>deploy\windows\install-agent.cmd</code>，同意以系統管理員執行。</li>
+    <li>
+      出現「server URL」時貼上：
+      <div class="copy-field">
+        <span class="num" id="reveal-url"></span>
+        <button type="button" class="button" data-copy="reveal-url">複製網址</button>
+      </div>
+    </li>
+    <li>
+      出現「agent token」時貼上（輸入時不會顯示）：
+      <div class="copy-field">
+        <span class="num" id="reveal-token"></span>
+        <button type="button" class="button" data-copy="reveal-token">複製 Token</button>
+      </div>
+    </li>
+    <li>安裝程式會先向伺服器確認 Token 屬於哪台設備，再開始安裝。完成後這台設備會在一分鐘內開始回報。</li>
+  </ol>
+  <p class="section-note">已經裝過 Agent、只是要換 Token：在 PowerShell（系統管理員）執行 <code>.\deploy\windows\install-agent.ps1 -ResetToken</code>。換好後記得撤銷舊的 Token。</p>
   <div class="form-actions">
     <button type="button" class="button" id="reveal-close">我已存好，關閉</button>
   </div>

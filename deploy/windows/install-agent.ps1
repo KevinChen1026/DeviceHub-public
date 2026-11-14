@@ -4,8 +4,13 @@
     Installs (or updates) the DeviceHub Windows agent so it starts at boot as SYSTEM.
 
 .DESCRIPTION
-    Run from an elevated PowerShell. Safe to run again: re-running updates the
-    agent to the code currently checked out and keeps the existing settings.
+    Easiest: double-click deploy\windows\install-agent.cmd. It asks for
+    administrator rights and runs this script, which asks for the server URL
+    and the agent token (issued on the DeviceHub Settings page) and checks both
+    with the server before installing anything.
+
+    Safe to run again: re-running updates the agent to the code currently
+    checked out and keeps the existing settings.
 
     Layout:
         C:\ProgramData\DeviceHub\python\       uv-managed Python 3.13 (private to the agent)
@@ -20,7 +25,8 @@
         - runs on battery, no execution time limit
 
 .PARAMETER ServerUrl
-    e.g. https://kevin-pi.<tailnet>.ts.net. Required on first install unless -FromEnvFile is used.
+    e.g. https://kevin-pi.<tailnet>.ts.net. Asked for when not given and not
+    already installed.
 
 .PARAMETER FromEnvFile
     Take server URL, token and interval from agents\windows\.env in this repository
@@ -95,8 +101,45 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Read-ServerUrl {
+    while ($true) {
+        $value = (Read-Host 'DeviceHub server URL (the address you open the dashboard with, e.g. https://pi5.example.ts.net)').Trim().TrimEnd('/')
+        if ($value -match '^https?://[^\s/]+') { return $value }
+        Write-Warning 'Enter the full address starting with https://'
+    }
+}
+
+function Test-Server([string]$Url) {
+    # /health needs no login and tells us the URL points at DeviceHub.
+    try {
+        $reply = Invoke-RestMethod -Uri "$Url/health" -TimeoutSec 10 -UseBasicParsing
+        return $reply.status -eq 'ok'
+    } catch {
+        Write-Warning "Cannot reach $Url ($($_.Exception.Message)). Is Tailscale connected on this computer?"
+        return $false
+    }
+}
+
+function Get-TokenDevice([string]$Url, [string]$Token) {
+    # Returns the device the token belongs to, or $null when the server refuses it.
+    try {
+        # Invoke-RestMethod in Windows PowerShell 5.1 reads JSON without a charset
+        # as Latin-1, which garbles Chinese device names: decode as UTF-8 ourselves.
+        $reply = Invoke-WebRequest -Uri "$Url/api/agent/whoami" -TimeoutSec 10 -UseBasicParsing `
+            -Headers @{ Authorization = "Bearer $Token" }
+        return [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+    } catch {
+        $code = $null
+        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        if ($code -eq 401) { Write-Warning 'The server does not accept this token (mistyped, or revoked on the Settings page).' }
+        elseif ($code -eq 403) { Write-Warning 'This token belongs to a device that is disabled on the Settings page.' }
+        else { Write-Warning "Could not check the token ($($_.Exception.Message))." }
+        return $null
+    }
+}
+
 function Read-Token {
-    $secure = Read-Host -Prompt 'Paste the agent token (input is hidden)' -AsSecureString
+    $secure = Read-Host -Prompt 'Paste the agent token from the DeviceHub Settings page (input is hidden)' -AsSecureString
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
     try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim() }
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
@@ -110,8 +153,21 @@ $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script from an elevated PowerShell (Run as administrator).'
 }
+# Windows PowerShell 5.1 may still default to TLS 1.0 for web requests.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
 $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
-if (-not $uv) { throw 'uv was not found on PATH. Install it from https://docs.astral.sh/uv/.' }
+if (-not $uv) {
+    $winget = (Get-Command winget -ErrorAction SilentlyContinue).Source
+    if (-not $winget) { throw 'uv was not found on PATH. Install it from https://docs.astral.sh/uv/ and run this again.' }
+    $answer = Read-Host 'uv (the Python tool the agent is installed with) is missing. Install it with winget now? [Y/n]'
+    if ($answer -and $answer -notmatch '^[Yy]') { throw 'uv is required. Install it from https://docs.astral.sh/uv/ and run this again.' }
+    Invoke-Native $winget @('install', '--id', 'astral-sh.uv', '--exact', '--accept-source-agreements', '--accept-package-agreements')
+    # winget updates PATH for new shells only; pick uv up from the usual places.
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
+    if (-not $uv) { throw 'uv was installed but is not on PATH yet. Open a new window and run this again.' }
+}
 
 # ------------------------------------------------------------------
 # Settings (resolved before touching anything, so a mistake aborts early)
@@ -134,13 +190,28 @@ if ($FromEnvFile) {
 if ($ServerUrl) { $url = $ServerUrl }
 if ($PSBoundParameters.ContainsKey('IntervalSeconds') -or -not $interval) { $interval = $IntervalSeconds }
 
-if (-not $url) { throw 'No server URL. Pass -ServerUrl https://kevin-pi.<tailnet>.ts.net (or -FromEnvFile).' }
+if (-not $url) { $url = Read-ServerUrl }
 $url = $url.TrimEnd('/')
+while (-not (Test-Server $url)) {
+    $url = Read-ServerUrl
+}
 if ($url -notmatch '^https://') {
     Write-Warning "Server URL is not HTTPS ($url). That is only expected for local testing."
 }
-if ($ResetToken -or -not $token) { $token = Read-Token }
-if (-not $token) { throw 'No token given.' }
+
+# Check the token with the server before changing anything on this computer.
+if ($ResetToken) { $token = $null }
+$device = $null
+for ($attempt = 1; -not $device; $attempt++) {
+    if (-not $token) { $token = Read-Token }
+    if (-not $token) { throw 'No token given.' }
+    $device = Get-TokenDevice $url $token
+    if (-not $device) {
+        $token = $null
+        if ($attempt -ge 3) { throw 'Giving up after 3 tokens. Issue a new one on the DeviceHub Settings page.' }
+    }
+}
+Write-Host "Token belongs to: $($device.device_name)" -ForegroundColor Green
 
 # ------------------------------------------------------------------
 # Stop a running agent so its files can be replaced

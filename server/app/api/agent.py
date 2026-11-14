@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.core.auth import AgentIdentity, require_agent
 from app.core.timeutil import utcnow
+from app.models import Device
 from devicehub_shared import (
     PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -36,3 +37,19 @@ def heartbeat(
             state.store.flush(state.session_factory)
     # `tasks` stays empty until the pull-model task queue exists (plan 8.4).
     return HeartbeatResponse(server_time=now, protocol_version=PROTOCOL_VERSION)
+
+
+@router.get("/whoami")
+def whoami(
+    request: Request, agent: Annotated[AgentIdentity, Depends(require_agent)]
+) -> dict[str, object]:
+    """Which device a token belongs to. The installer calls this to check the
+    server URL and token before installing anything; it records no heartbeat."""
+    with request.app.state.session_factory() as session:
+        device = session.get(Device, agent.device_id)
+        return {
+            "device_id": device.id,
+            "device_name": device.name,
+            "device_type": device.device_type,
+            "protocol_version": PROTOCOL_VERSION,
+        }

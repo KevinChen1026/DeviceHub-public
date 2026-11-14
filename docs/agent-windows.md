@@ -35,23 +35,22 @@
    git clone https://github.com/KevinChen1026/DeviceHub.git
    ```
 
-3. **在 Pi 上註冊設備並發行 Token**（每台設備各一組）
+3. **在 DeviceHub 的「設定」頁新增設備並發行 Token**（每台設備各一組）
 
-   ```bash
-   cd ~/devicehub && .venv/bin/devicehub-admin add-device <設備名稱> --type desktop
-   ```
+   新增設備時選好網路位置（家中／外地）和位址，存檔後按「發行 Agent Token」。頁面會顯示伺服器網址和 Token，Token 只顯示一次。
 
-   ```bash
-   cd ~/devicehub && .venv/bin/devicehub-admin issue-token <設備名稱>
-   ```
-
-   Token 只會顯示一次，先複製起來。
+   沒有網頁可用時，也可以在 Pi 上用 `devicehub-admin add-device` 和 `devicehub-admin issue-token`。
 
 ## 安裝
 
-以**系統管理員身分**開啟 PowerShell（開始 → 搜尋 PowerShell → 以系統管理員身分執行），切換到 repo 目錄。
+在 repo 資料夾中**雙擊 `deploy\windows\install-agent.cmd`**，同意以系統管理員執行。安裝程式會依序詢問：
 
-第一次安裝，指定 Pi 的網址，腳本會要求貼上 Token（輸入不會顯示）：
+1. **server URL**：貼上「設定」頁顯示的網址（就是你開 Dashboard 的網址）。安裝程式會先確認連得到 DeviceHub；連不到時會提醒檢查 Tailscale，並請你重新輸入。
+2. **agent token**：貼上 Token（輸入不會顯示）。安裝程式會向伺服器確認 Token 有效，並顯示它屬於哪台設備；打錯或已撤銷時會請你重貼，最多三次。
+
+兩者都確認過才會開始安裝，所以填錯不會留下裝到一半的東西。電腦上沒有 `uv` 時，安裝程式會詢問是否用 winget 安裝。
+
+也可以在系統管理員 PowerShell 直接執行，並用參數帶入網址：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1 -ServerUrl https://kevin-pi.<tailnet>.ts.net
@@ -69,13 +68,13 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1 -Fro
 
 ## 更新
 
-`git pull` 之後，以系統管理員身分重新執行安裝腳本（不需要任何參數）。設定和 Token 會保留。
+`git pull` 之後，再雙擊一次 `install-agent.cmd`（或以系統管理員身分執行安裝腳本，不需要參數）。設定和 Token 會保留，安裝前一樣會先確認 Token 仍然有效。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-agent.ps1
 ```
 
-要更換 Token：加上 `-ResetToken`。
+要更換 Token：在「設定」頁發行新的，執行安裝腳本並加上 `-ResetToken`，確認新 Token 在回報後，再撤銷舊的。
 
 ## 移除
 

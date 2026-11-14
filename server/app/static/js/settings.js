@@ -311,8 +311,8 @@ function fillIssuePicker() {
 function showToken(token, deviceName) {
   document.getElementById("reveal-title").textContent = `${deviceName} 的 Agent Token`;
   document.getElementById("reveal-token").textContent = token;
-  document.getElementById("reveal-command").textContent =
-    String.raw`.\deploy\windows\install-agent.ps1 -ServerUrl ` + window.location.origin;
+  // The address this page was opened with is the one the agent should use.
+  document.getElementById("reveal-url").textContent = window.location.origin;
   reveal.hidden = false;
   reveal.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -349,19 +349,23 @@ document.getElementById("issue-token").addEventListener("click", () => {
 });
 nextStepIssue.addEventListener("click", () => issueToken(nextStepIssue.dataset.deviceId));
 
-document.getElementById("reveal-copy").addEventListener("click", async (event) => {
-  const button = event.currentTarget;
-  try {
-    await navigator.clipboard.writeText(document.getElementById("reveal-token").textContent);
-    button.textContent = "已複製";
-  } catch {
-    window.getSelection().selectAllChildren(document.getElementById("reveal-token"));
-    button.textContent = "請手動複製";
-  }
-  setTimeout(() => {
-    button.textContent = "複製 Token";
-  }, 2000);
-});
+for (const button of reveal.querySelectorAll("[data-copy]")) {
+  const label = button.textContent;
+  button.addEventListener("click", async () => {
+    const source = document.getElementById(button.dataset.copy);
+    try {
+      await navigator.clipboard.writeText(source.textContent);
+      button.textContent = "已複製";
+    } catch {
+      // No clipboard access (plain http): select the text so it can be copied by hand.
+      window.getSelection().selectAllChildren(source);
+      button.textContent = "請手動複製";
+    }
+    setTimeout(() => {
+      button.textContent = label;
+    }, 2000);
+  });
+}
 
 document.getElementById("reveal-close").addEventListener("click", () => {
   // The token is gone from the page once closed; only its hash is on the server.

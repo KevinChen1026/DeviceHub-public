@@ -113,3 +113,15 @@ def test_out_of_range_metrics_are_rejected(client, admin):
     body = heartbeat_body(metrics={"cpu_percent": 250, "ram_used_bytes": 1, "ram_total_bytes": 2})
 
     assert client.post(URL, json=body, headers=bearer(token)).status_code == 422
+
+
+def test_whoami_names_the_device_without_recording_a_heartbeat(client, admin):
+    device_id = admin.add_device("LAPTOP", "laptop")
+    token = admin.issue_token(device_id)
+    body = client.get("/api/agent/whoami", headers=bearer(token)).json()
+    assert (body["device_id"], body["device_name"]) == (device_id, "LAPTOP")
+    assert devices_by_name(client)["LAPTOP"]["last_seen_at"] is None
+
+
+def test_whoami_rejects_a_bad_token(client):
+    assert client.get("/api/agent/whoami", headers=bearer("dh_nope")).status_code == 401
