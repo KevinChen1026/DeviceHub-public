@@ -688,6 +688,13 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 .button.is-danger { color: #e7a39b; }
 .button.is-danger:hover { border-color: #7a4a45; }
 .row-actions .button + .button { margin-left: 6px; }
+
+/* A card that is closed until asked for (操作紀錄). */
+.collapsible > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; cursor: pointer; list-style: none; }
+.collapsible > summary::-webkit-details-marker { display: none; }
+.collapsible > summary::before { content: "▸"; color: var(--text-faint); }
+.collapsible[open] > summary::before { content: "▾"; }
+.collapsible[open] > summary { margin-bottom: 8px; }
 /* The detail column of the audit trail can be long. */
 .audit-table td:nth-child(5) { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
 

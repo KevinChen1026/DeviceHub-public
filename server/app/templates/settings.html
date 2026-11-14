@@ -177,13 +177,12 @@
   <p class="section-note" id="no-tokens" hidden>還沒有 Token。</p>
 </section>
 
-<section class="card" aria-labelledby="audit-title">
-  <div class="section-head">
-    <div>
-      <h2 id="audit-title">操作紀錄</h2>
-      <p class="section-note">誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token。只記名稱與時間，不記 Token 內容；保留 2 年。</p>
-    </div>
-  </div>
+<details class="card collapsible" id="audit-card">
+  <summary>
+    <h2 id="audit-title">操作紀錄</h2>
+    <span class="section-note">誰新增、修改、刪除了設備，誰發行、撤銷、移除了 Token。預設收起。</span>
+  </summary>
+  <p class="section-note">只記名稱與時間，不記欄位值與 Token 內容；保留 2 年。</p>
   <div class="table-wrap">
     <table class="settings-table audit-table">
       <thead>
@@ -199,7 +198,7 @@
     </table>
   </div>
   <p class="section-note" id="no-audit" hidden>還沒有紀錄。</p>
-</section>
+</details>
 {% endblock %}
 
 {% block scripts %}
