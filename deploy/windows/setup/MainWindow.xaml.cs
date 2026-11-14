@@ -74,7 +74,7 @@ namespace DeviceHubSetup
             saved = new AgentSettings { Url = url, Token = token };
             device.SecondsSinceSeen = 12;
             ShowUpdate(); await Shot("update");
-            ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+            ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
             await Shot("token-expired");
             ShowUninstall(); await Shot("uninstall");
         }
@@ -347,7 +347,7 @@ namespace DeviceHubSetup
             }
             else
             {
-                ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+                ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
             }
         }
 
