@@ -1,15 +1,26 @@
-from typing import Annotated
+from dataclasses import asdict
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 
 from app.core.auth import require_user
+from app.core.history import latest_disks, metric_series
 from app.core.monitor import probe_host
 from app.core.state import LiveDevice
 from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
 from app.models import Device, StatusHistory
-from app.schemas.device import DeviceListOut, DeviceOut, StatusChangeOut, StatusHistoryOut
+from app.schemas.device import (
+    DeviceListOut,
+    DeviceOut,
+    DiskOut,
+    DisksOut,
+    MetricPointOut,
+    MetricSeriesOut,
+    StatusChangeOut,
+    StatusHistoryOut,
+)
 from devicehub_shared import PROTOCOL_VERSION
 
 router = APIRouter(prefix="/api", tags=["devices"])
@@ -75,4 +86,56 @@ def status_history(
     return StatusHistoryOut(
         device_id=device_id,
         changes=[StatusChangeOut.model_validate(row, from_attributes=True) for row in rows],
+    )
+
+
+def _require_device(session, device_id: int) -> Device:
+    device = session.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    return device
+
+
+@router.get("/devices/{device_id}/metrics", response_model=MetricSeriesOut)
+def metrics_history(
+    device_id: int,
+    request: Request,
+    _user: Annotated[str, Depends(require_user)],
+    metric: Literal["cpu", "ram", "net_rx", "net_tx"] = "cpu",
+    range: Literal["1h", "24h", "7d"] = "24h",  # noqa: A002 - public query name
+) -> MetricSeriesOut:
+    """One metric over time, in fixed buckets; empty buckets are null, not zero."""
+    with request.app.state.session_factory() as session:
+        _require_device(session, device_id)
+        series = metric_series(session, device_id, metric, range, utcnow())
+    return MetricSeriesOut(
+        device_id=device_id,
+        metric=metric,
+        unit=series.unit,
+        range=range,
+        bucket_s=series.bucket_s,
+        start=series.start,
+        end=series.end,
+        points=[MetricPointOut(**asdict(point)) for point in series.points],
+    )
+
+
+@router.get("/devices/{device_id}/disks", response_model=DisksOut)
+def disks(
+    device_id: int, request: Request, _user: Annotated[str, Depends(require_user)]
+) -> DisksOut:
+    """Latest disk usage the agent reported."""
+    state = request.app.state
+    with state.session_factory() as session:
+        _require_device(session, device_id)
+        live = state.store.get(device_id)
+        if live is not None and live.disks is not None:
+            at, reported = live.disks_at, [d.model_dump() for d in live.disks]
+        else:
+            stored = latest_disks(session, device_id)
+            at, reported = stored if stored else (None, None)
+    return DisksOut(
+        device_id=device_id,
+        collected_at=at,
+        disks=None if reported is None else [DiskOut(**d) for d in reported],
     )

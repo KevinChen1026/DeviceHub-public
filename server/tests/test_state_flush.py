@@ -57,5 +57,5 @@ def test_last_seen_survives_a_restart(tmp_path):
     assert device["last_seen_at"] is not None
     assert device["agent_version"] == "0.1.0"
     assert device["status"] == "online"
-    # Metrics are memory-only for now, so they are gone until the next heartbeat.
+    # Live metrics come from heartbeats only; history is in the metrics table.
     assert device["cpu_percent"] is None

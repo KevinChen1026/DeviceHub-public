@@ -12,7 +12,8 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from devicehub_agent import __version__, collector
+from devicehub_agent import __version__
+from devicehub_agent.collector import Collector
 from devicehub_agent.config import AgentSettings, load_settings, resolve_env_file
 from devicehub_agent.reporter import Reporter, ReportError, next_delay
 
@@ -25,6 +26,7 @@ LOG_BACKUP_COUNT = 5
 
 def run(settings: AgentSettings) -> None:
     reporter = Reporter(settings.server_url, settings.token, settings.request_timeout_s)
+    collector = Collector(settings.disk_interval_s)
     collector.prime()
     failures = 0
     log.info(

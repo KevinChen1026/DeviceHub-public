@@ -15,7 +15,9 @@ def prod_client(tmp_path):
         yield test_client
 
 
-@pytest.mark.parametrize("path", ["/", "/api/devices"])
+@pytest.mark.parametrize(
+    "path", ["/", "/api/devices", "/api/devices/1/metrics", "/api/devices/1/disks"]
+)
 def test_request_without_identity_is_rejected(prod_client, path):
     assert prod_client.get(path).status_code == 401
 

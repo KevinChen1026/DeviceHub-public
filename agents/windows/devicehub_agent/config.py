@@ -32,6 +32,8 @@ class AgentSettings(BaseSettings):
     server_url: str = "http://127.0.0.1:8000"
     token: str = ""
     interval_s: float = Field(default=15, ge=5)
+    # Disk usage changes slowly, so it rides along only every few minutes.
+    disk_interval_s: float = Field(default=300, ge=15)
     # Upper bound for the retry delay while the server is unreachable.
     max_backoff_s: float = Field(default=300, ge=5)
     request_timeout_s: float = Field(default=10, gt=0)

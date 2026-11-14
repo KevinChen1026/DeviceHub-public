@@ -4,6 +4,9 @@ A heartbeat arrives every ~15 seconds per device. Writing each one to SQLite
 would mean a microSD write per heartbeat, so heartbeats only update this store
 and `flush()` persists every dirty device in a single transaction.
 
+Metrics are averaged the same way: heartbeats collect samples in a window per
+device, and `flush()` writes one `metrics` row per window (plan 4.2, 9.5).
+
 The store also owns the overall status (plan 5.3). It is re-evaluated when a
 heartbeat arrives and on every monitor tick; each change is queued as a
 transition, which the caller flushes right away.
@@ -12,15 +15,16 @@ transition, which the caller flushes right away.
 import logging
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from statistics import fmean
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core import status as st
-from app.models import ApiToken, Device, DeviceStatus, StatusHistory
-from devicehub_shared import Heartbeat, Metrics
+from app.models import ApiToken, Device, DeviceStatus, Metric, StatusHistory
+from devicehub_shared import DiskUsage, Heartbeat, Metrics
 
 log = logging.getLogger(__name__)
 
@@ -33,8 +37,11 @@ class LiveDevice:
     hostname: str | None = None
     os_name: str | None = None
     os_version: str | None = None
-    # Not persisted yet: the metrics table arrives with history (Phase 1/2).
+    # Latest heartbeat's metrics. History is in the metrics table.
     metrics: Metrics | None = None
+    # Latest disk report; agents send one every few minutes.
+    disks: list[DiskUsage] | None = None
+    disks_at: datetime | None = None
 
     expects_agent: bool = True
     probe_enabled: bool = False
@@ -50,6 +57,39 @@ class LiveDevice:
     last_failure_at: datetime | None = None
 
     dirty: bool = False
+
+
+@dataclass
+class MetricWindow:
+    """Heartbeat metrics received since the last flush, for one device."""
+
+    last_at: datetime
+    samples: list[Metrics] = field(default_factory=list)
+    disks: list[DiskUsage] | None = None
+
+    def merge_older(self, older: "MetricWindow") -> None:
+        """Put back a window whose flush failed in front of this newer one."""
+        self.samples[:0] = older.samples
+        if self.disks is None:
+            self.disks = older.disks
+
+    def to_row(self, device_id: int) -> Metric:
+        samples = self.samples
+        rx = [m.net_rx_bps for m in samples if m.net_rx_bps is not None]
+        tx = [m.net_tx_bps for m in samples if m.net_tx_bps is not None]
+        return Metric(
+            device_id=device_id,
+            collected_at=self.last_at,
+            sample_count=len(samples),
+            cpu_percent=fmean(m.cpu_percent for m in samples),
+            ram_used_bytes=round(fmean(m.ram_used_bytes for m in samples)),
+            ram_total_bytes=samples[-1].ram_total_bytes,
+            net_rx_bps=fmean(rx) if rx else None,
+            net_tx_bps=fmean(tx) if tx else None,
+            extra=(
+                {"disks": [d.model_dump() for d in self.disks]} if self.disks is not None else None
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -77,6 +117,7 @@ class StateStore:
         self._devices: dict[int, LiveDevice] = {}
         self._token_last_used: dict[int, datetime] = {}
         self._transitions: list[Transition] = []
+        self._windows: dict[int, MetricWindow] = {}
 
     def load(self, session_factory: sessionmaker[Session]) -> None:
         """Restore the last persisted state after a restart."""
@@ -120,6 +161,14 @@ class StateStore:
             live.os_name = heartbeat.os_name
             live.os_version = heartbeat.os_version
             live.metrics = heartbeat.metrics
+            if heartbeat.metrics is not None:
+                window = self._windows.setdefault(device_id, MetricWindow(received_at))
+                window.last_at = received_at
+                window.samples.append(heartbeat.metrics)
+                if heartbeat.metrics.disks is not None:
+                    window.disks = heartbeat.metrics.disks
+                    live.disks = heartbeat.metrics.disks
+                    live.disks_at = received_at
             live.agent_status = st.AGENT_OK
             live.dirty = True
             self._token_last_used[token_id] = received_at
@@ -190,19 +239,21 @@ class StateStore:
             pending = {i: replace(d) for i, d in self._devices.items() if d.dirty}
             tokens = dict(self._token_last_used)
             transitions = list(self._transitions)
+            windows = self._windows
+            self._windows = {}
             for device in self._devices.values():
                 device.dirty = False
             self._token_last_used.clear()
             self._transitions.clear()
 
-        if not pending and not tokens and not transitions:
+        if not pending and not tokens and not transitions and not windows:
             return 0
 
         try:
             with session_factory.begin() as session:
                 known = {
                     i: session.get(Device, i)
-                    for i in {*pending, *(t.device_id for t in transitions)}
+                    for i in {*pending, *windows, *(t.device_id for t in transitions)}
                 }
                 for device_id, live in pending.items():
                     device = known[device_id]
@@ -239,6 +290,9 @@ class StateStore:
                             changed_at=transition.changed_at,
                         )
                     )
+                for device_id, window in windows.items():
+                    if known[device_id] is not None:
+                        session.add(window.to_row(device_id))
                 for token_id, used_at in tokens.items():
                     token = session.get(ApiToken, token_id)
                     if token is not None:
@@ -252,6 +306,12 @@ class StateStore:
                 for token_id, used_at in tokens.items():
                     self._token_last_used.setdefault(token_id, used_at)
                 self._transitions[:0] = transitions
+                for device_id, window in windows.items():
+                    newer = self._windows.get(device_id)
+                    if newer is None:
+                        self._windows[device_id] = window
+                    else:
+                        newer.merge_older(window)
             log.exception("failed to flush device state to the database")
             raise
         return len(pending)

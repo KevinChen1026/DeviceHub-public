@@ -20,7 +20,12 @@ Windows Agent 可安裝為開機時以 SYSTEM 啟動（不需登入），見 [do
 
 伺服器每 15 秒對有設定探測埠的設備做一次 TCP 連線檢查，和 Agent 心跳一起判斷綜合狀態（在線／部分異常／離線／未知，規劃書 5.3）。連續 3 次探測失敗才算連不上；每次狀態轉換都寫入 `status_history`，可從 `GET /api/devices/{id}/status-history` 讀取。
 
-尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、歷史資料、備份。
+Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一列；這段時間沒有心跳就不寫，查詢時是空白而不是 0。磁碟用量每 5 分鐘回報一次。
+
+- `GET /api/devices/{id}/metrics?metric=cpu|ram|net_rx|net_tx&range=1h|24h|7d`：分段的平均、最小、最大值，沒有資料的區段為 `null`。
+- `GET /api/devices/{id}/disks`：最新的磁碟用量。
+
+尚未包含：休眠判斷（需要 Agent 的休眠通知）、WOL、指標彙整與清理（目前原始資料不刪除）、Dashboard 圖表、備份。
 
 ## 專案結構
 

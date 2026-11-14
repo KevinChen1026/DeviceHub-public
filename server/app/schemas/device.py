@@ -43,3 +43,36 @@ class StatusChangeOut(BaseModel):
 class StatusHistoryOut(BaseModel):
     device_id: int
     changes: list[StatusChangeOut]
+
+
+class MetricPointOut(BaseModel):
+    # Start of the bucket. avg/min/max are null when the bucket has no data.
+    t: datetime
+    avg: float | None
+    min: float | None
+    max: float | None
+
+
+class MetricSeriesOut(BaseModel):
+    device_id: int
+    metric: str
+    # percent / bytes_per_second
+    unit: str
+    range: str
+    bucket_s: int
+    start: datetime
+    end: datetime
+    points: list[MetricPointOut]
+
+
+class DiskOut(BaseModel):
+    mount: str
+    used_bytes: int
+    total_bytes: int
+
+
+class DisksOut(BaseModel):
+    device_id: int
+    # When the disks were reported; null with `disks` when never reported.
+    collected_at: datetime | None
+    disks: list[DiskOut] | None

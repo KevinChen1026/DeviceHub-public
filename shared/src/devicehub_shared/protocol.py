@@ -20,10 +20,23 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+class DiskUsage(_Model):
+    mount: str = Field(max_length=255)
+    used_bytes: int = Field(ge=0)
+    total_bytes: int = Field(gt=0)
+
+
 class Metrics(_Model):
     cpu_percent: float = Field(ge=0, le=100)
     ram_used_bytes: int = Field(ge=0)
     ram_total_bytes: int = Field(gt=0)
+    # Optional so agents that predate them stay valid (no protocol bump needed).
+    # None on the first heartbeat: a rate needs two counter readings.
+    net_rx_bps: float | None = Field(default=None, ge=0)
+    net_tx_bps: float | None = Field(default=None, ge=0)
+    # Sent every few minutes, not with every heartbeat (plan 4.2). None means
+    # "not in this heartbeat"; an empty list means the device has no disks.
+    disks: list[DiskUsage] | None = Field(default=None, max_length=32)
 
 
 class Heartbeat(_Model):
