@@ -14,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import select
 
 from app.config import Settings
+from app.core.addresses import is_tailscale_address
 from app.core.auth import TOKEN_PREFIX_LENGTH, generate_token, hash_token
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
@@ -59,14 +60,22 @@ def set_device(session, args) -> int:
 def _apply_probe_options(device: Device, args) -> None:
     # An empty address or port 0 clears the value, which turns the probe off.
     if args.address is not None:
-        device.tailscale_address = args.address or None
+        # The given address becomes the one probed: probe_host() prefers the
+        # Tailscale address, so setting one clears the other.
+        address = args.address or None
+        tailnet = address is not None and is_tailscale_address(address)
+        device.tailscale_address = address if tailnet else None
+        device.lan_ip = None if tailnet else address
     if args.probe_port is not None:
         device.probe_port = args.probe_port or None
 
 
 def _probe_summary(device: Device) -> str:
     host = probe_host(device)
-    return f"probe {host}:{device.probe_port}" if host else "no reachability probe"
+    if not host:
+        return "no reachability probe"
+    kind = "Tailscale" if host == device.tailscale_address else "LAN"
+    return f"probe {host}:{device.probe_port} ({kind})"
 
 
 def _port(value: str) -> int:
@@ -79,7 +88,10 @@ def _port(value: str) -> int:
 def _add_probe_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--address",
-        help="MagicDNS name or IP the server probes for reachability (empty to clear)",
+        help=(
+            "address the server probes for reachability: a Tailscale IP / MagicDNS name "
+            "or a LAN IP, stored as such (empty to clear)"
+        ),
     )
     parser.add_argument(
         "--probe-port",
