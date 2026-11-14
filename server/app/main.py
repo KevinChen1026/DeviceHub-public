@@ -112,10 +112,14 @@ async def _lifespan(app: FastAPI):
             loop.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
         await app.state.wake.shutdown()
-        # Work in a worker thread is not cancelled with its loop: let it finish
-        # before the engine goes, or it can reopen a connection to the database.
-        await asyncio.to_thread(app.state.backups.wait)
+        # Work the loops handed to worker threads (asyncio.to_thread) is not
+        # cancelled with them. Let all of it finish before the engine goes:
+        # a connection returned to, or opened from, a disposed engine stays open
+        # until garbage collection and keeps the database file in use, which
+        # makes `devicehub-admin restore` fail right after a stop on Windows.
         await asyncio.to_thread(app.state.selfmon.stop)
+        await asyncio.to_thread(app.state.backups.wait)
+        await asyncio.get_running_loop().shutdown_default_executor()
         # Persist whatever arrived since the last tick before shutting down.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)

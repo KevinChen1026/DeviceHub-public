@@ -2,6 +2,29 @@
 
 整個專案共用一個版本號（`VERSION`），伺服器、Agent 與安裝程式一起跳號。發版步驟見 README 的「發版」。
 
+## 0.5.0 — 2026-11-15
+
+每日資料庫備份與 Pi 本機監控，Phase 1（MVP）完成。
+
+### Dashboard
+
+- 設定頁新增「備份」卡片：最近一次備份的時間、大小、結果與 NAS 複本狀態，本機保留的備份檔，以及「立即備份」。超過 26 小時沒有成功的備份，或最近一次失敗時，以警示色標示。
+- 設定頁編輯設備時可以勾選「這台是 DeviceHub 伺服器」，全系統只能勾一台。這台不需要也不能發行 Agent Token。
+- Pi 出現在總覽與設備頁，數值由伺服器自己採集；設備頁新增「CPU 溫度」與「系統碟寫入」圖表，寫入圖表下方列出這段時間的總寫入量（用來實測 microSD 寫入量，規劃書 4.4）。
+
+### 伺服器
+
+- 每天 `DEVICEHUB_BACKUP_TIME`（預設 03:30）以 SQLite 線上備份產生快照，通過完整性檢查才保留，本機留最近 `DEVICEHUB_BACKUP_KEEP`（預設 7）份；當時伺服器沒在跑的話，啟動後補做。
+- 設定 `DEVICEHUB_BACKUP_COPY_DIR` 後，每份備份再複製一份到掛載的 NAS 共用資料夾；目錄不是掛載點時不寫入，避免備份寫回 microSD。掛載方式見 docs/deployment.md。
+- `devicehub-admin restore <備份檔>`：伺服器執行中時拒絕（伺服器執行時持有資料庫鎖），目前的資料庫改名保留後換上備份。
+- 新資料表 `backups`（9.11）；`devices.is_server`；`metrics` 新增 `cpu_temp_c`、`disk_write_bps`，納入 5 分鐘與每日彙整。
+- 伺服器每 `DEVICEHUB_SELF_INTERVAL_S`（預設 15）秒採集自己這台的 CPU、RAM、網速、磁碟、CPU 溫度與系統碟寫入速率。
+- 新設定：`DEVICEHUB_BACKUP_DIR`、`DEVICEHUB_BACKUP_TIME`、`DEVICEHUB_BACKUP_KEEP`、`DEVICEHUB_BACKUP_COPY_DIR`、`DEVICEHUB_BACKUP_HISTORY_RETENTION_DAYS`、`DEVICEHUB_SELF_INTERVAL_S`。
+
+### Windows Agent
+
+- 採集程式移到共用套件，伺服器也用同一份；Agent 的行為沒有變，協定版本不變，舊版 Agent 不需要重新安裝。
+
 ## 0.4.1 — 2026-11-14
 
 設定頁可以刪除設備、移除 Token，並留下操作紀錄。
