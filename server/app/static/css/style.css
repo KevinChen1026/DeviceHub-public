@@ -475,6 +475,30 @@ tbody tr { border-top: 1px solid var(--line-soft); }
   background: var(--chart-shade);
 }
 
+/* ---------- Overview ---------- */
+
+.card-head h2 a { color: var(--text); }
+.card-head h2 a:hover { color: #fff; }
+
+.spark { display: flex; flex-direction: column; gap: 6px; }
+.spark-label { color: var(--text-faint); font-size: 11px; }
+.spark-empty {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  border-bottom: 1px dashed var(--line-strong);
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.trend-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+#trend-devices button { font-family: var(--font-ui); }
+
+.trend-now { display: flex; flex-wrap: wrap; gap: 8px 32px; }
+.trend-value { display: flex; align-items: baseline; gap: 8px; font-size: 18px; }
+.trend-value .faint { font-size: 12px; }
+.trend-value .stat-label { align-self: center; }
+
 /* ---------- Device detail ---------- */
 
 .crumb { display: flex; gap: 6px; color: var(--text-faint); font-size: 13px; }
