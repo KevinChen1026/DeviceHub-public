@@ -20,6 +20,7 @@
 | 1.5  | 2026-11-14 | 依 0.3.0 的實作勾選第 14 節已完成項目；未全部完成的項目拆成已完成與待辦兩行；更新第 20 節的下一步 |
 | 1.6  | 2026-11-14 | 0.4.0：Web 喚醒與 `tasks` 完成；6.1 補充「已在線」的判斷方式與廣播位址預設值 |
 | 1.7  | 2026-11-14 | 0.4.1：設定頁可刪除設備、移除 Token；新增 `audit_log`（9.10）；記下「Agent 偵測 Token 被拒絕時提示使用者」待辦 |
+| 1.8  | 2026-11-14 | 規劃 0.5.0：Pi 本機監控的做法（10.2，`devices.is_server` 全系統最多一台、CPU 溫度與儲存寫入量）、每日備份與 NAS 複本（11.5、新增 9.11 `backups`）；重要服務狀態延到 Phase 6；6.4 記下日後可能少用或停用 `power_bot` |
 
 ------------------------------------------------------------------------
 
@@ -623,6 +624,18 @@ Discord 不需要呈現完整歷史圖表，也不應成為唯一的管理入口
 3.  確認穩定後移除舊版直接操作的程式碼；`power_bot/` 併入專案的 `discord_bot/`。
 4.  `powerctl.ps1` 不需修改，移至 `deploy/windows/` 統一管理。
 
+### 日後可能少用或停用 power_bot（2026-11-14 記錄，尚未決定）
+
+使用者考慮以 DeviceHub 為主要入口，日後停用或少用 `power_bot`。這是可行的，影響如下：
+
+-   **喚醒：** 0.4.0 起已可從 Web 執行，不需要 `power_bot`。
+-   **睡眠、關機、取消關機、強制關機：** 目前只有 `power_bot` 做得到。停用前要先完成 Phase 3 的 `power_adapter` 與 Web 電源按鈕。
+-   **備援：** `power_bot` 也跑在 Pi 上，Pi 故障時它同樣無法使用，因此停用它不會降低備援能力。
+-   **手機操作：** 改用 Dashboard 後，手機要經 Tailscale 開網頁，Phase 5 的響應式手機介面會變得更重要。
+-   **若決定不再使用 Discord：** Phase 3 只做後端電源控制與 Web 按鈕，略過 Bot 改寫；Phase 4 的異常通知改用其他管道（例如 Email 或推播服務），Discord 通知變成選用。
+
+在 Phase 3 開始前決定。
+
 ------------------------------------------------------------------------
 
 # 7. 進階功能規劃
@@ -876,6 +889,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | power_control     | 電源控制方式：none / ssh |
 | ssh_user          | SSH 使用者名稱（`power_control = ssh` 時使用；金鑰路徑放在設定檔，不存資料庫） |
 | enabled           | 是否納入監控 |
+| is_server         | 是否為執行 DeviceHub 的主機本身（0.5.0）。全系統最多一台；這台由伺服器程序內部採集，不需要 Agent 與 Token（見 10.2） |
 | created_at        | 建立時間 |
 | updated_at        | 更新時間 |
 
@@ -945,7 +959,9 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | ram_total_bytes | RAM 總量 |
 | net_rx_bps      | 網路接收速率 |
 | net_tx_bps      | 網路傳送速率 |
-| extra           | JSON：依設備而異的指標（各磁碟容量、GPU、溫度等） |
+| cpu_temp_c      | CPU 溫度（選填，0.5.0；目前只有 Pi 回報） |
+| disk_write_bps  | 系統碟寫入速率（選填，0.5.0；目前只有 Pi 回報，用於實測 4.4 的 microSD 寫入量） |
+| extra           | JSON：依設備而異的指標（各磁碟容量、GPU 等） |
 
 建立 `(device_id, collected_at)` 索引。
 
@@ -963,6 +979,8 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | min_value    | 最小值 |
 | max_value    | 最大值 |
 | sample_count | 樣本數 |
+
+彙整的指標：`cpu`、`ram`、`net_rx`、`net_tx`；0.5.0 加入 `cpu_temp`、`disk_write`。
 
 ## 9.7 tasks
 
@@ -1044,7 +1062,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 | id          | 紀錄 ID |
 | occurred_at | 發生時間 |
 | actor       | 操作者：Tailscale 登入名稱，或 `cli`（`devicehub-admin`） |
-| action      | device_added / device_updated / device_deleted / token_issued / token_revoked / token_removed |
+| action      | device_added / device_updated / device_deleted / token_issued / token_revoked / token_removed / backup_requested（0.5.0） |
 | subject     | 對象的名稱（設備名稱；沒有設備的 Token 用 Token 名稱） |
 | detail      | 補充：新增的類型與位置、修改了哪些欄位名稱、Token 前綴與移除原因 |
 
@@ -1055,6 +1073,27 @@ Agent 與服務（Discord Bot）的身分憑證。
 -   和變更寫在同一個交易裡，變更失敗就不會留下紀錄。
 -   保留 2 年（`DEVICEHUB_AUDIT_RETENTION_DAYS`），每天清理一次。
 -   Phase 3 的睡眠、關機操作沿用這張表的做法。
+
+## 9.11 backups
+
+每一次資料庫備份的結果（0.5.0，見 11.5）。設定頁的「備份」卡片讀這張表。
+
+不放進 `tasks`：`tasks.device_id` 必填，且設備刪除時紀錄會一併刪除，而備份不屬於任何一台設備。
+
+| 欄位          | 說明 |
+| ------------- | ---- |
+| id            | 紀錄 ID |
+| started_at    | 開始時間 |
+| finished_at   | 結束時間 |
+| trigger       | scheduled（每日排程，含錯過後補做）/ manual（設定頁「立即備份」） |
+| requested_by  | 手動備份的操作者（Tailscale 登入名稱）；排程為 `scheduler` |
+| status        | succeeded / failed |
+| file_name     | 備份檔名（不含目錄） |
+| size_bytes    | 檔案大小 |
+| copy_status   | 第二份複本：succeeded / failed / skipped（未設定複本目錄） |
+| error_message | 失敗原因（本機備份或複本） |
+
+保留 1 年，每天清理一次。
 
 ------------------------------------------------------------------------
 
@@ -1098,16 +1137,20 @@ Agent 與服務（Discord Bot）的身分憑證。
 
 ## 10.2 Pi Monitor
 
-Pi 5 本身就是中央伺服器，因此不必急著建立另一個獨立 Agent。
+Pi 5 本身就是中央伺服器，因此不另外建立獨立 Agent，由後端程序內部採集。
 
-可以先由後端內部服務讀取：
+0.5.0 的做法：
 
--   CPU 使用率。
--   RAM 使用率。
--   CPU 溫度。
--   儲存空間。
--   網路介面資訊。
--   重要服務狀態。
+-   **哪一台是伺服器：** 在設定頁編輯設備時勾選「這台是 DeviceHub 伺服器」（`devices.is_server`）。**全系統最多一台**：已經有一台勾選時，勾選另一台會被拒絕，要先取消原本那台。伺服器設備不需要也不發行 Agent Token。
+-   **採集方式：** 伺服器程序每 15 秒採集一次，結果交給記憶體狀態，就像收到一次心跳，之後的平均、批次寫入、彙整、保留清理都和其他設備相同（見 4.4）。Windows Agent 的採集程式（psutil）移到共用位置，兩邊用同一份。
+-   **採集項目：**
+    -   CPU、RAM、網路速率、磁碟容量（與 Windows Agent 相同）。
+    -   CPU 溫度：讀 `/sys/class/thermal/`。
+    -   系統碟寫入速率：讀 `/proc/diskstats` 的寫入磁區數換算，用來實測 4.4 估算的 microSD 寫入量，決定是否改用 NVMe。
+    -   讀不到的項目（例如在 Windows 開發機上）為空值，不填 0。
+-   **協定：** `Metrics` 新增選填的 `cpu_temp_c`、`disk_write_bps`。舊版 Agent 不送也照樣有效，因此不升協定版本。
+-   **狀態：** 內部採集正常即視為 Agent 正常；Pi 不必對自己做 TCP 探測。伺服器停止時無法回報自己，這部分交給 5.4 的外部存活監控。
+-   **重要服務狀態**（tailscaled、Discord Bot 等）不在 0.5.0，延到 Phase 6 的「Raspberry Pi systemd 服務監控」。
 
 ## 10.3 NAS Adapter
 
@@ -1169,9 +1212,17 @@ NAS 不需要安裝自製 Agent。
 
 ## 11.5 備份與還原
 
--   每日以 SQLite 線上備份（`sqlite3 ... ".backup"` 或 Python `sqlite3` backup API）產生資料庫快照，不直接複製使用中的檔案。
--   本機保留最近 7 份，並複製一份到 NAS 的受限共用資料夾。
--   備份檔包含設備資訊與操作紀錄，應限制存取權限。
+-   每日以 Python `sqlite3` backup API 產生資料庫快照，不直接複製使用中的檔案（WAL 模式下也安全）。
+-   每份備份的產生順序：先寫成暫存檔，執行 `PRAGMA integrity_check` 通過後才改為正式檔名 `devicehub-YYYYMMDD-HHMM.db`；失敗時刪除暫存檔並記錄原因。
+-   排程：每天在 `DEVICEHUB_BACKUP_TIME`（預設 03:30，`DEVICEHUB_TIMEZONE` 的當地時間）執行；當時伺服器沒有在跑的話，啟動後發現當天還沒有成功的備份就補做。
+-   本機保留最近 `DEVICEHUB_BACKUP_KEEP`（預設 7）份，放在 `DEVICEHUB_BACKUP_DIR`（預設 `server/data/backups/`）。
+-   **第二份複本（0.5.0 一起做）：** 設定 `DEVICEHUB_BACKUP_COPY_DIR` 時，每份備份再複製到該目錄，同樣只保留最近幾份。
+    -   這個目錄是 NAS 受限共用資料夾在 Pi 上的掛載點；掛載方式寫在 `docs/deployment.md`，由使用者在 Pi 上設定。
+    -   目錄不是掛載點時（例如 NAS 沒掛上）視為複本失敗，不寫入，避免備份悄悄寫回 microSD。
+    -   複本失敗不影響本機備份，結果記在 `backups.copy_status`（見 9.11）。
+-   備份檔包含設備資訊、操作紀錄與 Token 雜湊：目錄權限 700、檔案 600。
+-   設定頁新增「備份」卡片：最近一次備份的時間、大小、結果與複本狀態，本機目前保留的備份，以及「立即備份」按鈕（寫入操作紀錄）。超過 26 小時沒有成功的備份，或最近一次失敗時，以警示色標示；Phase 4 事件中心完成後改為發送通知。
+-   還原：`devicehub-admin restore <備份檔>`。伺服器執行中時拒絕執行；先檢查備份檔完整性，把目前的資料庫改名保留，再換上備份；下次啟動時 Alembic 會把較舊的備份升級到最新 schema。步驟寫在 `docs/deployment.md`。
 -   每個 Phase 結束時至少做一次還原測試。
 
 ------------------------------------------------------------------------
@@ -1447,7 +1498,10 @@ Discord：
 -   [ ] 網路可達性檢查加入 Tailscale 節點狀態（目前只有 TCP 探測）。
 -   [x] 建立依狀態矩陣判斷的綜合狀態與狀態轉換紀錄。
 -   [x] 建立 Windows 桌機 Agent 原型，並設定為開機時啟動。
--   [ ] 建立 Pi 本機監控服務。
+-   [ ] 建立 Pi 本機監控服務（0.5.0，見 10.2）：
+    -   [ ] 設定頁可勾選「這台是 DeviceHub 伺服器」（`devices.is_server`，全系統最多一台）。
+    -   [ ] 伺服器程序內採集 CPU、RAM、網速、磁碟、CPU 溫度、系統碟寫入速率，交給記憶體狀態。
+    -   [ ] `metrics` 新增 `cpu_temp_c`、`disk_write_bps`，納入彙整與詳細頁圖表。
 -   [x] 建立 WOL 服務：移植 `power_bot` 的 `send_magic_packet()` 與等待邏輯；Web 觸發、等待上線、記錄成功依據或逾時。`power_bot` 照常運作。
 -   [ ] 在 Pi 上對桌機實測 Web 喚醒（睡眠與 S5 關機各一次），確認預設廣播位址可用。
 -   [x] 建立 Web Dashboard（每 5 秒輪詢），顯示有 Agent 的設備狀態。
@@ -1455,8 +1509,12 @@ Discord：
 -   [ ] Dashboard 顯示 Pi 狀態（等 Pi 本機監控）。
 -   [x] 建立記憶體狀態與每 60 秒批次寫入（見 4.4）。
 -   [x] 建立原始資料保留清理排程。
--   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量。
--   [ ] 建立每日資料庫備份。
+-   [ ] 部署後以 `/proc/diskstats` 實測一週的 microSD 寫入量（0.5.0 的系統碟寫入速率圖表即可讀出）。
+-   [ ] 建立每日資料庫備份（0.5.0，見 11.5）：
+    -   [ ] 每日線上備份、完整性檢查、本機保留 7 份、錯過時補做。
+    -   [ ] 第二份複本複製到已掛載的 NAS 共用資料夾。
+    -   [ ] 設定頁「備份」卡片與「立即備份」。
+    -   [ ] `devicehub-admin restore` 與還原文件；在 Pi 上完成一次還原測試。
 -   [x] 以 systemd 部署 FastAPI（`deploy/systemd/devicehub-api.service`）。
 
 完成標準：
@@ -1495,6 +1553,8 @@ Discord：
 ## Phase 3 --- power_bot 整合與電源操作
 
 目標：將 `power_bot` 的電源控制移入後端，Discord 與 Web 共用同一套邏輯，並完善任務中心。
+
+> 日後可能少用或停用 `power_bot`，屆時本階段只做後端電源控制與 Web 按鈕，見 6.4。
 
 工作項目：
 
@@ -1574,7 +1634,7 @@ Discord：
 
 工作項目：
 
--   [ ] Raspberry Pi systemd 服務監控。
+-   [ ] Raspberry Pi systemd 服務監控（含 tailscaled、Discord Bot；0.5.0 規劃時決定延到此階段）。
 -   [ ] Discord Bot 健康檢查。
 -   [ ] FastAPI 服務健康檢查。
 -   [ ] 服務日誌查詢。
@@ -1727,9 +1787,9 @@ MVP 的目的不是功能多，而是驗證核心架構可行、穩定、安全�
 
 1.  補完 Phase 0 中需要在實機確認的項目，特別是修正 `power_bot` 的 IP 不一致、設定 DHCP 保留、確認 S5 喚醒。
 2.  ~~WOL 服務與 `tasks` 資料模型（0.4.0）~~ 已完成；剩下在 Pi 上對桌機實測。
-3.  Pi 本機監控與每日資料庫備份，完成 MVP（0.5.0）。
+3.  Pi 本機監控與每日資料庫備份（含 NAS 複本），完成 MVP（0.5.0，內容見 10.2、11.5；建議先做備份）。
 4.  Phase 2：Agent 回報開機時間、筆電 Agent 與休眠通知、NAS SNMP。
-5.  Phase 3：`power_bot` 整合，睡眠與關機移入後端。
+5.  Phase 3：睡眠與關機移入後端；是否繼續使用 `power_bot` 在開始前決定（見 6.4）。
 
 **核心原則：先建立可靠且安全的設備管理核心，再逐步增加遠端操作、事件通知、自動化與服務管理。**
 
