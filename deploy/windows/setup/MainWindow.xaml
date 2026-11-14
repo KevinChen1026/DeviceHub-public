@@ -19,9 +19,9 @@
     <Border Grid.Row="0" Background="{StaticResource Rail}" BorderBrush="{StaticResource LineSoft}" BorderThickness="0,0,0,1"
             MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
       <DockPanel LastChildFill="False" Margin="14,0,6,0">
-        <Border Width="20" Height="20" CornerRadius="5" Background="#E7E9EC" VerticalAlignment="Center">
-          <TextBlock Text="DH" FontSize="9" FontWeight="Bold" Foreground="#0F1113" HorizontalAlignment="Center" VerticalAlignment="Center" />
-        </Border>
+        <!-- "DH" is drawn as centred outlines in code (MainWindow.Glyphs). -->
+        <Border x:Name="Mark" Width="20" Height="20" CornerRadius="5" Background="#E7E9EC" VerticalAlignment="Center" />
+
         <TextBlock x:Name="TitleText" Text="DeviceHub Agent 安裝程式" Margin="10,0,0,0" FontSize="12"
                    Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
         <Button x:Name="CloseButton" DockPanel.Dock="Right" Style="{StaticResource BtnPlain}" Width="34" Margin="0"

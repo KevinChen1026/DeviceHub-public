@@ -29,6 +29,7 @@ namespace DeviceHubSetup
         {
             InitializeComponent();
             SourceInitialized += (s, e) => RoundCorners();
+            Mark.Child = Glyphs("DH", 9, "#0F1113", (FontFamily)FindResource("UiFont"), FontWeights.Bold);
             RailFoot.Text = $"DeviceHub Agent {Paths.Version}\nWindows 10 / 11 · 64 位元";
             if (snapshot) return;
             if (uninstall) ShowUninstall();
@@ -234,14 +235,30 @@ namespace DeviceHubSetup
         }
 
         /// <summary>A step number centred in its circle: fixed line box, centred both ways.</summary>
-        static TextBlock CenteredNumber(int n, string color) => new TextBlock
+        static UIElement CenteredNumber(int n, string color) =>
+            Glyphs(n.ToString(), 11, color, (FontFamily)Application.Current.FindResource("UiFont"), FontWeights.Medium);
+
+        /// <summary>
+        /// Text as outlines, cropped to the ink itself. A TextBlock is centred by its line box
+        /// (ascent and descent), so digits and capitals sit visibly off-centre in small circles
+        /// and squares; outlines are centred by what is actually drawn.
+        /// </summary>
+        public static Path Glyphs(string text, double size, string color, FontFamily family, FontWeight weight)
         {
-            Text = n.ToString(), FontSize = 11, Foreground = Brush(color),
-            FontFamily = (FontFamily)Application.Current.FindResource("MonoFont"),
-            TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            LineHeight = 12, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
-        };
+            var typeface = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
+            var formatted = new FormattedText(text, System.Globalization.CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight, typeface, size, Brushes.Black, 1.0);
+            var geometry = formatted.BuildGeometry(new Point(0, 0));
+            var bounds = geometry.Bounds;
+            geometry.Transform = new TranslateTransform(-bounds.X, -bounds.Y);
+            return new Path
+            {
+                Data = geometry, Fill = Brush(color), Width = bounds.Width, Height = bounds.Height,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                // Fractional placement: whole-pixel rounding would undo the exact centring.
+                SnapsToDevicePixels = false, UseLayoutRounding = false,
+            };
+        }
 
         static Border Card(UIElement child, string border = "#262B31", string background = "#171A1E", double top = 16) =>
             Box(border, background, 10, new Thickness(16, 10, 16, 10), child, new Thickness(0, top, 0, 0));
