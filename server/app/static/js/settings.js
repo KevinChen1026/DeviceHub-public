@@ -373,14 +373,14 @@ function showToken(token, deviceName) {
   document.getElementById("reveal-token").textContent = token;
   // The address this page was opened with is the one the agent should use.
   document.getElementById("reveal-url").textContent = window.location.origin;
-  showInstallerLink();
+  showInstallerLink("installer-download");
   reveal.hidden = false;
   reveal.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 /** Download link for the agent installer the Pi has, or how to put one there. */
-async function showInstallerLink() {
-  const box = document.getElementById("installer-download");
+async function showInstallerLink(boxId) {
+  const box = document.getElementById(boxId);
   try {
     const response = await fetch("/api/settings/agent-installer", { headers: { Accept: "application/json" } });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -662,6 +662,7 @@ document.getElementById("reveal-close").addEventListener("click", () => {
 
 await loadDevices();
 await loadTokens();
+showInstallerLink("installer-card-download");
 await loadBackups();
 await loadAudit();
 

@@ -247,6 +247,8 @@ class Maintenance:
 
 async def maintenance_loop(state) -> None:
     maintenance = Maintenance(state.settings)
+    if not state.settings.rollup_on_start:
+        await asyncio.sleep(state.settings.rollup_interval_s)
     while True:
         try:
             await asyncio.to_thread(maintenance.run, state.session_factory)

@@ -1,6 +1,6 @@
 [project]
 name = "devicehub-workspace"
-version = "0.5.0"
+version = "0.5.1"
 description = "DeviceHub - personal cross-device management platform"
 requires-python = ">=3.13,<3.14"
 dependencies = []

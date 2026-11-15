@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # Rollups and retention (plan 4.3). Rollups run every `rollup_interval_s`;
     # retention cleanup once a day.
     rollup_interval_s: int = Field(default=300, gt=0)
+    # The first run happens right at startup. Tests turn this off: that run uses
+    # the real clock and would race the rows a test adds for its own clock.
+    rollup_on_start: bool = True
     raw_retention_days: int = Field(default=7, ge=7)
     rollup_5m_retention_days: int = Field(default=90, ge=30)
     rollup_1d_retention_days: int = Field(default=730, ge=365)

@@ -23,6 +23,9 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "probe_interval_s": 3600,
         # Same for rollups: tests call Maintenance.run() with their own clock.
         "rollup_interval_s": 3600,
+        # Not even once at startup: that run uses the real clock and could delete
+        # rows a test has just added for its own clock.
+        "rollup_on_start": False,
         # And for the server's own metrics: tests call SelfMonitor.tick().
         "self_interval_s": 3600,
         # No scheduled backup at startup: tests call BackupService themselves.

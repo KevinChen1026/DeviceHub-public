@@ -38,7 +38,7 @@
 
 ## 更新
 
-執行新版的安裝程式。它會偵測到已安裝的 Agent，Token 仍有效時直接按「更新」，不用再貼。
+在設定頁的「Windows Agent 安裝程式」卡片下載新版（不用發行 Token），執行。它會偵測到已安裝的 Agent，Token 仍有效時直接按「更新」，不用再貼。
 原本的 Token 已撤銷的話，會請你貼新的。
 
 舊版（PowerShell 腳本 `install-agent.ps1` 裝的）也會被偵測到並換成新版，
