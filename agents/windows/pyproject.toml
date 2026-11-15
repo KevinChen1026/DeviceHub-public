@@ -1,6 +1,6 @@
 [project]
 name = "devicehub-agent"
-version = "0.5.1"
+version = "0.5.2"
 description = "DeviceHub Windows agent: heartbeat and basic metrics"
 requires-python = ">=3.13"
 dependencies = [

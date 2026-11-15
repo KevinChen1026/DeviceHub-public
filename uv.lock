@@ -84,7 +84,7 @@ wheels = [
 
 [[package]]
 name = "devicehub-agent"
-version = "0.5.1"
+version = "0.5.2"
 source = { editable = "agents/windows" }
 dependencies = [
     { name = "devicehub-shared" },
@@ -103,7 +103,7 @@ requires-dist = [
 
 [[package]]
 name = "devicehub-server"
-version = "0.5.1"
+version = "0.5.2"
 source = { editable = "server" }
 dependencies = [
     { name = "alembic" },
@@ -130,7 +130,7 @@ requires-dist = [
 
 [[package]]
 name = "devicehub-shared"
-version = "0.5.1"
+version = "0.5.2"
 source = { editable = "shared" }
 dependencies = [
     { name = "psutil" },
@@ -145,7 +145,7 @@ requires-dist = [
 
 [[package]]
 name = "devicehub-workspace"
-version = "0.5.1"
+version = "0.5.2"
 source = { virtual = "." }
 
 [package.dev-dependencies]

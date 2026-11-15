@@ -722,7 +722,7 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 .req { color: var(--warn); }
 .opt { color: var(--text-faint); }
 
-.field input, .field select {
+.field input:not([type="radio"], [type="checkbox"]), .field select {
   height: 36px;
   padding: 0 10px;
   border: 1px solid var(--line-control);
@@ -733,7 +733,7 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 }
 .field input.num { font-family: var(--font-num); font-size: 13px; }
 .field input::placeholder { color: #5f6770; }
-.field input:focus, .field select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.field input:not([type="radio"], [type="checkbox"]):focus, .field select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 .choice-group { gap: 8px; }
 .choice-group .field-label { margin-bottom: 2px; }
@@ -747,7 +747,7 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
   cursor: pointer;
 }
 .choice:has(input:checked) { border-color: #3d5068; background: #1a222c; }
-.choice input { margin-top: 3px; accent-color: var(--accent); }
+.choice input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
 .choice > span { display: flex; flex-direction: column; gap: 2px; }
 .choice-note { color: var(--text-muted); font-size: 12px; }
 
