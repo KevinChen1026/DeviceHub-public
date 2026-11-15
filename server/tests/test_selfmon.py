@@ -230,7 +230,9 @@ def test_rollups_include_the_new_metrics(client, admin):
                 )
             )
 
-    Maintenance(state.settings).run(state.session_factory)
+    # A fixed clock: with the wall clock, the buckets above were not final yet
+    # during the first minutes of each hour (the run waits out a flush delay).
+    Maintenance(state.settings).run(state.session_factory, now=start + timedelta(hours=3))
 
     with state.session_factory() as session:
         rollups = {
