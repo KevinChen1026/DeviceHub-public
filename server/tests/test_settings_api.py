@@ -222,3 +222,26 @@ def test_token_writes_need_the_dashboard_header(client, path):
 def test_tokens_of_missing_things_are_404(client):
     assert client.post(f"{URL}/999/tokens", headers=WRITE).status_code == 404
     assert client.post(f"{TOKENS}/999/revoke", headers=WRITE).status_code == 404
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "::", "224.0.0.1", "ff02::1", "255.255.255.255"])
+def test_lan_ip_rejects_addresses_that_cannot_be_a_device(client, address):
+    response = client.post(URL, json=_home(lan_ip=address), headers=WRITE)
+    assert response.status_code == 422
+    assert "區網 IP" in response.text
+
+
+def test_lan_ip_keeps_ordinary_and_loopback_addresses_and_broadcast_stays_allowed(client):
+    assert client.post(URL, json=_home(lan_ip="127.0.0.1"), headers=WRITE).status_code == 201
+    body = _home(name="OTHER", lan_ip="192.168.0.20", wol_broadcast="255.255.255.255")
+    assert client.post(URL, json=body, headers=WRITE).status_code == 201
+
+
+def test_put_replaces_the_record_so_an_omitted_field_resets(client):
+    # Documented replace semantics: PUT is not a patch.
+    device_id = client.post(URL, json=_home(), headers=WRITE).json()["id"]
+    body = _home()
+    del body["rdp_port"]
+    del body["probe_port"]
+    updated = client.put(f"{URL}/{device_id}", json=body, headers=WRITE).json()
+    assert (updated["rdp_port"], updated["probe_port"]) == (None, None)

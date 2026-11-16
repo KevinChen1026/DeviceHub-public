@@ -1,7 +1,15 @@
+import asyncio
+import socket
+
+import pytest
 from fastapi.testclient import TestClient
 from test_status import Checks
 
+from app import cli
+from app.core.auth import agent_refusal, takes_agent
+from app.core.monitor import expects_agent, tcp_probe
 from app.main import create_app
+from app.models import Device
 from conftest import Admin, bearer, heartbeat_body, make_settings
 from devicehub_shared import PROTOCOL_VERSION
 
@@ -109,3 +117,45 @@ def test_system_disk_is_read_back_after_a_restart(tmp_path):
 
     with TestClient(create_app(settings)) as second:
         assert _listed(second, "DESKTOP")["system_disk"]["mount"] == "C:\\"
+
+
+def test_ipv6_addresses_are_shown_in_brackets(client, admin):
+    device_id = admin.add_device(
+        "DESKTOP",
+        "desktop",
+        network_location="home",
+        lan_ip="fe80::1",
+        probe_port=22,
+        rdp_port=3389,
+    )
+
+    detail = client.get(f"/api/devices/{device_id}").json()
+    assert (detail["probe_target"], detail["rdp_address"]) == ("[fe80::1]:22", "[fe80::1]:3389")
+    (listed,) = client.get("/api/settings/devices").json()["devices"]
+    assert listed["probe_target"] == "[fe80::1]:22"
+    with client.app.state.session_factory() as session:
+        assert cli._probe_summary(session.get(Device, device_id)) == "probe [fe80::1]:22"
+
+
+def test_the_probe_reaches_an_ipv6_address():
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this machine")
+    with socket.socket(socket.AF_INET6) as listener:
+        try:
+            listener.bind(("::1", 0))
+        except OSError as exc:
+            pytest.skip(f"cannot listen on ::1: {exc}")
+        listener.listen()
+        port = listener.getsockname()[1]
+        assert asyncio.run(tcp_probe("::1", port, 2)) is True
+
+
+def test_one_rule_decides_who_has_an_agent():
+    for device_type in ("desktop", "laptop", "nas", "raspberry_pi"):
+        for is_server in (False, True):
+            device = Device(name="X", device_type=device_type, is_server=is_server)
+            refusal = agent_refusal(device)
+            assert takes_agent(device) is (refusal is None)
+            assert takes_agent(device) is (not is_server and device_type != "nas")
+            # The monitor waits for reports from an agent or from the server itself.
+            assert expects_agent(device) is (is_server or refusal is None)

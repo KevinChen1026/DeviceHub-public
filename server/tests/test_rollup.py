@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.core.history import local_midnight
 from app.core.rollup import Maintenance, apply_retention
-from app.models import BUCKET_1D, BUCKET_5M, Metric, MetricRollup, StatusHistory
+from app.models import BUCKET_1D, BUCKET_5M, Metric, MetricRollup, StatusHistory, Task
 
 TZ = ZoneInfo("Asia/Taipei")
 GiB = 1024**3
@@ -364,3 +364,25 @@ def test_normal_operation_is_quiet(client, device_id, maintenance, caplog):
         run(client, maintenance, now)
         run(client, maintenance, now + timedelta(hours=1))
     assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_finished_tasks_are_kept_a_year_and_unfinished_ones_always(client, device_id):
+    state = client.app.state
+    now = local(2026, 11, 14, 12, 0)
+    with state.session_factory.begin() as session:
+        for days, status in ((400, "succeeded"), (400, "running"), (300, "timeout")):
+            session.add(
+                Task(
+                    device_id=device_id,
+                    action="wol",
+                    source="web",
+                    requested_by="dev@example.com",
+                    status=status,
+                    requested_at=now - timedelta(days=days),
+                )
+            )
+    with state.session_factory.begin() as session:
+        assert apply_retention(session, now, state.settings) == 1
+    with state.session_factory() as session:
+        left = sorted(session.scalars(select(Task.status)).all())
+    assert left == ["running", "timeout"]

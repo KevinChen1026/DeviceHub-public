@@ -32,13 +32,12 @@ from alembic.script import ScriptDirectory
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from app.api.settings import _token_refusal as token_refusal
 from app.config import Settings
 from app.core import dblock
 from app.core.audit import CLI_ACTOR, record
-from app.core.auth import new_agent_token
+from app.core.auth import agent_refusal, new_agent_token
 from app.core.backup import integrity_problem
-from app.core.monitor import probe_host
+from app.core.monitor import probe_target
 from app.core.timeutil import utcnow
 from app.database import (
     BEFORE_RESTORE,
@@ -161,8 +160,8 @@ def set_device(session, args) -> int:
 
 
 def _probe_summary(device: Device) -> str:
-    host = probe_host(device)
-    return f"probe {host}:{device.probe_port}" if host else "no reachability probe"
+    target = probe_target(device)
+    return f"probe {target}" if target else "no reachability probe"
 
 
 def _port(value: str) -> int:
@@ -191,7 +190,7 @@ def issue_token(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.device))
     if device is None:
         return _fail(f"device {args.device!r} not found; run add-device first")
-    refusal = token_refusal(device)
+    refusal = agent_refusal(device)
     if refusal is not None:
         return _fail(f"no agent token for {device.name!r}: {refusal}")
     row, token = new_agent_token(device)
@@ -314,7 +313,7 @@ def _take_lock(settings: Settings, what: str):
        restarted yet.
     """
     try:
-        lock = dblock.acquire(settings.db_path.resolve())
+        lock = dblock.acquire(settings.db_path)
     except dblock.DatabaseInUse:
         raise _Refused(f"the DeviceHub server is running on this database; {what}") from None
     if _server_answers(settings):
@@ -444,7 +443,7 @@ def restore(settings: Settings, args) -> int:
 
 def migrate(settings: Settings, _args) -> int:
     """Upgrade the schema with the server stopped (the server does it itself on start)."""
-    db_path = settings.db_path
+    db_path = settings.db_path.resolve()
     try:
         lock = _take_lock(
             settings,
@@ -483,13 +482,14 @@ def _schema_problem(settings: Settings) -> str | None:
     A database that does not exist yet is created, so the first device can be
     added before the server ever ran.
     """
-    db_path = settings.db_path
+    # The real file, as the server and `restore` see it (core/dblock.py).
+    db_path = settings.db_path.resolve()
     leftovers = interrupted_restore(db_path)
     if leftovers:
         return interrupted_restore_message(db_path, leftovers)
     if not has_tables(db_path):
         try:
-            lock = dblock.acquire(db_path.resolve())
+            lock = dblock.acquire(db_path)
         except dblock.DatabaseInUse:
             return "the DeviceHub server is creating the database right now; try again in a moment"
         try:

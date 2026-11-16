@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from devicehub_shared import PROTOCOL_VERSION, Heartbeat, Metrics
 from devicehub_shared import collector as collector_module
 from devicehub_shared.collector import Collector
@@ -33,14 +35,30 @@ def test_heartbeat_contains_sane_metrics():
     assert heartbeat.metrics.disk_write_bps is None
 
 
+def _fake_counters(monkeypatch, readings):
+    """psutil.net_io_counters fed from a list of {interface: (recv, sent)}."""
+    readings = iter(readings)
+
+    def fake(pernic=False):
+        per = {
+            name: SimpleNamespace(bytes_recv=recv, bytes_sent=sent)
+            for name, (recv, sent) in next(readings).items()
+        }
+        if pernic:
+            return per
+        return SimpleNamespace(
+            bytes_recv=sum(c.bytes_recv for c in per.values()),
+            bytes_sent=sum(c.bytes_sent for c in per.values()),
+        )
+
+    monkeypatch.setattr(collector_module.psutil, "net_io_counters", fake)
+
+
 def test_network_rate_is_bytes_per_second_and_skips_counter_resets(monkeypatch):
-    readings = iter([(1_000, 500), (4_000, 1_500), (100, 50), (1_100, 250)])
-
-    def fake_counters():
-        recv, sent = next(readings)
-        return SimpleNamespace(bytes_recv=recv, bytes_sent=sent)
-
-    monkeypatch.setattr(collector_module.psutil, "net_io_counters", fake_counters)
+    _fake_counters(
+        monkeypatch,
+        [{"eth0": r} for r in [(1_000, 500), (4_000, 1_500), (100, 50), (1_100, 250)]],
+    )
     clock = _FakeClock()
     collector = Collector("1.0.0", clock=clock)
 
@@ -51,6 +69,72 @@ def test_network_rate_is_bytes_per_second_and_skips_counter_resets(monkeypatch):
     assert collector._net_rates() == (None, None)  # counters went backwards
     clock.now = 25
     assert collector._net_rates() == (200, 40)
+
+
+def test_network_rate_leaves_out_loopback_and_tunnels(monkeypatch):
+    def reading(n: int) -> dict:
+        return {
+            "eth0": (1_000 * n, 100 * n),
+            "lo": (50_000 * n, 50_000 * n),
+            # What went through the tunnel also went through eth0.
+            "tailscale0": (700 * n, 70 * n),
+            "Loopback Pseudo-Interface 1": (9_000 * n, 9_000 * n),
+            "Tailscale": (700 * n, 70 * n),
+            "vEthernet (WSL)": (300 * n, 30 * n),
+            "Wi-Fi": (10 * n, 1 * n),
+        }
+
+    _fake_counters(monkeypatch, [reading(1), reading(2)])
+    clock = _FakeClock()
+    collector = Collector("1.0.0", clock=clock)
+    assert collector._net_rates() == (None, None)
+    clock.now = 1
+    assert collector._net_rates() == (1_010, 101)
+
+
+def test_an_adapter_that_appears_or_goes_does_not_move_the_rate(monkeypatch):
+    _fake_counters(
+        monkeypatch,
+        [
+            {"eth0": (1_000, 100)},
+            {"eth0": (2_000, 200), "eth1": (9_999_999, 9_999_999)},  # plugged in
+            {"eth0": (3_000, 300), "eth1": (10_000_999, 10_000_099)},
+            {"eth0": (4_000, 400)},  # unplugged
+        ],
+    )
+    clock = _FakeClock()
+    collector = Collector("1.0.0", clock=clock)
+    collector._net_rates()
+    for expected in [(1_000, 100), (2_000, 200), (1_000, 100)]:
+        clock.now += 1
+        assert collector._net_rates() == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "counted"),
+    [
+        ("eth0", True),
+        ("wlan0", True),
+        ("Ethernet", True),
+        ("Wi-Fi", True),
+        ("Local Area Connection", True),
+        ("lo", False),
+        ("lo0", False),
+        ("Loopback Pseudo-Interface 1", False),
+        ("tailscale0", False),
+        ("Tailscale", False),
+        ("wg0", False),
+        ("tun0", False),
+        ("docker0", False),
+        ("veth1a2b3c", False),
+        ("br-0123abcd", False),
+        ("vEthernet (Default Switch)", False),
+        ("OpenVPN TAP-Windows6", False),
+        ("ZeroTier One [8056c2e21c000001]", False),
+    ],
+)
+def test_which_interfaces_count_as_network(name, counted):
+    assert collector_module.counts_as_network(name) is counted
 
 
 def test_disks_are_sent_only_every_disk_interval(monkeypatch):

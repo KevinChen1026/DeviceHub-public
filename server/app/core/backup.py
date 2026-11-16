@@ -10,14 +10,16 @@ With DEVICEHUB_BACKUP_COPY_DIR set, each backup is also copied there. That
 directory is the mount point of a NAS share: when nothing is mounted on it the
 copy fails without writing, so backups never land on the microSD card by
 accident. A failed copy does not fail the local backup. The local backup is
-recorded first; the copy runs in its own thread and is given
-DEVICEHUB_BACKUP_COPY_TIMEOUT_S, so a hung mount is recorded as a failed copy
-instead of stalling backups or the service stop.
+recorded first, with the copy as "copying"; the copy runs in its own thread
+and is given DEVICEHUB_BACKUP_COPY_TIMEOUT_S, so a hung mount is recorded as a
+failed copy instead of stalling backups or the service stop. A copy counts only
+once its content, read back from the share, matches the local backup.
 
 Only one backup runs at a time. The result of each is a row in `backups`.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -31,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.config import Settings
 from app.core.audit import record
@@ -50,6 +52,7 @@ from app.models import (
     COPY_SUCCEEDED,
     Backup,
 )
+from app.models.backup import COPY_RUNNING
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +71,11 @@ TICK_S = 60
 AUDIT_SUBJECT = "資料庫備份"
 
 
-# Recorded with a copy while it runs. The record stays like this only when the
-# server stopped before the copy's result could be written.
+# What a record still saying "copying" at startup gets: the server stopped
+# before the copy's result could be written.
 COPY_UNFINISHED = "複本：複製沒有完成（伺服器在複製途中停止）"
+# Read size when hashing a backup and its copy.
+HASH_CHUNK = 1024 * 1024
 
 
 class BackupError(Exception):
@@ -217,24 +222,65 @@ def snapshot(db_path: Path, directory: Path, stamp: datetime) -> Path:
     return final
 
 
+def _sha256(path: Path, uncached: bool = False) -> str:
+    """SHA-256 of a file. `uncached`: ask the system to drop what it has cached
+    of the file first, so a file on a network share is read back from the
+    server rather than from this machine's memory (Linux; elsewhere a no-op)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        if uncached and hasattr(os, "posix_fadvise"):
+            with suppress(OSError):
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        while chunk := file.read(HASH_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_copy_temp(name: str) -> bool:
+    return name.endswith(".tmp") and FILE_PATTERN.match(name.removesuffix(".tmp")) is not None
+
+
+def remove_stale_temps(copy_dir: Path) -> int:
+    """Delete `devicehub-*.db.tmp` files a failed or killed copy left behind.
+
+    Only one copy runs at a time (BackupService), so none of them is in use.
+    Other files in the directory are not touched. Returns how many went.
+    """
+    removed = 0
+    for path in copy_dir.iterdir():
+        if _is_copy_temp(path.name):
+            with suppress(OSError):
+                path.unlink()
+                removed += 1
+    return removed
+
+
 def copy_backup(
     source: Path, copy_dir: Path, keep: int, is_mount: Callable[[str], bool] = os.path.ismount
 ) -> None:
     """Copy a finished backup to the second location and prune there.
 
-    Every step may block for as long as the share does (a hung NFS or SMB
-    mount): BackupService runs this in a thread of its own.
+    The copy is synced, then read back and compared with the local backup by
+    SHA-256 before it gets its final name. That costs one more read of the
+    file over the network (a few seconds for ~100 MB on the Pi), inside the
+    copy timeout. Every step may block for as long as the share does (a hung
+    NFS or SMB mount): BackupService runs this in a thread of its own.
     """
     if not is_mount(str(copy_dir)):
         raise BackupError(f"{copy_dir} 不是掛載點（NAS 沒有掛載？），沒有寫入複本")
+    stale = remove_stale_temps(copy_dir)
+    if stale:
+        log.info("removed %d unfinished backup copy file(s) from %s", stale, copy_dir)
     tmp = copy_dir / (source.name + ".tmp")
     final = copy_dir / source.name
     try:
         shutil.copyfile(source, tmp)
-        if tmp.stat().st_size != source.stat().st_size:
-            raise BackupError("複本的大小與本機備份不符")
         _chmod(tmp, 0o600)
         fsync_file(tmp)
+        if tmp.stat().st_size != source.stat().st_size:
+            raise BackupError("複本的大小與本機備份不符")
+        if _sha256(tmp, uncached=True) != _sha256(source):
+            raise BackupError("複本的內容與本機備份不符（讀回比對 SHA-256 不同）")
         os.replace(tmp, final)
     except BaseException:
         with suppress(OSError):
@@ -297,6 +343,19 @@ class BackupService:
         with self._result_lock:
             self._stopping.set()
 
+    def settle_unfinished(self) -> int:
+        """Mark copies a previous run of the server left as "copying" as failed.
+
+        Call at startup, before any backup runs. Returns how many.
+        """
+        with self._session_factory.begin() as session:
+            result = session.execute(
+                update(Backup)
+                .where(Backup.copy_status == COPY_RUNNING)
+                .values(copy_status=COPY_FAILED, error_message=COPY_UNFINISHED)
+            )
+            return result.rowcount
+
     def latest(self) -> Backup | None:
         with self._session_factory() as session:
             return session.scalar(
@@ -346,9 +405,9 @@ class BackupService:
             except OSError:
                 log.warning("could not remove old backups in %s", directory, exc_info=True)
             if copy_dir is not None:
-                # What the record says if this process never learns the outcome.
-                row.copy_status = COPY_FAILED
-                row.error_message = COPY_UNFINISHED
+                # Until the copy ends. If this process never learns how it
+                # ended, settle_unfinished() closes it at the next start.
+                row.copy_status = COPY_RUNNING
 
         # The local backup is recorded before the copy starts: a share that
         # hangs cannot keep it from being written.

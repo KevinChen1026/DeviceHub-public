@@ -39,6 +39,7 @@ from app.config import Settings
 from app.core.history import METRICS, Sample, combine, local_midnight
 from app.core.timeutil import utcnow
 from app.models import (
+    ACTIVE_TASK_STATUSES,
     BUCKET_1D,
     BUCKET_5M,
     AuditLog,
@@ -46,6 +47,7 @@ from app.models import (
     Metric,
     MetricRollup,
     StatusHistory,
+    Task,
 )
 
 log = logging.getLogger(__name__)
@@ -267,6 +269,13 @@ def apply_retention(session: Session, now: datetime, settings: Settings) -> int:
     deleted += session.execute(
         delete(AuditLog).where(
             AuditLog.occurred_at < now - timedelta(days=settings.audit_retention_days)
+        )
+    ).rowcount
+    # Finished tasks only: one still running must keep its row for its result.
+    deleted += session.execute(
+        delete(Task).where(
+            Task.requested_at < now - timedelta(days=settings.task_retention_days),
+            Task.status.not_in(ACTIVE_TASK_STATUSES),
         )
     ).rowcount
     # Only the records; the backup files themselves are pruned by count (core/backup.py).

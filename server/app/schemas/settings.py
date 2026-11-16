@@ -23,7 +23,13 @@ def _blank_to_none(value):
 
 
 class DeviceSettingsIn(BaseModel):
-    """Everything the form edits. Addresses are stored exactly where given."""
+    """Everything the form edits. Addresses are stored exactly where given.
+
+    PUT /api/settings/devices/{id} replaces the whole record with this model:
+    a field left out is reset to its default here (empty address, the
+    default for the flags), not kept as it was. Send every field, as the
+    dashboard and `devicehub-admin` do; POST may leave optional ones out.
+    """
 
     name: str = Field(min_length=1, max_length=64)
     device_type: DeviceType
@@ -64,9 +70,16 @@ class DeviceSettingsIn(BaseModel):
         if value is None:
             return None
         try:
-            return str(ipaddress.ip_address(value))
+            address = ipaddress.ip_address(value)
         except ValueError:
             raise ValueError("區網 IP 格式不正確，例如 192.168.0.123") from None
+        if address.is_unspecified:
+            raise ValueError("區網 IP 不能是 0.0.0.0 或 ::，請填設備實際的位址")
+        if address.is_multicast:
+            raise ValueError("區網 IP 不能是群播位址，請填設備實際的位址")
+        if address == ipaddress.IPv4Address("255.255.255.255"):
+            raise ValueError("區網 IP 不能是廣播位址 255.255.255.255，請填設備實際的位址")
+        return str(address)
 
     @field_validator("wol_broadcast")
     @classmethod

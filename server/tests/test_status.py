@@ -171,6 +171,38 @@ def test_device_without_probe_target_follows_the_heartbeat(client, admin, checks
     }
 
 
+def test_new_device_with_probe_and_agent_is_unknown_until_its_first_heartbeat(
+    client, admin, checks
+):
+    device_id = admin.add_device("DESKTOP", "desktop", lan_ip="192.168.1.20", probe_port=22)
+
+    # Just registered: the probe answers, the agent has not had time to report.
+    checks.run()
+    desktop = device(client, "DESKTOP")
+    assert (desktop["status"], desktop["status_reason"]) == ("unknown", "no_data")
+    assert desktop["network_status"] == "ok"
+    assert history(client, device_id) == []
+
+    # Still nothing once a whole agent timeout has passed: the agent is silent.
+    store = client.app.state.store
+    timeout = client.app.state.settings.agent_timeout_s
+    started = store._clock()
+    store._clock = lambda: started + timeout
+    checks.run()
+    desktop = device(client, "DESKTOP")
+    assert (desktop["status"], desktop["status_reason"]) == ("partial", "agent_silent")
+
+
+def test_new_device_whose_agent_reports_in_time_goes_straight_to_online(client, admin, checks):
+    device_id = admin.add_device("DESKTOP", "desktop", lan_ip="192.168.1.20", probe_port=22)
+    token = admin.issue_token(device_id)
+    checks.run()
+    client.post(HEARTBEAT_URL, json=heartbeat_body(), headers=bearer(token))
+    checks.run()
+    assert device(client, "DESKTOP")["status"] == "online"
+    assert history(client, device_id) == [("unknown", "online", "all_ok")]
+
+
 def test_disabled_device_is_not_probed(client, admin, checks):
     admin.add_device("OLD", "desktop", enabled=False, lan_ip="192.168.1.30", probe_port=22)
 

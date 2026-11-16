@@ -13,6 +13,10 @@ BACKUP_FAILED = "failed"
 
 COPY_SUCCEEDED = "succeeded"
 COPY_FAILED = "failed"
+# The local backup is recorded; its copy to the second location is under way.
+# A plain string column, so no migration. A record a crash left like this is
+# settled as failed when the server starts (BackupService.settle_unfinished).
+COPY_RUNNING = "copying"
 # No copy directory configured, or no local backup to copy.
 COPY_SKIPPED = "skipped"
 
@@ -21,7 +25,8 @@ BACKUP_SCHEDULER = "scheduler"
 
 
 class Backup(Base):
-    """The result of one database backup (plan 9.11), written when it ends.
+    """The result of one database backup (plan 9.11), written when the local
+    backup ends; a copy to the second location updates it when that ends.
 
     Not a task: tasks belong to a device and are deleted with it.
     """

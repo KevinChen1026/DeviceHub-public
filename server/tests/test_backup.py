@@ -853,3 +853,103 @@ def test_restore_refuses_a_file_that_is_not_a_good_backup(cli_db, tmp_path, caps
     assert cli_db.read_bytes() == before
     assert list(cli_db.parent.glob("*before-restore*")) == []
     assert not cli_db.with_name("devicehub.db.restoring").exists()
+
+
+# ---------- the copy: verified content, leftovers, "copying" ----------
+
+
+def test_a_copy_with_the_right_size_but_wrong_content_is_refused(client, tmp_path, monkeypatch):
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    real_copy = backup_module.shutil.copyfile
+
+    def corrupting_copy(source, target):
+        real_copy(source, target)
+        with open(target, "r+b") as file:  # one byte flipped, size unchanged
+            file.seek(100)
+            byte = file.read(1)
+            file.seek(100)
+            file.write(bytes([byte[0] ^ 0xFF]))
+
+    monkeypatch.setattr(backup_module.shutil, "copyfile", corrupting_copy)
+    service = make_service(
+        client, Clock(local(2026, 11, 14, 3, 30)), is_mount=lambda _p: True, backup_copy_dir=nas
+    )
+
+    row, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+
+    assert (row.status, row.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
+    assert "內容" in row.error_message
+    # Neither a final name nor a temporary file is left on the share.
+    assert names(nas) == []
+
+
+def test_temporary_files_left_by_an_earlier_copy_are_removed(client, tmp_path):
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    (nas / "devicehub-20261101-0330.db.tmp").write_bytes(b"half a backup")
+    (nas / "devicehub-20261102-0330-2.db.tmp").write_bytes(b"")
+    (nas / "someone-elses.tmp").write_bytes(b"")
+    service = make_service(
+        client, Clock(local(2026, 11, 14, 3, 30)), is_mount=lambda _p: True, backup_copy_dir=nas
+    )
+
+    row, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+
+    assert row.copy_status == COPY_SUCCEEDED
+    assert names(nas) == [row.file_name, "someone-elses.tmp"]
+
+
+def test_the_record_says_copying_while_the_copy_runs(client, tmp_path):
+    nas, release, is_mount = _hung_share(tmp_path)
+    service = make_service(
+        client,
+        Clock(local(2026, 11, 14, 3, 30)),
+        is_mount=is_mount,
+        backup_copy_dir=nas,
+        backup_copy_timeout_s=60,
+    )
+    got = []
+    runner = threading.Thread(target=lambda: got.append(service.run(BACKUP_MANUAL, DEV_USER)))
+    try:
+        runner.start()
+        deadline = time.monotonic() + 10
+        while service._copy_job is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        (saved,) = rows(client)
+        assert (saved.status, saved.copy_status, saved.error_message) == (
+            BACKUP_SUCCEEDED,
+            "copying",
+            None,
+        )
+        body = client.get(URL).json()
+        assert body["latest"]["copy_status"] == "copying"
+    finally:
+        release.set()
+        runner.join(10)
+    ((row, _),) = got
+    assert row.copy_status == COPY_SUCCEEDED
+    assert rows(client)[0].copy_status == COPY_SUCCEEDED
+
+
+def test_a_copy_left_copying_by_a_crash_is_failed_at_the_next_start(tmp_path):
+    settings = make_settings(tmp_path)
+    with TestClient(create_app(settings)) as first:
+        with first.app.state.session_factory.begin() as session:
+            session.add(
+                Backup(
+                    started_at=local(2026, 11, 14, 3, 30),
+                    finished_at=local(2026, 11, 14, 3, 30),
+                    trigger=BACKUP_SCHEDULED,
+                    requested_by=BACKUP_SCHEDULER,
+                    status=BACKUP_SUCCEEDED,
+                    file_name="devicehub-20261114-0330.db",
+                    size_bytes=1,
+                    copy_status="copying",
+                )
+            )
+
+    with TestClient(create_app(settings)) as second:
+        (row,) = rows(second)
+    assert (row.status, row.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
+    assert row.error_message == backup_module.COPY_UNFINISHED

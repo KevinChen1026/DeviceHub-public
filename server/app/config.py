@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     status_history_retention_days: int = Field(default=730, ge=30)
     # Who changed which device or token (the 設定 page's 操作紀錄).
     audit_retention_days: int = Field(default=730, ge=30)
+    # Finished remote tasks (wake and later power actions); a task that has not
+    # finished is never deleted.
+    task_retention_days: int = Field(default=365, ge=30)
 
     # Daily database backups (plan 11.5). Unset, BACKUP_DIR is `backups/` next
     # to the database: server/data/backups with the default DB_PATH.

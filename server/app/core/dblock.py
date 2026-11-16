@@ -17,7 +17,14 @@ class DatabaseInUse(Exception):
 
 
 def lock_path(db_path: Path) -> Path:
-    return db_path.with_name(db_path.name + ".lock")
+    """`<database>.lock` beside the real database file.
+
+    Symbolic links are resolved first: the server and `devicehub-admin` may be
+    given the path through different links (or one through a link and one
+    without), and must still lock the same file.
+    """
+    real = db_path.resolve()
+    return real.with_name(real.name + ".lock")
 
 
 def acquire(db_path: Path) -> BinaryIO:

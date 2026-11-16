@@ -19,8 +19,13 @@ nothing about whether the agent is still running. For one `agent_timeout_s`
 after loading (on the monotonic clock, so a clock set at boot does not end it
 early) such a device keeps its loaded status until a heartbeat arrives: an
 agent that simply resumes leaves no offline/online pair in the history. The
-same holds for a device switched back on after being disabled, which starts
-from unknown. `shown()` reports a device held like this as unknown.
+same holds for a device switched back on after being disabled, and for one
+the monitor sees for the first time (just registered); both start from
+unknown. `shown()` reports a device held like this as unknown.
+
+`flush()` calls are serialised (`_flush_lock`): two at once (the periodic one
+and one a status change triggers) could otherwise commit an older snapshot of
+a device after a newer one.
 """
 
 import logging
@@ -156,6 +161,9 @@ class StateStore:
         # Measures grace periods only; replaceable in tests.
         self._clock = clock
         self._lock = threading.Lock()
+        # Held for a whole flush, I/O included; never while waiting for _lock
+        # elsewhere, and _lock is never held while waiting for this one.
+        self._flush_lock = threading.Lock()
         self._devices: dict[int, LiveDevice] = {}
         self._token_last_used: dict[int, datetime] = {}
         self._transitions: list[Transition] = []
@@ -282,7 +290,14 @@ class StateStore:
                 # seconds: the device may have been deleted since.
                 if device.device_id in self._forgotten:
                     continue
-                live = self._devices.setdefault(device.device_id, LiveDevice())
+                live = self._devices.get(device.device_id)
+                if live is None:
+                    # First seen (just registered): its agent gets the same
+                    # grace period to send a first heartbeat as after a restart,
+                    # instead of being called silent on the very first probe.
+                    live = self._devices[device.device_id] = LiveDevice(
+                        awaiting_heartbeat=True, grace_from=self._clock()
+                    )
                 if live.disabled:
                     self._resume(live)
                 live.expects_agent = device.expects_agent
@@ -474,7 +489,16 @@ class StateStore:
         device's rows cannot be written: the batch is retried one device per
         transaction, and what still fails is dropped, so that one device cannot
         keep every other device's data out of the database.
+
+        Flushes run one at a time: a second call waits for the first to finish
+        (it is never skipped), so a newer snapshot cannot be committed before
+        an older one that is still being written.
         """
+        with self._flush_lock:
+            return self._flush(session_factory)
+
+    def _flush(self, session_factory: sessionmaker[Session]) -> int:
+        """Caller holds _flush_lock."""
         with self._lock:
             batch = _Batch(
                 devices={i: replace(d) for i, d in self._devices.items() if d.dirty},

@@ -1,10 +1,16 @@
-"""Audit trail for changes to devices and tokens (settings page, devicehub-admin)."""
+"""Audit trail: changes to devices and tokens (settings page, devicehub-admin),
+backups and wake requests."""
 
 from sqlalchemy.orm import Session
 
 from app.models.audit import AuditLog
 
 CLI_ACTOR = "cli"
+
+# A wake (Wake-on-LAN) request. The task row has who asked too, but it is
+# deleted with its device; this entry is not. The other actions are in
+# models/audit.py.
+AUDIT_WAKE_REQUESTED = "wake_requested"
 
 
 def record(

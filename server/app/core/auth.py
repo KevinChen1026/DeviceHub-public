@@ -45,14 +45,26 @@ def new_agent_token(device: Device) -> tuple[ApiToken, str]:
     return row, token
 
 
-def takes_agent(device: Device) -> bool:
-    """Whether an agent may report for this device.
+def agent_refusal(device: Device) -> str | None:
+    """Why no agent may report for this device, or None when one may.
 
-    Not the server itself (the server process collects about its own machine,
-    plan 10.2) and not agentless types such as a NAS. The same rule decides
-    who is issued a token on the 設定 page (api/settings.py `_token_refusal`).
+    The one rule for agents: not the server itself (the server process
+    collects about its own machine, plan 10.2) and not agentless types such as
+    a NAS. It decides who is issued an agent token (設定 page, devicehub-admin),
+    whose token is accepted (require_agent), and, with the server's own
+    reports added, whose reports the monitor waits for (monitor.expects_agent).
+    The message is shown to the user.
     """
-    return not device.is_server and device.device_type not in AGENTLESS_TYPES
+    if device.is_server:
+        return "這台是 DeviceHub 伺服器，由伺服器自己採集，不需要 Agent Token"
+    if device.device_type in AGENTLESS_TYPES:
+        return "這類設備不使用 Agent"
+    return None
+
+
+def takes_agent(device: Device) -> bool:
+    """Whether an agent may report for this device (see agent_refusal)."""
+    return agent_refusal(device) is None
 
 
 @dataclass(frozen=True)
@@ -168,7 +180,8 @@ def require_user(request: Request) -> str:
     return login
 
 
-# Sent by the dashboard's own scripts on every change request (plan 11.2).
+# Sent by the dashboard's own scripts on every change request; why, see
+# require_dashboard_write. (The plan does not cover CSRF.)
 CSRF_HEADER = "X-DeviceHub-Request"
 
 

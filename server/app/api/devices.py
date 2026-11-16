@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.core import status as st
 from app.core.auth import require_user
 from app.core.history import latest_disks, metric_series
-from app.core.monitor import expects_agent, probe_host
+from app.core.monitor import expects_agent, host_port, probe_host, probe_target
 from app.core.state import LiveDevice
 from app.core.timeutil import utcnow
 from app.models import Device, StatusHistory
@@ -116,11 +116,10 @@ def device_detail(
         device = _require_device(session, device_id)
         fields = _device_fields(state, session, device, now)
     live = state.store.get(device_id) or LiveDevice()
-    host = probe_host(device)
     rdp_host = device.tailscale_address or device.lan_ip
     return DeviceDetailOut(
         **fields,
-        probe_target=f"{host}:{device.probe_port}" if host else None,
+        probe_target=probe_target(device),
         consecutive_failures=live.consecutive_failures,
         offline_after_failures=state.settings.offline_after_failures,
         last_probe_at=live.last_probe_at,
@@ -132,7 +131,7 @@ def device_detail(
         lan_ip=device.lan_ip,
         mac_address=device.mac_address,
         tailscale_address=device.tailscale_address,
-        rdp_address=f"{rdp_host}:{device.rdp_port}" if rdp_host and device.rdp_port else None,
+        rdp_address=host_port(rdp_host, device.rdp_port) if rdp_host and device.rdp_port else None,
         wol_enabled=device.wol_enabled,
         power_control=device.power_control,
     )

@@ -112,8 +112,11 @@ async def _lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     # Held until shutdown: a second server on the same file, or a restore while
     # this one runs, is refused (core/dblock.py).
+    # Through any symbolic link: `devicehub-admin restore` works on the real
+    # file and leaves its .restoring and before-restore files beside it.
+    db_path = settings.db_path.resolve()
     try:
-        db_lock = dblock.acquire(settings.db_path)
+        db_lock = dblock.acquire(db_path)
     except dblock.DatabaseInUse:
         raise RuntimeError(
             f"{settings.db_path} is in use by another DeviceHub server or a restore"
@@ -121,7 +124,7 @@ async def _lifespan(app: FastAPI):
     engine = None
     loops: list[asyncio.Task] = []
     try:
-        _check_for_interrupted_restore(settings.db_path)
+        _check_for_interrupted_restore(db_path)
         # Atomic per revision, with a copy of the old database first (database.py).
         run_migrations(settings.database_url)
         engine = make_engine(settings.database_url)
@@ -134,6 +137,9 @@ async def _lifespan(app: FastAPI):
         interrupted = app.state.wake.fail_interrupted()
         if interrupted:
             log.warning("closed %d task(s) left unfinished by the previous run", interrupted)
+        unfinished = app.state.backups.settle_unfinished()
+        if unfinished:
+            log.warning("marked %d backup copy(ies) left unfinished as failed", unfinished)
 
         for loop in (
             _flush_loop(app),
@@ -162,7 +168,9 @@ async def _lifespan(app: FastAPI):
         await asyncio.gather(*loops, return_exceptions=True)
         await app.state.wake.shutdown()
         # Persist device state first: what follows waits on other threads, and
-        # systemd kills the process TimeoutStopSec after SIGTERM.
+        # systemd kills the process TimeoutStopSec after SIGTERM. A flush a
+        # cancelled loop left running in a worker thread is waited for, not
+        # skipped (StateStore.flush runs one at a time; it never needs this loop).
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)
         # A copy to a hung NAS mount is not waited for (core/backup.py).

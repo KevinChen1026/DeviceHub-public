@@ -483,3 +483,30 @@ def test_wake_endpoint_reads_the_device_name_off_the_event_loop(wake_client, mon
 
     assert response.json()["device_name"] == "DESKTOP"
     assert on_loop == [False]
+
+
+def test_a_wake_is_in_the_audit_trail_and_stays_after_the_device_is_deleted(tmp_path):
+    settings = make_settings(tmp_path, wol_timeout_s=30, wol_probe_interval_s=0.01)
+    with TestClient(create_app(settings)) as client:
+        network = Network()
+        client.app.state.wake.probe = network.probe
+        client.app.state.wake.send = network.send
+        client.app.state.wake.packet_gap_s = 0
+        device_id = _desktop(client)
+
+        first = _wake(client, device_id).json()
+        # A second request while it runs starts nothing, so it is not recorded.
+        _wake(client, device_id)
+        network.up = True
+        _finished(client, first["id"])
+
+        deleted = client.delete(
+            f"/api/settings/devices/{device_id}", params={"confirm_name": "DESKTOP"}, headers=WRITE
+        )
+        assert deleted.status_code == 204
+        entries = client.get("/api/settings/audit").json()["entries"]
+
+    wakes = [e for e in entries if e["action"] == "wake_requested"]
+    assert [(e["actor"], e["subject"]) for e in wakes] == [(DEV_USER, "DESKTOP")]
+    assert f"#{first['id']}" in wakes[0]["detail"]
+    assert "web" in wakes[0]["detail"]

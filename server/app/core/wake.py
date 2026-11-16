@@ -17,9 +17,9 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 
-from app.core import status as st
+from app.core.audit import AUDIT_WAKE_REQUESTED, record
+from app.core.monitor import expects_agent, tcp_probe
 from app.core.monitor import probe_host as monitor_probe_host
-from app.core.monitor import tcp_probe
 from app.core.timeutil import utcnow
 from app.models import (
     ACTION_WOL,
@@ -81,7 +81,7 @@ def wake_problem(device: Device) -> str | None:
         return "這台設備沒有啟用 Wake-on-LAN"
     if not device.mac_address:
         return "這台設備沒有設定 MAC 位址"
-    if monitor_probe_host(device) is None and device.device_type in st.AGENTLESS_TYPES:
+    if monitor_probe_host(device) is None and not expects_agent(device):
         return "這台設備沒有探測埠也沒有 Agent，無法確認是否上線"
     return None
 
@@ -187,6 +187,16 @@ class WakeService:
                 deadline_at=now + timedelta(seconds=settings.wol_timeout_s),
             )
             session.add(task)
+            session.flush()
+            # Same transaction as the task. Only a wake that starts is recorded:
+            # a request answered with the one already running changes nothing.
+            record(
+                session,
+                requested_by,
+                AUDIT_WAKE_REQUESTED,
+                device.name,
+                f"任務 #{task.id}，來源 {source}",
+            )
             session.commit()
             session.refresh(task)
             return task, target

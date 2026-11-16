@@ -15,9 +15,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import record
-from app.core.auth import new_agent_token, require_dashboard_write, require_user
-from app.core.monitor import probe_host
-from app.core.status import AGENTLESS_TYPES
+from app.core.auth import (
+    agent_refusal,
+    new_agent_token,
+    require_dashboard_write,
+    require_user,
+    takes_agent,
+)
+from app.core.monitor import probe_target
 from app.core.timeutil import utcnow
 from app.models import (
     ACTIVE_TASK_STATUSES,
@@ -71,7 +76,6 @@ _SERVER_INDEX_COLUMN = "devices.is_server"
 
 
 def _out(device: Device) -> DeviceSettingsOut:
-    host = probe_host(device)
     return DeviceSettingsOut(
         id=device.id,
         name=device.name,
@@ -86,9 +90,9 @@ def _out(device: Device) -> DeviceSettingsOut:
         wol_enabled=device.wol_enabled,
         enabled=device.enabled,
         is_server=device.is_server,
-        takes_agent_token=_token_refusal(device) is None,
+        takes_agent_token=takes_agent(device),
         power_control=device.power_control,
-        probe_target=f"{host}:{device.probe_port}" if host else None,
+        probe_target=probe_target(device),
         created_at=device.created_at,
         updated_at=device.updated_at,
     )
@@ -97,15 +101,6 @@ def _out(device: Device) -> DeviceSettingsOut:
 def _apply(device: Device, data: DeviceSettingsIn) -> None:
     for field, value in data.model_dump().items():
         setattr(device, field, value)
-
-
-def _token_refusal(device: Device) -> str | None:
-    """Why this device gets no agent token, or None when it can have one."""
-    if device.is_server:
-        return "這台是 DeviceHub 伺服器，由伺服器自己採集，不需要 Agent Token"
-    if device.device_type in AGENTLESS_TYPES:
-        return "這類設備不使用 Agent"
-    return None
 
 
 def _server_taken(other_name: str | None = None) -> HTTPException:
@@ -314,7 +309,7 @@ def issue_agent_token(device_id: int, request: Request, user: User) -> IssuedTok
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
-        refusal = _token_refusal(device)
+        refusal = agent_refusal(device)
         if refusal:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, refusal)
         row, token = new_agent_token(device)

@@ -323,3 +323,44 @@ def test_a_database_newer_than_the_code_is_refused(db, capsys):
 
     assert cli.main(["list"]) == 1
     assert "does not know" in capsys.readouterr().err
+
+
+# ---------- DEVICEHUB_DB_PATH through a symbolic link ----------
+
+
+def _link_or_skip(link, target) -> None:
+    """A symbolic link to a file; skipped where none can be made (Windows
+    without developer mode or the privilege). CI on Linux always runs it."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symbolic link here: {exc}")
+
+
+def test_a_link_and_its_target_take_the_same_lock(tmp_path):
+    real = tmp_path / "real" / "devicehub.db"
+    real.parent.mkdir()
+    real.touch()
+    link = tmp_path / "linked" / "devicehub.db"
+    _link_or_skip(link, real)
+
+    held = dblock.acquire(link)
+    try:
+        with pytest.raises(dblock.DatabaseInUse):
+            dblock.acquire(real)
+    finally:
+        dblock.release(held)
+
+
+def test_restore_is_refused_while_the_server_runs_through_a_link(db, tmp_path, capsys):
+    run_migrations(_url(db))  # DEVICEHUB_DB_PATH of the CLI: the real file
+    link = tmp_path / "linked" / "devicehub.db"
+    _link_or_skip(link, db)
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    with TestClient(create_app(make_settings(tmp_path, db_path=link))):
+        assert cli.main(["restore", str(backup)]) == 1
+
+    assert "server is running" in capsys.readouterr().err

@@ -86,7 +86,12 @@ try {
     if ($Upload) {
         Write-Step "Uploading to $Upload"
         Invoke-Native ssh @($Upload, 'mkdir -p ~/devicehub/server/data/downloads')
-        Invoke-Native scp @($target, "${Upload}:~/devicehub/server/data/downloads/")
+        # Copy under a name the server ignores, then rename: a half-uploaded file
+        # is never offered as the newest installer. The name is only digits,
+        # dots and dashes, so single quotes keep it one word for the remote shell.
+        $name = Split-Path $target -Leaf
+        Invoke-Native scp @($target, "${Upload}:~/devicehub/server/data/downloads/$name.part")
+        Invoke-Native ssh @($Upload, "cd ~/devicehub/server/data/downloads && mv -f '$name.part' '$name'")
     }
 } finally {
     Pop-Location

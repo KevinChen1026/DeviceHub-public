@@ -364,5 +364,5 @@ def test_the_cli_issues_no_token_for_the_server_device(tmp_path, monkeypatch, ca
     capsys.readouterr()
 
     assert cli.main(["issue-token", "PI"]) == 1
-    # The same reason the 設定 page gives (api/settings.py `_token_refusal`).
+    # The same reason the 設定 page gives (core/auth.py `agent_refusal`).
     assert "DeviceHub 伺服器" in capsys.readouterr().err

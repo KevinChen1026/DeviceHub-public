@@ -12,8 +12,8 @@ from datetime import datetime
 
 from sqlalchemy import select
 
+from app.core.auth import takes_agent
 from app.core.state import MonitoredDevice
-from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
 from app.models import LOCATION_REMOTE, Device
 
@@ -49,9 +49,20 @@ def probe_host(device: Device) -> str | None:
     return device.lan_ip or device.tailscale_address or None
 
 
+def host_port(host: str, port: int) -> str:
+    """`host:port` as shown to the user; an IPv6 address goes in brackets
+    (`[fe80::1]:22`), since its own colons would run into the port's."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def probe_target(device: Device) -> str | None:
+    host = probe_host(device)
+    return host_port(host, device.probe_port) if host else None
+
+
 def expects_agent(device: Device) -> bool:
     """Whether reports are expected: from an agent, or from the server about itself."""
-    return device.is_server or device.device_type not in AGENTLESS_TYPES
+    return device.is_server or takes_agent(device)
 
 
 def _devices(session_factory) -> tuple[list[Device], list[int]]:
