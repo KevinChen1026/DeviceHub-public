@@ -2,6 +2,44 @@
 
 整個專案共用一個版本號（`VERSION`），伺服器、Agent 與安裝程式一起跳號。發版步驟見 README 的「發版」。
 
+## 未發版
+
+MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先修復。升級步驟與注意事項見該文件的「修復狀態」。
+
+### 伺服器
+
+- **還原**：`restore` 改用 SQLite 備份 API，`-wal` 裡的資料不再遺失；換檔只剩一次改名，中途被打斷不會留下空資料庫；`before-restore` 檔是單一完整的檔案。
+- **Schema 升級**：每個 migration 在自己的交易裡執行，失敗不留半套；升級前自動另存 `devicehub.db.before-upgrade-<版本>`。`devicehub-admin` 不再自動升級，新增 `devicehub-admin migrate`。
+- **Migration 0011**：`devices`、`api_tokens`、`tasks` 改用 AUTOINCREMENT，刪除後 id 不再被重用。
+- 超出範圍或 NaN／無限大的心跳回 422；一台設備寫不進去的資料不再讓所有設備的 flush 失敗。
+- 刪除設備後，進行中的探測或遲到的心跳不會再把它帶回記憶體。
+- 時鐘曾經超前時，未來時間的彙整不再擋住彙整，也不再讓未彙整的原始資料被清掉。
+- 喚醒任務的結果寫入失敗時會重試，過期的任務會被收尾，不再永遠卡在進行中；沒有探測埠的設備按喚醒一律送出封包。
+- 伺服器重啟後給 Agent 一個逾時長度的寬限期，不再多出假的「離線→上線」紀錄；停用的設備顯示為「未知（已停用監控）」。
+- 設備改成 DeviceHub 伺服器或 NAS 後，舊的 Agent Token 會被拒絕。
+- 備份：剛寫好的備份不會被自己的清理刪掉；NAS 複製有逾時（`DEVICEHUB_BACKUP_COPY_TIMEOUT_S`），掛載卡住不再拖住後續備份與關機。
+- 安全性：請求 body 上限 64 KB（`DEVICEHUB_MAX_BODY_BYTES`）；關閉 `/docs`、`/redoc`、`/openapi.json`；加上 CSP 等安全標頭；`DEVICEHUB_HOST` 不是 loopback 一律拒絕啟動；關閉 uvicorn access log。
+- `devicehub-admin add-device`／`set-device` 套用與設定頁相同的驗證；`revoke-token` 至少要 6 個字元的前綴，有歧義時不動作。
+- systemd unit：等待 `time-sync.target`，加上 `MemoryHigh=384M`、`MemoryMax=512M`。更新後要重新複製 unit 檔並 `daemon-reload`。
+
+### Dashboard
+
+- 設備清單頁對不在線的設備顯示「—」，不再顯示關機前的 CPU／RAM。
+- 探測埠、RDP 埠：全形數字自動轉半形，不是 1–65535 的數字會報錯而不是悄悄存成未設定。
+- 輪詢有 10 秒逾時，回到前景立即更新；錯誤橫幅依原因區分連不上、未登入或無權限、伺服器錯誤。
+- 「發行 Token」進行中不能重複點擊。
+
+### Windows Agent 與安裝程式
+
+- Agent 遇到非預期的伺服器回應或例外不再結束，原因會寫進 `agent.log`；網路類錯誤的重試間隔上限由 300 秒降為 40 秒。
+- 安裝程式鎖定 `C:\ProgramData\DeviceHub` 的權限（只有 SYSTEM 與 Administrators）；資料夾若是其他帳號建立的會拒絕使用。
+- 更新時伺服器連不到會沿用原本的 Token 並可重試；「保留設定」解除安裝後重裝會用到保留的設定。
+- `install-agent.cmd` 的自動提權修正。
+
+### power_bot
+
+- 取消關機按太晚時不再謊報「已取消」；`/abort` 與按鈕共用同一套判讀。`powerctl.ps1` 改為帶 BOM 的 UTF-8。Pi 與桌機兩邊要一起更新，Pi 上要多放 `powerlogic.py`。
+
 ## 0.5.2 — 2026-11-15
 
 ### Dashboard

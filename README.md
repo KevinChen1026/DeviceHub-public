@@ -6,7 +6,7 @@
 
 ## 目前進度
 
-Phase 1（MVP）已完成（0.5.0），目前版本見 `VERSION`。資料流程：
+Phase 1（MVP）的功能都已做完（0.5.0 起），目前版本見 `VERSION`。規劃書第 14 節的 Phase 1 還有 6 項驗證與補充沒有勾：`device_config` 資料模型、網路可達性加入 Tailscale 節點狀態、在 Pi 上實測桌機 Web 喚醒、在 Pi 上確認 CPU 溫度與系統碟寫入速率、實測一週的 microSD 寫入量、在 Pi 上完成一次還原測試。資料流程：
 
 ```
 Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶體狀態 ──每 60 秒──▶ SQLite
@@ -46,7 +46,7 @@ Pi 自己也是一台受監控的設備，但不裝 Agent：在設定頁編輯 P
 - `GET /api/settings/backups`：最近一次備份、本機保留的備份檔、是否該注意（`stale`）。
 - `POST /api/settings/backups`：立即備份，完成後回傳結果；寫入操作紀錄。
 
-到 0.5.0 為止，Phase 1（MVP）的功能都已完成。尚未包含：休眠判斷（需要 Agent 的休眠通知）、睡眠與關機等電源操作（Phase 3）、事件通知（Phase 4）。各階段的進度見規劃書第 14 節。
+到 0.5.0 為止，Phase 1（MVP）的功能都已做完，剩下的是上述 6 項（見規劃書第 14 節）。尚未包含：休眠判斷（需要 Agent 的休眠通知）、睡眠與關機等電源操作（Phase 3）、事件通知（Phase 4）。各階段的進度見規劃書第 14 節。
 
 ## 專案結構
 
@@ -122,13 +122,17 @@ uv run devicehub-admin list
 uv run devicehub-admin revoke-token dh_AbCdEfG
 ```
 
-還原備份（伺服器要先停止；目前的資料庫會改名保留）：
+還原備份（伺服器要先停止；目前的資料庫會另存一份 `devicehub.db.before-restore-<時間>`）：
 
 ```bash
 uv run devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
 ```
 
-資料庫 schema 由 Alembic 管理，伺服器與管理指令啟動時會自動升級到最新版本。
+資料庫 schema 由 Alembic 管理，伺服器啟動時自動升級到最新版本（升級前先另存 `devicehub.db.before-upgrade-<版本>`）。管理指令不會升級既有的資料庫，版本不符時會拒絕並說明；資料庫還不存在時會建立新的。伺服器停止時也可以手動升級：
+
+```bash
+uv run devicehub-admin migrate
+```
 
 ### 測試與程式碼檢查
 
@@ -173,8 +177,10 @@ uv run ruff format .
 4. 在 Pi 上執行 `scripts/update-devicehub.sh`；Agent 有改的話，在 Windows 建置並上傳安裝程式：
 
    ```powershell
-   .\deploy\windows\build-agent-installer.ps1 -Upload kevin-pi
+   .\deploy\windows\build-agent-installer.ps1 -Upload kevin@kevin-pi
    ```
+
+   `-Upload` 的值直接交給 `ssh` 與 `scp`，所以要寫成 `<使用者>@<Pi 的 Tailscale 名稱>`；只寫主機名稱時會用 Windows 帳號名登入而失敗。安裝程式會複製到 Pi 的 `~/devicehub/server/data/downloads/`（即 `DEVICEHUB_DOWNLOADS_DIR`）。
 
 ## 安全設計
 

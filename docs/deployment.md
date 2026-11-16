@@ -117,8 +117,10 @@ tailscale serve status
 ## 7. 註冊設備與發行 Token
 
 ```bash
-cd ~/devicehub && .venv/bin/devicehub-admin add-device KEVIN-LAPTOP --type laptop
+cd ~/devicehub && .venv/bin/devicehub-admin add-device KEVIN-LAPTOP --type laptop --location remote --tailscale kevin-laptop.<tailnet>.ts.net
 ```
+
+`--location` 一定要填：`home` 是與 Pi 同區網的設備，要同時給 `--lan-ip`；`remote` 是只經 Tailscale 連線的設備，要同時給 `--tailscale`（Tailscale IP 或 MagicDNS 名稱）。這些規則和 Dashboard「設定」頁相同，缺了會被拒絕並說明原因。設備也可以在「設定」頁新增。
 
 ```bash
 cd ~/devicehub && .venv/bin/devicehub-admin issue-token KEVIN-LAPTOP
@@ -126,13 +128,19 @@ cd ~/devicehub && .venv/bin/devicehub-admin issue-token KEVIN-LAPTOP
 
 ### 網路可達性探測
 
-設備要有「位址」和「探測埠」，伺服器才會檢查它連不連得上；沒設定的設備只看 Agent 心跳。桌機用 22（sshd），NAS 用 5000（DSM）：
+設備要有「位址」和「探測埠」，伺服器才會檢查它連不連得上；沒設定的設備只看 Agent 心跳。桌機用 22（sshd），NAS 用 5000（DSM）。`home` 設備探測 `--lan-ip`，`remote` 設備探測 `--tailscale`（Tailscale IP 或 MagicDNS 名稱）：
 
 ```bash
-cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-DESKTOP --address 192.168.1.20 --probe-port 22
+cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-DESKTOP --location home --lan-ip 192.168.1.20 --probe-port 22
 ```
 
-位址可以是區網 IP 或 Tailscale 的 MagicDNS 名稱。設定在下一次檢查（15 秒內）生效，不需要重啟服務。`--probe-port 0` 會關閉探測。`devicehub-admin list` 會列出每台設備目前的探測目標。
+遠端設備則是：
+
+```bash
+cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-LAPTOP --tailscale kevin-laptop.<tailnet>.ts.net --probe-port 22
+```
+
+`set-device` 至少要給 `--location`、`--lan-ip`、`--tailscale`、`--probe-port` 其中一個；`--lan-ip` 或 `--tailscale` 給空字串會清除該欄位（`home` 設備的 `--lan-ip`、`remote` 設備的 `--tailscale` 是必要的，不能清除）。設定在下一次檢查（15 秒內）生效，不需要重啟服務。`--probe-port 0` 會關閉探測。`devicehub-admin list` 會列出每台設備目前的探測目標。
 
 Token 只顯示一次。在該設備的 `agents/windows/.env` 中設定：
 
@@ -176,9 +184,21 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 ~/devicehub/scripts/update-devicehub.sh
 ```
 
-這個腳本會依序執行 `git pull --ff-only`、`uv sync --package devicehub-server --locked`、重啟 `devicehub-api`，最後確認服務狀態與 `/health`。任何一步失敗就會停止。
+這個腳本會依序執行 `git pull --ff-only`、`uv sync --package devicehub-server --locked`、重啟 `devicehub-api`，再每秒檢查一次 `/health`，最多等 60 秒。任何一步失敗就會停止；60 秒內沒有回應會印出 `journalctl` 指令讓你查原因。
 
-資料庫 schema 會在服務啟動時自動升級。
+資料庫 schema 會在服務啟動時自動升級：
+
+- 升級前先把資料庫完整複製一份到 `server/data/devicehub.db.before-upgrade-<原本的版本>`（單一檔案，旁邊不需要 `-wal`），只保留最近兩份。全新的資料庫不需要升級，不會產生這個檔。
+- 每個 migration 在自己的交易裡執行：中途失敗（錯誤、斷電）會整個復原，schema 停在上一個版本，修好後重啟就從同一個地方繼續。
+- 升級一直失敗、想退回去：先把程式碼退回舊版（`git checkout <舊版 tag>`、`uv sync --package devicehub-server --locked`），再照下面「還原」的步驟對 `devicehub.db.before-upgrade-<版本>` 執行 `restore`。
+
+`devicehub-admin` 的指令不會自己升級 schema。`git pull` 之後、重啟服務之前執行 `devicehub-admin list` 這類指令，會被拒絕並說明 schema 版本不符（那時舊版伺服器還在用這個資料庫）。重啟服務就會升級；要在服務停止的狀態下升級，用：
+
+```bash
+cd ~/devicehub && .venv/bin/devicehub-admin migrate
+```
+
+它和 `restore` 一樣，伺服器還在執行時會拒絕動作。
 
 ## 資料庫備份
 
@@ -289,7 +309,11 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
    cd ~/devicehub && .venv/bin/devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
    ```
 
-   指令會先檢查備份檔的完整性，把目前的資料庫（連同 `-wal`、`-shm`）改名為 `devicehub.db.before-restore-<時間>` 留在原地，再換上備份，並印出它做了什麼。檢查沒過就什麼都不會動。
+   指令會先檢查備份檔的完整性，用 SQLite 的備份 API 把它複製成 `devicehub.db.restoring` 並再檢查一次；接著把目前的資料庫（包含 `-wal` 裡還沒寫回主檔的內容）完整複製到 `devicehub.db.before-restore-<時間>`，刪掉舊的 `-wal`、`-shm`，最後用一次改名把 `.restoring` 換成 `devicehub.db`，並印出它做了什麼。檢查沒過就什麼都不會動。
+
+   `before-restore` 檔是單一、完整的檔案，可以單獨搬走或還原。只有目前的資料庫已經損壞、SQLite 讀不了的時候，才會原封不動地保留成 `before-restore-<時間>`、`…-wal`、`…-shm` 三個檔（指令會提示）；這三個要一起留著。
+
+   還原中途被打斷（斷電、Ctrl+C）時，`devicehub.db` 不是原本的資料庫就是還原後的資料庫，不會不見；再執行一次同樣的 `restore` 即可，留下的 `devicehub.db.restoring` 會被清掉。
 
 3. 啟動服務。比較舊的備份會在啟動時自動升級到目前的 schema：
 
@@ -309,15 +333,43 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 
    打開 Dashboard，確認設備都在、Agent 恢復回報，設定頁的「備份」卡片正常。
 
-5. 確定沒問題之後，刪掉留下來的舊資料庫：
+5. 還原錯了想換回去：停止服務，對 `devicehub.db.before-restore-<時間>` 再執行一次 `restore`（同一個指令，檔名換成它），再啟動服務。這一步也會把剛才還原的資料庫留成另一個 `before-restore` 檔。
+
+6. 確定沒問題、不會再換回去之後，才刪掉留下來的舊資料庫。先看清楚有哪些檔案，只刪 `before-restore` 開頭的，不要動 `devicehub.db`、`devicehub.db-wal`、`devicehub.db-shm`（服務執行中這兩個屬於正在使用的資料庫）：
 
    ```bash
-   rm ~/devicehub/server/data/devicehub.db.before-restore-*
+   ls -l ~/devicehub/server/data/
    ```
 
-   還原錯了想換回去：停止服務，對 `devicehub.db.before-restore-<時間>` 再執行一次 `restore`。
+   ```bash
+   rm ~/devicehub/server/data/devicehub.db.before-restore-<時間>*
+   ```
 
-換新的 microSD 或新的 Pi：照本文件第 1～5 節裝好（先不要啟動服務），掛上 NAS，直接對 NAS 上的備份執行第 2 步，再啟動服務。`.env` 不在備份裡，要從密碼管理器取回。
+### 換新的 microSD 或新的 Pi
+
+照下面的順序做。重點是服務先設成開機啟動但不要啟動，等備份還原好再啟動：
+
+1. 裝好作業系統、使用者 `kevin`，安裝 Tailscale 並登入同一個 tailnet，機器名稱沿用 `kevin-pi`（Dashboard 網址與各 Agent 的 `DEVICEHUB_AGENT_SERVER_URL` 都是這個名稱）。這些不在本儲存庫裡。HTTPS Certificates 是 tailnet 層級的設定，第 0 節做過就不用再做，只需要執行第 0 節的 `tailscale status --json` 確認。
+2. 第 1 節：安裝 uv。
+3. 第 2 節：產生新的 Deploy Key 並加到 GitHub（舊 Pi 的那把可以順便刪除），然後 clone。
+4. 第 3 節：`uv sync --package devicehub-server --locked`。
+5. 第 4 節：建立 `.env`。`.env` 不在備份也不在儲存庫裡，從密碼管理器取回舊的內容（包含 `DEVICEHUB_ALLOWED_USERS`、`DEVICEHUB_BACKUP_COPY_DIR`）；`chmod 600 .env`。
+6. 第 5 節：複製服務檔的指令照做，第二個指令改成不加 `--now`：
+
+   ```bash
+   sudo cp ~/devicehub/deploy/systemd/devicehub-api.service /etc/systemd/system/
+   ```
+
+   ```bash
+   sudo systemctl daemon-reload && sudo systemctl enable devicehub-api
+   ```
+
+   不要執行 `status` 與 `curl /health`，那是第 5 節後半、服務啟動後才做的。
+7. 第 6 節：`sudo tailscale serve --bg 8000`，再用 `tailscale serve status` 確認。服務還沒啟動時，網址暫時連不到是正常的。
+8. 掛上 NAS：做「第二份複本」的第 2～5 步（安裝 `cifs-utils`、建立掛載點、`/etc/devicehub-nas.cred`、fstab、確認 `findmnt`）。NAS 帳號與密碼不在儲存庫裡，從密碼管理器或 DSM 取得。本機備份在舊的 microSD 上，卡壞了就拿不到，所以要靠 NAS 上的複本。
+9. 還原：做「還原」的第 2 步，對 `/mnt/nas-devicehub/` 上最新的備份執行 `restore`（第 1 步的停止服務可跳過，服務還沒啟動；不要先啟動服務，否則會先建出一個空的資料庫）。
+10. 「還原」的第 3、4 步：`sudo systemctl start devicehub-api`，並確認 `/health`、Dashboard 與備份卡片。備份裡有 Token 雜湊，備份之前發行的 Token 不需要重新發行，Agent 會自己恢復回報。
+11. power_bot（`discord-power.service`）：它不是由本文件部署的，服務檔與 `DISCORD_TOKEN` 的保存位置都不在這個儲存庫裡（儲存庫只有程式碼 `power_bot/`），要照它原本在舊 Pi 上的方式另外重建。DeviceHub 不依賴它。
 
 每個 Phase 結束時至少做一次還原測試。
 
@@ -332,7 +384,11 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 | Agent 顯示 `server rejected the agent token` | Token 不是在 Pi 上發行的，或已被撤銷 |
 | 憑證錯誤 | Tailscale 後台尚未啟用 HTTPS Certificates |
 | 啟動時出現 `is in use by another DeviceHub server or a restore` | 同一個資料庫已經有一個伺服器在跑（或正在還原）。`systemctl status devicehub-api`、`pgrep -af devicehub-server` 找出另一個並停掉 |
+| 啟動時出現 `is missing, but ... holds what a restore left behind` | 上一次還原在換檔途中被打斷（舊版才會發生）。服務保持停止，執行 `devicehub-admin restore <同一份備份>` 完成還原，或對訊息裡的 `devicehub.db.before-restore-<時間>` 執行 `restore` 回到還原前 |
+| `devicehub-admin` 說 `the database schema is at ...` | 程式碼已更新但服務還沒重啟。`sudo systemctl restart devicehub-api`，或服務停止時執行 `devicehub-admin migrate` |
+| 更新後服務起不來，log 裡是 migration 錯誤 | schema 仍停在升級前的版本，沒有半套。修好後重啟；要退回舊版見「更新版本」，升級前的資料庫在 `devicehub.db.before-upgrade-<版本>` |
 | 設定頁「備份」顯示複本失敗、不是掛載點 | NAS 沒有掛上：`findmnt /mnt/nas-devicehub`、`sudo mount -a`，再按「立即備份」 |
+| 改了 `.env` 之後服務一直重啟（`systemctl status` 顯示 `activating (auto-restart)`） | `.env` 有打錯的值（例如數字欄位填了文字、`DEVICEHUB_BACKUP_TIME` 格式不對），伺服器一啟動就結束。服務檔是 `Restart=always`、`RestartSec=5`，沒有設重啟次數上限，所以每 5 秒重試一次、永遠不會停在 failed。`journalctl -u devicehub-api -n 50 --no-pager` 看最近的錯誤（會指出是哪個設定值）；想先讓它停下來就 `sudo systemctl stop devicehub-api`，改好 `.env` 再 `sudo systemctl start devicehub-api` |
 | `restore` 說伺服器還在執行 | `sudo systemctl stop devicehub-api`；確定已停止卻還是被拒絕，表示有別的程式佔用 `DEVICEHUB_PORT` |
 
 ## 已知限制
