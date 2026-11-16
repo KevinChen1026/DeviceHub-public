@@ -49,3 +49,10 @@ jobs:
       - name: Ruff format
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: uv run ruff format --check
+
+      # The dashboard's pure logic (server/app/static/js/pure.js); no npm, no
+      # browser. Needs Node 18+; the runner's own Node is used. The glob is
+      # expanded by the shell, which every Node version understands.
+      - name: JS unit tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: node --test server/tests_js/*.test.mjs

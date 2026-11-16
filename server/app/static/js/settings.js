@@ -4,7 +4,8 @@
 // server probes follows from the network location the user picks, never from
 // what an address looks like.
 
-import { TYPE_LABEL, el, formatDateTime, timeoutSignal, watchServerHealth } from "./core.js";
+import { TYPE_LABEL, el, formatDateTime, syncChildren, timeoutSignal, watchServerHealth } from "./core.js";
+import { AUDIT_EMPTY, actorLabel, applyAuditPage, errorMessages, fileSize, parsePort } from "./pure.js";
 
 // This page does not poll the API; keep the sidebar light honest with a light /health check.
 watchServerHealth();
@@ -181,25 +182,16 @@ function closeForm() {
   editingId = null;
 }
 
-/**
- * A port field as a number, null when left empty ("not set"), or undefined when
- * what was typed is not a port. Full-width digits ("２２") count as digits.
- */
+/** A port field as a number, null when empty, undefined when not a port (see parsePort). */
 function port(name) {
-  const value = field(name)
-    .value.trim()
-    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
-  if (value === "") return null;
-  if (!/^\d+$/.test(value)) return undefined;
-  const number = Number(value);
-  return number >= 1 && number <= 65535 ? number : undefined;
+  return parsePort(field(name).value);
 }
 
 /** Sentences for port fields that hold something other than a port; empty when fine. */
 function portErrors() {
   return ["probe_port", "rdp_port"]
     .filter((name) => port(name) === undefined)
-    .map((name) => `${FIELD_LABEL[name]}需為 1–65535 的數字，或留空代表不設定`);
+    .map((name) => `${FIELD_LABEL_FOR_PORTS[name]}需為 1–65535 的數字，或留空代表不設定`);
 }
 
 function payload() {
@@ -222,33 +214,7 @@ function payload() {
   };
 }
 
-const FIELD_LABEL = {
-  name: "名稱",
-  lan_ip: "區網 IP",
-  tailscale_address: "Tailscale 位址",
-  mac_address: "MAC 位址",
-  wol_broadcast: "WOL 廣播位址",
-  probe_port: "探測埠",
-  rdp_port: "RDP 埠",
-  network_location: "網路位置",
-};
-
-/** Turn a FastAPI error body into sentences for the form. */
-function errorMessages(status, body) {
-  if (typeof body?.detail === "string") return [body.detail];
-  if (Array.isArray(body?.detail)) {
-    return body.detail.map((item) => {
-      const message = String(item.msg ?? "").replace(/^Value error, /, "");
-      const name = item.loc?.[item.loc.length - 1];
-      const label = FIELD_LABEL[name];
-      if (item.type === "int_parsing" || item.type?.startsWith("less_than") || item.type?.startsWith("greater_than")) {
-        return `${label ?? name}需為 1–65535 的數字`;
-      }
-      return label && !message.includes(label) ? `${label}：${message}` : message;
-    });
-  }
-  return [`儲存失敗（HTTP ${status}）`];
-}
+const FIELD_LABEL_FOR_PORTS = { probe_port: "探測埠", rdp_port: "RDP 埠" };
 
 function showErrors(messages) {
   formError.replaceChildren(...messages.flatMap((m, i) => (i ? [el("br"), m] : [m])));
@@ -398,6 +364,25 @@ function showToken(token, deviceName) {
   reveal.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+/** The installer's SHA-256 in a form that wraps, selects with one click, and says how to check it. */
+function hashBlock(info) {
+  return el(
+    "div",
+    { className: "hash-block" },
+    el("span", { className: "hash-label" }, "SHA-256"),
+    el("code", { className: "hash num" }, info.sha256),
+    el(
+      "p",
+      { className: "section-note" },
+      "下載後可以核對：在檔案所在的資料夾執行 ",
+      el("code", {}, `certutil -hashfile ${info.file_name} SHA256`),
+      "，或在 PowerShell 執行 ",
+      el("code", {}, `Get-FileHash ${info.file_name}`),
+      "，結果要和上面一致。",
+    ),
+  );
+}
+
 /** Download link for the agent installer the Pi has, or how to put one there. */
 async function showInstallerLink(boxId) {
   const box = document.getElementById(boxId);
@@ -413,10 +398,10 @@ async function showInstallerLink(boxId) {
       );
       return;
     }
-    const size = (info.size_bytes / 1024 ** 2).toFixed(1);
     box.replaceChildren(
       el("a", { className: "button is-primary", href: info.url, download: info.file_name }, "下載安裝程式"),
-      el("span", { className: "num muted" }, `${info.file_name} · ${size} MB`),
+      el("span", { className: "num muted" }, `${info.file_name} · ${fileSize(info.size_bytes)}`),
+      info.sha256 ? hashBlock(info) : null,
     );
   } catch (error) {
     box.replaceChildren(el("span", { className: "faint" }, `無法確認安裝程式（${error.message}）。`));
@@ -506,31 +491,80 @@ const noAudit = document.getElementById("no-audit");
 
 function auditRow(entry) {
   const destructive = entry.action === "device_deleted" || entry.action === "token_removed";
+  const actor = el("td", { className: "muted" }, actorLabel(entry.actor));
+  actor.title = entry.actor;
   return el(
     "tr",
     {},
     el("td", { className: "num muted" }, when(entry.occurred_at)),
-    el("td", { className: "muted" }, entry.actor),
+    actor,
     el("td", { className: destructive ? "" : "muted" }, AUDIT_LABEL[entry.action] ?? entry.action),
     el("td", {}, entry.subject),
     el("td", { className: "muted" }, entry.detail ?? ""),
   );
 }
 
-async function loadAudit() {
+const AUDIT_PAGE = 100;
+const auditMore = document.getElementById("audit-more");
+const auditMoreButton = document.getElementById("audit-more-button");
+let audit = AUDIT_EMPTY;
+// Loading more and reloading must not overlap: both write `audit`.
+let auditBusy = false;
+let auditReloadWanted = false;
+
+function renderAudit() {
+  syncChildren(auditRows, ...audit.entries.map(auditRow));
+  noAudit.hidden = audit.entries.length > 0;
+  auditMore.hidden = !audit.hasMore;
+  auditMoreButton.disabled = auditBusy;
+}
+
+/** Fetch one page: the newest ("first", merged into what is loaded) or the next older one ("more"). */
+async function fetchAudit(mode) {
+  if (mode === "more" && !audit.hasMore) return;
+  if (auditBusy) {
+    // A reload asked for while a page is loading runs right after it.
+    if (mode === "first") auditReloadWanted = true;
+    return;
+  }
+  auditBusy = true;
+  auditMoreButton.disabled = true;
   try {
-    const response = await fetch("/api/settings/audit?limit=100", {
-      headers: { Accept: "application/json" },
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const { entries } = await response.json();
-    auditRows.replaceChildren(...entries.map(auditRow));
-    noAudit.hidden = entries.length > 0;
+    const query = new URLSearchParams({ limit: String(AUDIT_PAGE) });
+    if (mode === "more") query.set("before", String(audit.nextBefore));
+    const response = await fetch(`/api/settings/audit?${query}`, { headers: { Accept: "application/json" } });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (mode === "more" && response.status === 400) {
+        // The entry the cursor points at was removed by retention: start over from the newest page.
+        audit = AUDIT_EMPTY;
+        auditBusy = false;
+        await fetchAudit("first");
+        throw new Error(typeof body?.detail === "string" ? body.detail : "找不到這筆操作紀錄，請重新載入頁面");
+      }
+      throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    }
+    audit = applyAuditPage(audit, await response.json(), mode);
   } catch (error) {
     notice.hidden = false;
-    noticeText.textContent = `無法讀取操作紀錄（${error.message}）。`;
+    noticeText.textContent =
+      mode === "more" ? `無法載入更多操作紀錄（${error.message}）。` : `無法讀取操作紀錄（${error.message}）。`;
+  } finally {
+    auditBusy = false;
+    renderAudit();
+    if (auditReloadWanted) {
+      auditReloadWanted = false;
+      await fetchAudit("first");
+    }
   }
 }
+
+/** Reload after an action: the newest page again, merged so older pages already loaded stay. */
+function loadAudit() {
+  return fetchAudit("first");
+}
+
+auditMoreButton.addEventListener("click", () => fetchAudit("more"));
 
 // ---------- backups ----------
 
@@ -552,12 +586,6 @@ const BACKUP_POLL_MS = 2000;
 const BACKUP_WATCH_LIMIT_MS = 5 * 60_000;
 const BACKUP_REQUEST_LIMIT_MS = 60_000;
 let backupWatchTimer = null;
-
-function fileSize(bytes) {
-  if (bytes === null || bytes === undefined) return "—";
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-}
 
 /** One box of the summary row; `tone` is ok, warn or empty. */
 function backupCell(title, value, tone, detail) {

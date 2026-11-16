@@ -10,6 +10,10 @@
 // stretched with it.
 
 import { el } from "./core.js";
+import { bucketCentre, bucketLabel, chartYMax, niceMax, statusSpans, timeLabel, xTickLabels } from "./pure.js";
+
+// Scales and clamping live in pure.js (unit-tested); re-exported for the pages.
+export { niceMax, statusSpans, timeLabel };
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 // Internal coordinate width. Height is the chart's pixel height.
@@ -37,67 +41,6 @@ function segments(points, key) {
   }
   if (run.length) runs.push(run);
   return runs;
-}
-
-/** A rounded-up axis maximum: 1, 2 or 5 times a power of ten. */
-export function niceMax(value) {
-  if (!(value > 0)) return 1;
-  const power = 10 ** Math.floor(Math.log10(value));
-  for (const step of [1, 2, 5, 10]) {
-    if (value <= step * power) return step * power;
-  }
-  return 10 * power;
-}
-
-function pad(n) {
-  return String(n).padStart(2, "0");
-}
-
-/** Time label suited to the span shown: clock time within two days, else month/day. */
-export function timeLabel(t, spanMs) {
-  const d = new Date(t);
-  if (spanMs <= 2 * 86400e3) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return `${d.getMonth() + 1}/${d.getDate()}`;
-}
-
-/** Which bucket the hover readout is about: "14:05–14:10", "3/4 14:00–15:00" or "3/4". */
-function bucketLabel(t, bucketS, spanMs) {
-  const d = new Date(t);
-  const day = `${d.getMonth() + 1}/${d.getDate()}`;
-  if (bucketS >= 86400) return day;
-  const clock = (at) => `${pad(at.getHours())}:${pad(at.getMinutes())}`;
-  const range = `${clock(d)}–${clock(new Date(t + bucketS * 1000))}`;
-  return spanMs > 86400e3 ? `${day} ${range}` : range;
-}
-
-/**
- * Spans where the device had one of `statuses`, from status-history changes
- * (newest first, as the API returns them), clipped to [start, end].
- */
-export function statusSpans(changes, start, end, statuses = ["offline"]) {
-  const from = ms(start);
-  const to = ms(end);
-  const ordered = [...changes].sort((a, b) => ms(a.changed_at) - ms(b.changed_at));
-  const spans = [];
-  // Status at `from`: the target of the last change before it, else the
-  // source of the first change after it.
-  let current = null;
-  for (const change of ordered) {
-    if (ms(change.changed_at) <= from) current = change.to_status;
-  }
-  if (current === null && ordered.length) current = ordered[0].from_status;
-
-  let since = from;
-  for (const change of ordered) {
-    const at = ms(change.changed_at);
-    if (at <= from) continue;
-    if (at >= to) break;
-    if (statuses.includes(current)) spans.push({ from: since, to: at, status: current });
-    current = change.to_status;
-    since = at;
-  }
-  if (statuses.includes(current)) spans.push({ from: since, to, status: current });
-  return spans;
 }
 
 /**
@@ -131,28 +74,10 @@ export function lineChart(options) {
   const span = Math.max(1, end - start);
   const half = (bucketS * 1000) / 2;
 
-  let yMax = options.yMax;
-  if (yMax === undefined) {
-    let top = 0;
-    for (const s of series) {
-      for (const p of s.points) top = Math.max(top, (s.band ? p.max : p.avg) ?? 0);
-    }
-    // Nothing above zero (no data, or all zero): a made-up range that reads
-    // sensibly in the chart's own unit, not a 1 that formats like its half.
-    yMax = niceMax(top > 0 ? top : (options.emptyMax ?? 1));
-    // A tiny maximum can format identically at 0, half and full ("1 / 1 / 0");
-    // widen the scale until the three labels differ.
-    for (let i = 0; i < 6 && new Set([yMax, yMax / 2, 0].map((v) => format(v))).size < 3; i += 1) {
-      yMax = niceMax(yMax * 1.5);
-    }
-  }
+  const yMax = chartYMax({ series, yMax: options.yMax, emptyMax: options.emptyMax, format });
 
-  // Where a point sits: the middle of its bucket, kept inside the plot. The
-  // newest bucket is still filling, so its middle can lie past `end`; unclamped
-  // that point was drawn outside the plot and clipped away. The inset keeps the
-  // line's own width from being cut at the edge.
-  const inset = span * 0.003;
-  const centre = (t) => Math.min(Math.max(ms(t) + half, start + inset), end - inset);
+  // Where a point sits: the middle of its bucket, kept inside the plot.
+  const centre = (t) => bucketCentre(t, { start, end, bucketS });
   const x = (t) => ((centre(t) - start) / span) * VIEW_W;
   // Keep a pixel of room at both edges so 0 and the maximum are not clipped.
   const y = (v) => 1 + (1 - Math.min(Math.max(v / yMax, 0), 1)) * (height - 2);
@@ -232,11 +157,8 @@ export function lineChart(options) {
   );
   yAxis.style.height = `${height}px`;
 
-  const ticks = 4;
   const xAxis = el("div", { className: "chart-x num" });
-  for (let i = 0; i <= ticks; i += 1) {
-    xAxis.append(el("span", {}, timeLabel(start + (span * i) / ticks, span)));
-  }
+  for (const text of xTickLabels(start, end)) xAxis.append(el("span", {}, text));
 
   attachHover(area, { series, start, span, centre, format, bucketS });
 

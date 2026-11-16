@@ -2,6 +2,7 @@
 // readings, history chart, status changes, disks and connection details.
 
 import { legend, lineChart, statusSpans } from "./chart.js";
+import { historyChange } from "./pure.js";
 import {
   AGENT_LABEL,
   REASON_TEXT,
@@ -254,13 +255,11 @@ function renderDisks(body) {
 // ---------- history and chart ----------
 
 function changeLabel(change) {
-  return el(
-    "span",
-    {},
-    STATUS_LABEL[change.from_status] ?? change.from_status,
-    " → ",
-    el("span", { className: `status-text ${change.to_status}` }, STATUS_LABEL[change.to_status] ?? change.to_status),
-  );
+  const { reasonOnly, fromLabel, toLabel } = historyChange(change);
+  const now = (text) => el("span", { className: `status-text ${change.to_status}` }, text);
+  // Same status before and after: only the reason changed, so say that instead of "離線 → 離線".
+  if (reasonOnly) return el("span", {}, now(toLabel), "（原因改變）");
+  return el("span", {}, fromLabel, " → ", now(toLabel));
 }
 
 function reasonText(reason) {
