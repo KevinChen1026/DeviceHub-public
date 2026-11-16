@@ -50,6 +50,9 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 - 安裝程式鎖定 `C:\ProgramData\DeviceHub` 的權限（只有 SYSTEM 與 Administrators）；資料夾若是其他帳號建立的會拒絕使用。
 - 更新時伺服器連不到會沿用原本的 Token 並可重試；「保留設定」解除安裝後重裝會用到保留的設定。
 - `install-agent.cmd` 的自動提權修正。
+- Agent 啟動後約 2 秒就送出第一次心跳，不再等滿一個回報間隔。
+- 安裝程式：伺服器網址會整理成 `https://主機[:埠]`（貼上含路徑的網址也可以）；`http://` 會警告 Token 以明文傳送並要求確認；「再試一次」會重新啟動 Agent；沿用的回報間隔限制在 5–60 秒；記錄檔改在視窗內顯示，不再開啟提權的記事本；工作排程設為一般優先序。
+- 打包：Noto Sans TC 鎖定在 google/fonts 的特定 commit 並驗證 SHA-256；安裝程式附上三份字型的 OFL 授權文字。
 
 ### power_bot
 
