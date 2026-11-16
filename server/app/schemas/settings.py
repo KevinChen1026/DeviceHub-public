@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+import unicodedata
 from datetime import datetime
 from typing import Literal, Self
 
@@ -15,6 +16,38 @@ _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$", re.IGNORECASE)
 _MAC = re.compile(r"^[0-9a-f]{2}([:-]?)[0-9a-f]{2}(\1[0-9a-f]{2}){4}$", re.IGNORECASE)
 
 
+# Characters a name may not contain: controls and line breaks (Cc, Zl, Zp),
+# format characters such as zero-width spaces, joiners and direction marks
+# (Cf), and private-use and surrogate code points (Co, Cs). Names that look
+# the same must be the same name. Unassigned code points (Cn) are allowed: a
+# Python older than the user's keyboard would refuse new emoji.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
+# Space separators other than the plain space (no-break, ideographic, ...) are
+# allowed inside a name but strip() already removes them at either end. These
+# render as nothing or almost nothing, so they are refused as well.
+_HIDDEN_CHARS = frozenset("ᅟᅠㅤﾠ⠀")
+
+
+def normalize_name(value: str) -> str:
+    """A device name as stored: NFC, without surrounding whitespace."""
+    return unicodedata.normalize("NFC", value).strip()
+
+
+def name_problem(value: str) -> str | None:
+    """Why `value` cannot be a device name (shown to the user), or None."""
+    for char in value:
+        if unicodedata.category(char) in _HIDDEN_CATEGORIES or char in _HIDDEN_CHARS:
+            if char in "\r\n  ":
+                return "名稱不能包含換行"
+            return f"名稱不能包含看不見的字元或控制字元（U+{ord(char):04X}）"
+    return None
+
+
+def name_key(name: str) -> str:
+    """What two names must differ in to be different devices: case does not count."""
+    return normalize_name(name).casefold()
+
+
 def _blank_to_none(value):
     if isinstance(value, str):
         value = value.strip()
@@ -25,10 +58,13 @@ def _blank_to_none(value):
 class DeviceSettingsIn(BaseModel):
     """Everything the form edits. Addresses are stored exactly where given.
 
-    PUT /api/settings/devices/{id} replaces the whole record with this model:
-    a field left out is reset to its default here (empty address, the
-    default for the flags), not kept as it was. Send every field, as the
-    dashboard and `devicehub-admin` do; POST may leave optional ones out.
+    The body of POST /api/settings/devices, which may leave optional fields
+    out (they take the defaults here). PUT takes DeviceSettingsReplace, which
+    requires every field.
+
+    Names are NFC-normalised and stripped; one with a line break, control or
+    invisible character is refused. Two devices may not have names that
+    differ only in case (checked against the database, core/names.py).
     """
 
     name: str = Field(min_length=1, max_length=64)
@@ -52,7 +88,15 @@ class DeviceSettingsIn(BaseModel):
     @field_validator("name", mode="before")
     @classmethod
     def _strip_name(cls, value):
-        return value.strip() if isinstance(value, str) else value
+        return normalize_name(value) if isinstance(value, str) else value
+
+    @field_validator("name")
+    @classmethod
+    def _visible_name(cls, value: str) -> str:
+        bad = name_problem(value)
+        if bad:
+            raise ValueError(bad)
+        return value
 
     @field_validator("lan_ip", "tailscale_address", "mac_address", "wol_broadcast", mode="before")
     @classmethod
@@ -134,6 +178,26 @@ class DeviceSettingsIn(BaseModel):
         return self
 
 
+class DeviceSettingsReplace(DeviceSettingsIn):
+    """The body of PUT /api/settings/devices/{id}: every field, none optional.
+
+    PUT replaces the whole record, so a body that leaves a field out is
+    refused (422, one "missing" error per field) instead of quietly resetting
+    it. Same fields, constraints and validators as DeviceSettingsIn; only the
+    defaults are gone (tests/test_settings_put.py checks they stay in step).
+    """
+
+    lan_ip: str | None
+    tailscale_address: str | None = Field(max_length=255)
+    mac_address: str | None
+    wol_broadcast: str | None
+    probe_port: int | None = Field(ge=1, le=65535)
+    rdp_port: int | None = Field(ge=1, le=65535)
+    wol_enabled: bool
+    enabled: bool
+    is_server: bool
+
+
 class DeviceSettingsOut(BaseModel):
     id: int
     name: str
@@ -197,7 +261,12 @@ class AuditEntryOut(BaseModel):
 
 
 class AuditListOut(BaseModel):
+    # Newest first.
     entries: list[AuditEntryOut]
+    # Whether older entries exist beyond this page.
+    has_more: bool = False
+    # Pass as ?before= to get the next (older) page; null on the last page.
+    next_before: int | None = None
 
 
 class BackupOut(BaseModel):

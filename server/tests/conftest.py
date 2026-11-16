@@ -96,5 +96,18 @@ def heartbeat_body(**overrides) -> dict:
     return body
 
 
+def full_settings(body: dict) -> dict:
+    """A PUT /api/settings/devices/{id} body: `body` plus every field it leaves
+    out, at the default a POST would give it. PUT requires every field."""
+    from app.schemas.settings import DeviceSettingsIn
+
+    defaults = {
+        name: info.get_default()
+        for name, info in DeviceSettingsIn.model_fields.items()
+        if not info.is_required()
+    }
+    return {**defaults, **body}
+
+
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}

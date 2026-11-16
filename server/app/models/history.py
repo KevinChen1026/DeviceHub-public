@@ -7,7 +7,10 @@ from app.models.base import Base, UTCDateTime
 
 
 class StatusHistory(Base):
-    """One row per overall-status transition (plan 9.4)."""
+    """One row per overall-status transition (plan 9.4).
+
+    A row with from_status == to_status records a change of reason alone.
+    """
 
     __tablename__ = "status_history"
     __table_args__ = (

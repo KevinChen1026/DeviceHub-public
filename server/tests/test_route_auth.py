@@ -94,6 +94,7 @@ def test_route_table_is_what_the_cases_assume():
     assert len(USER_READS) >= 15
     assert {path for _, path in AGENT_ROUTES} == {
         "/api/agent/heartbeat",
+        "/api/agent/revoke",
         "/api/agent/whoami",
     }
 

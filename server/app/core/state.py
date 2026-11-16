@@ -9,7 +9,9 @@ device, and `flush()` writes one `metrics` row per window (plan 4.2, 9.5).
 
 The store also owns the overall status (plan 5.3). It is re-evaluated when a
 heartbeat arrives and on every monitor tick; each change is queued as a
-transition, which the caller flushes right away.
+transition, which the caller flushes right away. A change of reason alone
+(offline because the agent stopped, then because nothing answers at all) is
+a transition too, with the same status on both sides.
 
 A deleted device is remembered (`forget`), so that a monitor tick or heartbeat
 already under way when it was deleted cannot bring its entry back.
@@ -179,11 +181,13 @@ class StateStore:
         """Restore the last persisted state after a restart."""
         with session_factory() as session:
             rows = session.scalars(select(DeviceStatus)).all()
+            # Since when the overall status holds: rows where only the reason
+            # changed (from_status == to_status) do not count.
             changed = dict(
                 session.execute(
-                    select(StatusHistory.device_id, func.max(StatusHistory.changed_at)).group_by(
-                        StatusHistory.device_id
-                    )
+                    select(StatusHistory.device_id, func.max(StatusHistory.changed_at))
+                    .where(StatusHistory.from_status != StatusHistory.to_status)
+                    .group_by(StatusHistory.device_id)
                 ).all()
             )
         loaded_at = self._clock()
@@ -213,7 +217,7 @@ class StateStore:
     def record_heartbeat(
         self, device_id: int, token_id: int, heartbeat: Heartbeat, received_at: datetime
     ) -> bool:
-        """Store a heartbeat. Returns True when it changed the overall status."""
+        """Store a heartbeat. Returns True when it changed the status or its reason."""
         # received_at is the server clock: agent clocks are not trusted (plan 9.0).
         with self._lock:
             # A heartbeat authenticated just before its device was deleted.
@@ -355,6 +359,7 @@ class StateStore:
             for device_id in device_ids:
                 if device_id in self._forgotten:
                     continue
+                tracked = device_id in self._devices
                 live = self._devices.setdefault(device_id, LiveDevice())
                 if live.disabled:
                     continue
@@ -365,18 +370,23 @@ class StateStore:
                 live.consecutive_failures = 0
                 live.agent_status = st.AGENT_UNKNOWN
                 live.metrics = None
-                live.status_reason = st.REASON_DISABLED
                 live.dirty = True
-                if live.overall_status != st.UNKNOWN:
+                # Already unknown (no data yet) is still a change of reason, but
+                # not for a device never tracked before (created disabled).
+                if live.overall_status != st.UNKNOWN or (
+                    tracked and live.status_reason != st.REASON_DISABLED
+                ):
                     self._transitions.append(
                         Transition(
                             device_id, live.overall_status, st.UNKNOWN, st.REASON_DISABLED, now
                         )
                     )
                     self._trim_transitions()
-                    live.overall_status = st.UNKNOWN
-                    live.status_changed_at = now
+                    if live.overall_status != st.UNKNOWN:
+                        live.overall_status = st.UNKNOWN
+                        live.status_changed_at = now
                     changes += 1
+                live.status_reason = st.REASON_DISABLED
         return changes
 
     def mark_enabled(self, device_id: int) -> None:
@@ -423,21 +433,26 @@ class StateStore:
         return copy
 
     def _evaluate(self, device_id: int, live: LiveDevice, now: datetime) -> bool:
-        """Recompute the overall status. Caller holds the lock."""
+        """Recompute the overall status. Caller holds the lock.
+
+        Returns True when the status or only its reason changed; either is
+        queued as a transition (a reason-only one has from_status == to_status),
+        so the history never shows a stale reason. `status_changed_at` follows
+        the overall status alone.
+        """
         overall, reason = st.evaluate(live.network_status, live.agent_status, live.expects_agent)
         if overall == st.ONLINE:
             live.last_success_at = now
         elif overall != st.UNKNOWN:
             live.last_failure_at = now
-        if reason != live.status_reason:
-            live.status_reason = reason
-            live.dirty = True
-        if overall == live.overall_status:
+        if overall == live.overall_status and reason == live.status_reason:
             return False
         self._transitions.append(Transition(device_id, live.overall_status, overall, reason, now))
         self._trim_transitions()
-        live.overall_status = overall
-        live.status_changed_at = now
+        if overall != live.overall_status:
+            live.overall_status = overall
+            live.status_changed_at = now
+        live.status_reason = reason
         live.dirty = True
         return True
 

@@ -11,7 +11,7 @@ from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import record
@@ -23,6 +23,7 @@ from app.core.auth import (
     takes_agent,
 )
 from app.core.monitor import probe_target
+from app.core.names import clashing_name
 from app.core.timeutil import utcnow
 from app.models import (
     ACTIVE_TASK_STATUSES,
@@ -45,10 +46,12 @@ from app.schemas.settings import (
     DeviceSettingsIn,
     DeviceSettingsListOut,
     DeviceSettingsOut,
+    DeviceSettingsReplace,
     IssuedTokenOut,
     TokenListOut,
     TokenOut,
     TokensRemovedOut,
+    name_key,
 )
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -123,6 +126,19 @@ def _check_single_server(session, data: DeviceSettingsIn, device_id: int | None)
         raise _server_taken(other)
 
 
+def _check_name(session, name: str, device: Device | None) -> None:
+    """Refuse adding a device, or renaming one, to a name another device has in
+    any case. A device keeping its name (case aside) is not checked, so one
+    that already clashes from before this rule can still be edited."""
+    if device is not None and name_key(device.name) == name_key(name):
+        return
+    other = clashing_name(session, name, device.id if device is not None else None)
+    if other is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"已經有同名的設備「{other}」（名稱不分大小寫）"
+        )
+
+
 def _conflict(error: IntegrityError) -> HTTPException:
     """Which unique rule a failed commit broke: one server, or unique names."""
     if _SERVER_INDEX_COLUMN in str(error.orig):
@@ -147,6 +163,7 @@ def list_device_settings(request: Request, _user: User) -> DeviceSettingsListOut
 )
 def add_device(data: DeviceSettingsIn, request: Request, user: User) -> DeviceSettingsOut:
     with request.app.state.session_factory() as session:
+        _check_name(session, data.name, None)
         _check_single_server(session, data, None)
         device = Device()
         _apply(device, data)
@@ -169,13 +186,16 @@ def add_device(data: DeviceSettingsIn, request: Request, user: User) -> DeviceSe
     dependencies=[Depends(require_dashboard_write)],
 )
 def update_device(
-    device_id: int, data: DeviceSettingsIn, request: Request, user: User
+    device_id: int, data: DeviceSettingsReplace, request: Request, user: User
 ) -> DeviceSettingsOut:
-    """Replace the editable fields. The monitor uses them from its next tick."""
+    """Replace the editable fields; the body must have every one of them (422
+    naming each missing field otherwise). The monitor uses them from its next
+    tick."""
     with request.app.state.session_factory() as session:
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        _check_name(session, data.name, device)
         _check_single_server(session, data, device_id)
         old_name = device.name
         was_enabled = device.enabled
@@ -396,16 +416,49 @@ def remove_revoked_tokens(request: Request, user: User) -> TokensRemovedOut:
 # ---------- audit trail ----------
 
 
+AUDIT_PAGE_MAX = 500
+
+
 @router.get("/audit", response_model=AuditListOut)
 def list_audit(
-    request: Request, _user: User, limit: Annotated[int, Query(ge=1, le=500)] = 100
+    request: Request,
+    _user: User,
+    limit: Annotated[int, Query(ge=1, le=AUDIT_PAGE_MAX)] = 100,
+    before: Annotated[
+        int | None, Query(ge=1, description="next_before of the previous page")
+    ] = None,
 ) -> AuditListOut:
-    """Newest first."""
+    """Newest first, one page at a time.
+
+    Ordered by (occurred_at, id), both descending. `before` is an entry id,
+    normally the previous page's `next_before`: the page starts right after
+    that entry in this order. Keyset paging, so entries added meanwhile do not
+    shift later pages. `next_before` is null on the last page.
+    """
+    newest_first = (AuditLog.occurred_at.desc(), AuditLog.id.desc())
     with request.app.state.session_factory() as session:
-        entries = session.scalars(
-            select(AuditLog).order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc()).limit(limit)
-        ).all()
-        return AuditListOut(entries=list(entries))
+        query = select(AuditLog)
+        if before is not None:
+            cursor = session.get(AuditLog, before)
+            if cursor is None:
+                # Removed by the retention cleanup since the page was loaded.
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, "找不到這筆操作紀錄，請重新載入頁面"
+                )
+            query = query.where(
+                or_(
+                    AuditLog.occurred_at < cursor.occurred_at,
+                    and_(AuditLog.occurred_at == cursor.occurred_at, AuditLog.id < cursor.id),
+                )
+            )
+        rows = list(session.scalars(query.order_by(*newest_first).limit(limit + 1)))
+        has_more = len(rows) > limit
+        entries = rows[:limit]
+        return AuditListOut(
+            entries=entries,
+            has_more=has_more,
+            next_before=entries[-1].id if has_more else None,
+        )
 
 
 # ---------- backups ----------

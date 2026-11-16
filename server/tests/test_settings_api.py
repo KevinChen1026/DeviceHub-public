@@ -2,7 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import heartbeat_body, make_settings
+from conftest import full_settings, heartbeat_body, make_settings
 
 URL = "/api/settings/devices"
 WRITE = {"X-DeviceHub-Request": "1"}
@@ -59,7 +59,9 @@ def test_broadcast_address_is_kept_for_home_devices_only(client):
     body = client.post(URL, json=_home(wol_broadcast=" 192.168.0.255 "), headers=WRITE).json()
     assert body["wol_broadcast"] == "192.168.0.255"
 
-    cleared = client.put(f"{URL}/{body['id']}", json=_home(wol_broadcast=""), headers=WRITE)
+    cleared = client.put(
+        f"{URL}/{body['id']}", json=full_settings(_home(wol_broadcast="")), headers=WRITE
+    )
     assert cleared.json()["wol_broadcast"] is None
 
     bad = client.post(URL, json=_home(name="B", wol_broadcast="lan"), headers=WRITE)
@@ -111,7 +113,7 @@ def test_edit_moves_the_probe_with_the_location(client):
         URL, json=_home(tailscale_address="pc.tail1234.ts.net"), headers=WRITE
     ).json()["id"]
     data = _home(network_location="remote", tailscale_address="pc.tail1234.ts.net")
-    response = client.put(f"{URL}/{device_id}", json=data, headers=WRITE)
+    response = client.put(f"{URL}/{device_id}", json=full_settings(data), headers=WRITE)
     assert response.status_code == 200
     assert response.json()["probe_target"] == "pc.tail1234.ts.net:22"
     detail = client.get(f"/api/devices/{device_id}").json()
@@ -123,13 +125,13 @@ def test_edit_moves_the_probe_with_the_location(client):
 
 def test_disabled_devices_stay_in_the_settings_list(client):
     device_id = client.post(URL, json=_home(), headers=WRITE).json()["id"]
-    client.put(f"{URL}/{device_id}", json=_home(enabled=False), headers=WRITE)
+    client.put(f"{URL}/{device_id}", json=full_settings(_home(enabled=False)), headers=WRITE)
     assert [d["enabled"] for d in client.get(URL).json()["devices"]] == [False]
     assert client.get("/api/devices").json()["devices"] == []
 
 
 def test_edit_of_a_missing_device_is_404(client):
-    assert client.put(f"{URL}/999", json=_home(), headers=WRITE).status_code == 404
+    assert client.put(f"{URL}/999", json=full_settings(_home()), headers=WRITE).status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -237,11 +239,49 @@ def test_lan_ip_keeps_ordinary_and_loopback_addresses_and_broadcast_stays_allowe
     assert client.post(URL, json=body, headers=WRITE).status_code == 201
 
 
-def test_put_replaces_the_record_so_an_omitted_field_resets(client):
-    # Documented replace semantics: PUT is not a patch.
+def test_put_without_every_field_is_refused_and_changes_nothing(client):
+    # PUT replaces the record: a left-out field is an error, never a silent reset.
     device_id = client.post(URL, json=_home(), headers=WRITE).json()["id"]
-    body = _home()
+    body = full_settings(_home(name="RENAMED"))
     del body["rdp_port"]
-    del body["probe_port"]
+    del body["is_server"]
+    response = client.put(f"{URL}/{device_id}", json=body, headers=WRITE)
+    assert response.status_code == 422
+    missing = sorted(e["loc"][-1] for e in response.json()["detail"] if e["type"] == "missing")
+    assert missing == ["is_server", "rdp_port"]
+    device = client.get(URL).json()["devices"][0]
+    assert (device["name"], device["rdp_port"], device["probe_port"]) == ("DESKTOP", 3389, 22)
+
+
+def test_put_with_explicit_nulls_clears_the_fields(client):
+    device_id = client.post(URL, json=_home(), headers=WRITE).json()["id"]
+    body = full_settings(_home(rdp_port=None, probe_port=""))
     updated = client.put(f"{URL}/{device_id}", json=body, headers=WRITE).json()
     assert (updated["rdp_port"], updated["probe_port"]) == (None, None)
+
+
+def test_post_may_still_leave_optional_fields_out(client):
+    response = client.post(URL, json=_remote(), headers=WRITE)
+    assert response.status_code == 201
+    assert (response.json()["rdp_port"], response.json()["enabled"]) == (None, True)
+
+
+def test_the_put_model_matches_the_post_model_except_for_defaults():
+    from app.schemas.settings import DeviceSettingsIn, DeviceSettingsReplace
+
+    assert DeviceSettingsReplace.model_fields.keys() == DeviceSettingsIn.model_fields.keys()
+    for name, put in DeviceSettingsReplace.model_fields.items():
+        post = DeviceSettingsIn.model_fields[name]
+        assert put.is_required(), name
+        assert (put.annotation, put.metadata) == (post.annotation, post.metadata), name
+
+
+def test_put_runs_the_same_validators(client):
+    device_id = client.post(URL, json=_home(), headers=WRITE).json()["id"]
+    for bad in ({"probe_port": 70000}, {"lan_ip": "nope"}, {"name": "A​B"}):
+        response = client.put(f"{URL}/{device_id}", json=full_settings(_home(**bad)), headers=WRITE)
+        assert response.status_code == 422, bad
+    # Blank strings still mean "none", and the MAC is still normalised.
+    body = full_settings(_home(wol_broadcast="  ", mac_address="aa-bb-cc-dd-ee-01"))
+    updated = client.put(f"{URL}/{device_id}", json=body, headers=WRITE).json()
+    assert (updated["wol_broadcast"], updated["mac_address"]) == (None, "AA:BB:CC:DD:EE:01")

@@ -77,6 +77,54 @@ def _client(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _unauthorized() -> HTTPException:
+    # The Windows setup program looks for this exact text to tell "token no
+    # longer valid" from a 401 by a proxy in between (deploy/windows/setup/Core.cs
+    # RevokeAsync). tests/test_agent_revoke.py pins it.
+    return HTTPException(
+        status.HTTP_401_UNAUTHORIZED,
+        "invalid agent token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _valid_agent_token(session, request: Request, authorization: str | None) -> ApiToken:
+    """The agent token row for the bearer token, or 401: unknown, revoked,
+    expired, not an agent token, or no token at all."""
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        log.warning("agent request without bearer token from %s", _client(request))
+        raise _unauthorized()
+    row = session.scalar(select(ApiToken).where(ApiToken.token_hash == hash_token(token.strip())))
+    now = utcnow()
+    valid = (
+        row is not None
+        and row.token_type == TOKEN_TYPE_AGENT
+        and row.device_id is not None
+        and row.revoked_at is None
+        and (row.expires_at is None or row.expires_at > now)
+    )
+    if not valid:
+        log.warning("rejected agent token from %s", _client(request))
+        raise _unauthorized()
+    return row
+
+
+def require_agent_token(
+    request: Request, authorization: Annotated[str | None, Header()] = None
+) -> AgentIdentity:
+    """Any valid agent token, whatever the state of its device.
+
+    Only for POST /api/agent/revoke: giving up its own token is always safe,
+    so an agent being uninstalled from a disabled device, or from one changed
+    to the server or an agentless type, may still do it. Everything else
+    takes require_agent.
+    """
+    with request.app.state.session_factory() as session:
+        row = _valid_agent_token(session, request, authorization)
+        return AgentIdentity(token_id=row.id, device_id=row.device_id)
+
+
 def require_agent(
     request: Request, authorization: Annotated[str | None, Header()] = None
 ) -> AgentIdentity:
@@ -84,31 +132,8 @@ def require_agent(
 
     The device is taken from the token row, never from the request body.
     """
-    unauthorized = HTTPException(
-        status.HTTP_401_UNAUTHORIZED,
-        "invalid agent token",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        log.warning("agent request without bearer token from %s", _client(request))
-        raise unauthorized
-
     with request.app.state.session_factory() as session:
-        row = session.scalar(
-            select(ApiToken).where(ApiToken.token_hash == hash_token(token.strip()))
-        )
-        now = utcnow()
-        valid = (
-            row is not None
-            and row.token_type == TOKEN_TYPE_AGENT
-            and row.device_id is not None
-            and row.revoked_at is None
-            and (row.expires_at is None or row.expires_at > now)
-        )
-        if not valid:
-            log.warning("rejected agent token from %s", _client(request))
-            raise unauthorized
+        row = _valid_agent_token(session, request, authorization)
         device = session.get(Device, row.device_id)
         if device is None or not device.enabled:
             log.warning("agent token for disabled device from %s", _client(request))
@@ -181,7 +206,7 @@ def require_user(request: Request) -> str:
 
 
 # Sent by the dashboard's own scripts on every change request; why, see
-# require_dashboard_write. (The plan does not cover CSRF.)
+# require_dashboard_write (plan 11.2).
 CSRF_HEADER = "X-DeviceHub-Request"
 
 

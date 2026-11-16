@@ -144,7 +144,10 @@ def status_history(
     _user: Annotated[str, Depends(require_user)],
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> StatusHistoryOut:
-    """Status transitions of one device, newest first."""
+    """Status transitions of one device, newest first.
+
+    A change where only the reason changed has from_status == to_status.
+    """
     with request.app.state.session_factory() as session:
         if session.get(Device, device_id) is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")

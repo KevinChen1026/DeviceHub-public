@@ -19,6 +19,7 @@ uv run devicehub-admin migrate
 
 import argparse
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -38,6 +39,7 @@ from app.core.audit import CLI_ACTOR, record
 from app.core.auth import agent_refusal, new_agent_token
 from app.core.backup import integrity_problem
 from app.core.monitor import probe_target
+from app.core.names import clashing_name
 from app.core.timeutil import utcnow
 from app.database import (
     BEFORE_RESTORE,
@@ -67,6 +69,10 @@ from app.models import (
     Device,
 )
 from app.schemas.settings import DeviceSettingsIn
+
+# Sets of <database>.before-restore-<time> files kept; older ones are deleted
+# after a restore, like before-upgrade copies (database.BEFORE_UPGRADE_KEEP).
+BEFORE_RESTORE_KEEP = 2
 
 
 def _fail(message: str) -> int:
@@ -124,8 +130,9 @@ def add_device(session, args) -> int:
     )
     if data is None:
         return 1
-    if session.scalar(select(Device).where(Device.name == data.name)):
-        return _fail(f"device {data.name!r} already exists")
+    other = clashing_name(session, data.name)
+    if other is not None:
+        return _fail(f"device {other!r} already exists (names are compared ignoring case)")
     device = Device()
     _apply(device, data)
     session.add(device)
@@ -368,6 +375,38 @@ def _keep_current(db_path: Path) -> list[str]:
     return kept
 
 
+def _before_restore_sets(db_path: Path) -> dict[str, list[Path]]:
+    """<database>.before-restore-<time> files by <time>; a set is the file plus
+    the -wal and -shm kept beside it when it was copied byte for byte."""
+    pattern = re.compile(re.escape(db_path.name + BEFORE_RESTORE) + r"(\d{8}-\d{6})(-wal|-shm)?")
+    sets: dict[str, list[Path]] = {}
+    for path in db_path.parent.glob(db_path.name + BEFORE_RESTORE + "*"):
+        match = pattern.fullmatch(path.name)
+        if match and path.is_file():
+            sets.setdefault(match.group(1), []).append(path)
+    return sets
+
+
+def _prune_before_restore(db_path: Path, protected: set[Path]) -> list[str]:
+    """Delete all but the newest BEFORE_RESTORE_KEEP sets. Returns the names removed.
+
+    Newest by the time in the name. A set holding a protected file (the one
+    just written, the backup just restored from) is never deleted.
+    """
+    sets = _before_restore_sets(db_path)
+    removed = []
+    for stamp in sorted(sets, reverse=True)[BEFORE_RESTORE_KEEP:]:
+        files = sets[stamp]
+        if any(path.resolve() in protected for path in files):
+            continue
+        for path in sorted(files):
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+    if removed:
+        fsync_dir(db_path.parent)
+    return removed
+
+
 def _swap_in(incoming: Path, db_path: Path) -> list[str]:
     kept = _keep_current(db_path)
     # Whatever was in the -wal is in the database (and in the copy above) now.
@@ -420,6 +459,13 @@ def restore(settings: Settings, args) -> int:
         if not _looks_like_devicehub(incoming):
             return _fail(f"{backup.name} is not a DeviceHub database, nothing changed")
         kept = _swap_in(incoming, db_path)
+        # The restore is done; a failure to tidy up does not undo it.
+        try:
+            protected = {backup, *(db_path.parent / name for name in kept)}
+            pruned = _prune_before_restore(db_path, {p.resolve() for p in protected})
+        except OSError as exc:
+            pruned = []
+            print(f"warning: could not remove older {BEFORE_RESTORE.strip('.-')} files: {exc}")
     except _Refused as exc:
         return _fail(str(exc))
     except (OSError, sqlite3.Error) as exc:
@@ -435,6 +481,11 @@ def restore(settings: Settings, args) -> int:
         print(f"kept the previous database in {db_path.parent} as: {', '.join(kept)}")
     else:
         print("there was no previous database")
+    if pruned:
+        print(
+            f"removed older copies (only the newest {BEFORE_RESTORE_KEEP} are kept): "
+            f"{', '.join(pruned)}"
+        )
     print(f"restored {backup} -> {db_path}")
     print("start the server now (sudo systemctl start devicehub-api); it brings an older")
     print("backup up to the current schema on startup.")

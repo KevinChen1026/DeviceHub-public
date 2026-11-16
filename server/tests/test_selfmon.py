@@ -14,6 +14,7 @@ from app.core.rollup import Maintenance
 from app.core.selfmon import SelfMonitor
 from app.core.timeutil import utcnow
 from app.models import ApiToken, AuditLog, Device, DeviceStatus, Metric, MetricRollup
+from conftest import full_settings
 from devicehub_shared import PROTOCOL_VERSION
 from devicehub_shared.collector import Collector
 
@@ -283,17 +284,24 @@ def test_a_second_server_is_refused_until_the_first_is_unticked(client):
 
     # Editing an existing device into a second server is refused the same way.
     second = client.post(SETTINGS_URL, json={**other, "is_server": False}, headers=WRITE).json()
-    refused = client.put(f"{SETTINGS_URL}/{second['id']}", json=other, headers=WRITE)
+    refused = client.put(f"{SETTINGS_URL}/{second['id']}", json=full_settings(other), headers=WRITE)
     assert refused.status_code == 409
     assert "「PI」" in refused.json()["detail"]
 
     # Saving the server itself again is not a conflict with itself.
-    assert client.put(f"{SETTINGS_URL}/{first['id']}", json=_pi(), headers=WRITE).status_code == 200
+    assert (
+        client.put(
+            f"{SETTINGS_URL}/{first['id']}", json=full_settings(_pi()), headers=WRITE
+        ).status_code
+        == 200
+    )
 
     # Untick the first, then the second may take over.
-    unticked = client.put(f"{SETTINGS_URL}/{first['id']}", json=_pi(is_server=False), headers=WRITE)
+    unticked = client.put(
+        f"{SETTINGS_URL}/{first['id']}", json=full_settings(_pi(is_server=False)), headers=WRITE
+    )
     assert unticked.status_code == 200
-    moved = client.put(f"{SETTINGS_URL}/{second['id']}", json=other, headers=WRITE)
+    moved = client.put(f"{SETTINGS_URL}/{second['id']}", json=full_settings(other), headers=WRITE)
     assert moved.status_code == 200 and moved.json()["is_server"] is True
 
     with client.app.state.session_factory() as session:
@@ -318,6 +326,8 @@ def test_a_lost_race_for_the_flag_is_explained(client, admin, monkeypatch):
 
     admin.add_device("PI", "raspberry_pi", is_server=True)
     monkeypatch.setattr(settings_api, "_check_single_server", lambda *args: None)
+    # So that the database's unique index is what catches the duplicate name.
+    monkeypatch.setattr(settings_api, "_check_name", lambda *args: None)
 
     refused = client.post(SETTINGS_URL, json=_pi(name="PI-2"), headers=WRITE)
     assert refused.status_code == 409

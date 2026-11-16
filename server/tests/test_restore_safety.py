@@ -362,3 +362,84 @@ def test_restore_is_refused_while_the_server_runs_through_a_link(db, tmp_path, c
         assert cli.main(["restore", str(backup)]) == 1
 
     assert "server is running" in capsys.readouterr().err
+
+
+# ---------- older before-restore copies are pruned ----------
+
+
+def _fake_set(db, stamp: str, *suffixes: str) -> list:
+    paths = [db.with_name(f"devicehub.db.before-restore-{stamp}{s}") for s in ("", *suffixes)]
+    for path in paths:
+        path.write_bytes(b"old copy")
+    return paths
+
+
+def _before_restore_names(db) -> list[str]:
+    return sorted(p.name for p in db.parent.glob("devicehub.db.before-restore-*"))
+
+
+def test_restore_keeps_only_the_newest_two_before_restore_sets(db, tmp_path, capsys):
+    run_migrations(_url(db))
+    oldest = _fake_set(db, "20200101-000000")
+    older = _fake_set(db, "20200102-000000", "-wal", "-shm")
+    newer = _fake_set(db, "20200103-000000")
+    unrelated = db.with_name("devicehub.db.before-restore-notes.txt")
+    unrelated.write_text("mine")
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+
+    out = capsys.readouterr().out
+    for path in [*oldest, *older]:
+        assert not path.exists()
+        assert path.name in out
+    assert "removed older copies" in out
+    assert newer[0].exists() and unrelated.exists()
+    names = _before_restore_names(db)
+    written = [n for n in names if not n.startswith("devicehub.db.before-restore-2020")]
+    # The one just written (one file) and the newest older one, plus the stray file.
+    assert len(written) == 2 and unrelated.name in written
+    assert newer[0].name in names
+
+
+def test_restore_never_prunes_the_file_it_restored_from(db, tmp_path, capsys):
+    run_migrations(_url(db))
+    source = db.with_name("devicehub.db.before-restore-20200101-000000")
+    run_migrations(_url(source))
+    middle = _fake_set(db, "20200102-000000")
+    newest = _fake_set(db, "20200103-000000")
+
+    assert cli.main(["restore", str(source)]) == 0
+
+    assert source.exists()
+    assert not middle[0].exists()
+    assert newest[0].exists()
+    assert len(_before_restore_names(db)) == 3
+
+
+def test_restore_never_prunes_the_copy_it_just_wrote(db, tmp_path, capsys):
+    # A clock set back: the copy just written sorts as the oldest.
+    run_migrations(_url(db))
+    future = [_fake_set(db, "29990101-000000")[0], _fake_set(db, "29990102-000000")[0]]
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+
+    assert "removed older copies" not in capsys.readouterr().out
+    assert all(path.exists() for path in future)
+    assert len(_before_restore_names(db)) == 3
+
+
+def test_a_failure_to_prune_does_not_fail_the_restore(db, tmp_path, capsys, monkeypatch):
+    run_migrations(_url(db))
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    def broken(*_args):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(cli, "_prune_before_restore", broken)
+    assert cli.main(["restore", str(backup)]) == 0
+    assert "could not remove older before-restore files" in capsys.readouterr().out

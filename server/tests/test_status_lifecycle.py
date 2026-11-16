@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.core.monitor import run_checks
 from app.core.timeutil import utcnow
 from app.main import create_app
-from conftest import Admin, bearer, heartbeat_body, make_settings
+from conftest import Admin, bearer, full_settings, heartbeat_body, make_settings
 
 HEARTBEAT_URL = "/api/agent/heartbeat"
 SETTINGS_URL = "/api/settings/devices"
@@ -112,7 +112,9 @@ def test_disabling_moves_the_status_to_unknown_and_reenabling_starts_clean(clien
     client.post(HEARTBEAT_URL, json=heartbeat_body(), headers=bearer(token))
     assert detail(client, device_id)["status"] == "online"
 
-    client.put(f"{SETTINGS_URL}/{device_id}", json=_laptop(enabled=False), headers=WRITE)
+    client.put(
+        f"{SETTINGS_URL}/{device_id}", json=full_settings(_laptop(enabled=False)), headers=WRITE
+    )
 
     shown = detail(client, device_id)
     assert (shown["status"], shown["status_reason"], shown["agent_status"]) == (
@@ -125,7 +127,9 @@ def test_disabling_moves_the_status_to_unknown_and_reenabling_starts_clean(clien
     # Later ticks leave it alone.
     assert tick(client, utcnow() + timedelta(minutes=5)) == 0
 
-    client.put(f"{SETTINGS_URL}/{device_id}", json=_laptop(enabled=True), headers=WRITE)
+    client.put(
+        f"{SETTINGS_URL}/{device_id}", json=full_settings(_laptop(enabled=True)), headers=WRITE
+    )
     # The last heartbeat is minutes old: that is not held against a device that
     # was not being monitored.
     assert tick(client, utcnow() + timedelta(minutes=5)) == 0
@@ -163,11 +167,15 @@ def test_disabled_state_survives_a_restart(tmp_path):
         device_id = first.post(SETTINGS_URL, json=_laptop(), headers=WRITE).json()["id"]
         token = Admin(first).issue_token(device_id)
         first.post(HEARTBEAT_URL, json=heartbeat_body(), headers=bearer(token))
-        first.put(f"{SETTINGS_URL}/{device_id}", json=_laptop(enabled=False), headers=WRITE)
+        first.put(
+            f"{SETTINGS_URL}/{device_id}", json=full_settings(_laptop(enabled=False)), headers=WRITE
+        )
 
     with TestClient(create_app(settings)) as second:
         assert tick(second) == 0
-        second.put(f"{SETTINGS_URL}/{device_id}", json=_laptop(enabled=True), headers=WRITE)
+        second.put(
+            f"{SETTINGS_URL}/{device_id}", json=full_settings(_laptop(enabled=True)), headers=WRITE
+        )
         second.post(HEARTBEAT_URL, json=heartbeat_body(), headers=bearer(token))
         assert history(second, device_id) == [
             ("unknown", "online", "all_ok"),
