@@ -12,6 +12,9 @@
 ;     silent uninstaller the setup app calls when uninstalling
 ;   - removes the folders of the old PowerShell-based install
 ;
+; It never creates {commonappdata}\DeviceHub (settings and logs): the setup app
+; does, with a locked-down access list.
+;
 ; Defines passed by the build script: AppVersion, AgentDir, SetupExe, OutputDir, IconFile.
 
 #ifndef AppVersion
@@ -57,5 +60,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{commonappdata}\DeviceHub\python"
 Type: filesandordirs; Name: "{commonappdata}\DeviceHub\agent"
 
-[Dirs]
-Name: "{commonappdata}\DeviceHub\logs"
+; No [Dirs] entry for {commonappdata}\DeviceHub: Inno's Permissions can only add
+; access, not turn off the inherited "Users may create files" from ProgramData.
+; The setup app creates and locks that folder (SYSTEM + Administrators only,
+; inheritance off, owner Administrators) before running this engine, and creates
+; logs\ inside it; see DataFolder in deploy/windows/setup/Core.cs.

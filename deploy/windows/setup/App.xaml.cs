@@ -66,7 +66,8 @@ namespace DeviceHubSetup
         void OnUnexpectedError(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
         {
             string log = Path.Combine(Path.GetTempPath(), "DeviceHubSetup-error.log");
-            try { File.AppendAllText(log, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {Paths.Version}\r\n{e.Exception}\r\n\r\n"); }
+            string at = DateTime.Now.ToString("yyyy'-'MM'-'dd HH':'mm':'ss", System.Globalization.CultureInfo.InvariantCulture);
+            try { File.AppendAllText(log, $"{at} {Paths.Version}\r\n{e.Exception}\r\n\r\n"); }
             catch { }
             MessageBox.Show(
                 $"安裝程式發生未預期的錯誤：{e.Exception.Message}\n\n詳細內容已存到 {log}",

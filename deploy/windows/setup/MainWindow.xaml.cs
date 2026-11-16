@@ -17,14 +17,23 @@ namespace DeviceHubSetup
     {
         static readonly string[] InstallSteps = { "歡迎", "連線設定", "確認", "安裝", "完成" };
         static readonly string[] UpdateSteps = { "偵測到舊版", "更新", "完成" };
+        static readonly string[] ReinstallSteps = { "沿用設定", "安裝", "完成" };
+        const string ExpiredNote = "這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。";
 
-        // Install: a new computer. Update: the agent is already here.
+        // Install: a new computer. Update: this computer has saved settings to carry over, either
+        // with the agent installed or (reinstalling) kept by an uninstall with 「保留設定」.
         bool updating;
+        bool reinstalling;
         bool busy;
         // What this computer already had, and the device its saved token belongs to
-        // (null when there was no install or the saved token no longer works).
+        // (null when there was no install, the saved token no longer works, or it could not be checked).
         AgentSettings saved;
         DeviceInfo savedDevice;
+        // Why the saved settings could not be checked (server unreachable): they are offered unverified.
+        string savedProblem;
+
+        string[] Steps => !updating ? InstallSteps : reinstalling ? ReinstallSteps : UpdateSteps;
+        string Verb => updating && !reinstalling ? "更新" : "安裝";
         // What this run will install with; `device` is set once the server confirmed url + token.
         string url = "";
         string token = "";
@@ -94,8 +103,11 @@ namespace DeviceHubSetup
             verifiedDevice.SecondsSinceSeen = 12;
             savedDevice = verifiedDevice;
             ShowUpdate(); await Shot("update-detected");
-            savedDevice = null; token = "";
-            ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+            savedDevice = null; savedProblem = "連不到這個網址（10 秒內沒有回應）。這台電腦的 Tailscale 有開著並登入嗎？";
+            ShowUpdate(); await Shot("update-unverified");
+            reinstalling = true; ShowUpdate(); await Shot("reinstall-unverified");
+            reinstalling = false; savedProblem = null; token = "";
+            ShowConnect(ExpiredNote);
             await Shot("update-token-expired");
             // The real flow gets the device back from confirming the new token.
             device = verifiedDevice; token = goodToken;
@@ -476,29 +488,61 @@ namespace DeviceHubSetup
         {
             Rail(InstallSteps, 0);
             Page("DeviceHub Agent", "正在檢查這台電腦…");
+            // Settings in a folder another account could have made or written are not used at all.
+            string problem = await Task.Run(() => DataFolder.Problem());
+            if (problem != null)
+            {
+                ShowUnsafeFolder(problem);
+                return;
+            }
             saved = AgentSettings.Load();
-            if (!Installed.Exists || saved == null || string.IsNullOrEmpty(saved.Url) || string.IsNullOrEmpty(saved.Token))
+            if (saved == null || string.IsNullOrEmpty(saved.Url) || string.IsNullOrEmpty(saved.Token))
             {
                 ShowWelcome();
                 return;
             }
 
+            // Installed: an update. Not installed but settings kept by 「保留設定」: a reinstall
+            // that carries them over the same way.
             updating = true;
+            reinstalling = !Installed.Exists;
+            await CheckSavedAsync();
+        }
+
+        /// <summary>Ask the server about the saved URL and token, then show what fits.</summary>
+        async Task CheckSavedAsync()
+        {
+            Rail(Steps, 0);
+            Page(reinstalling ? "重新安裝 DeviceHub Agent" : "更新 DeviceHub Agent", "正在向伺服器確認這台電腦原本的設定…");
             url = saved.Url;
+            token = saved.Token;
             var check = await Server.CheckAsync(saved.Url, saved.Token);
+            savedDevice = check.Ok ? check.Device : null;
+            savedProblem = null;
             if (check.Ok)
             {
-                savedDevice = check.Device;
                 ShowUpdate();
             }
-            else if (!check.ServerOk)
+            else if (check.TokenRejected)
             {
-                ShowConnect($"無法確認這台電腦原本的設定：{check.ServerProblem}");
+                // Only a 401/403 means the token itself is no good.
+                token = "";
+                ShowConnect(ExpiredNote);
             }
             else
             {
-                ShowConnect("這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。");
+                // Server unreachable or not answering properly: the token is probably still fine.
+                savedProblem = check.ServerOk ? check.TokenProblem : check.ServerProblem;
+                ShowUpdate();
             }
+        }
+
+        void ShowUnsafeFolder(string problem)
+        {
+            Rail(InstallSteps, 0);
+            Page("設定資料夾不安全", "安裝程式沒有變更這台電腦上的任何東西。");
+            PageBody.Children.Add(Banner(problem, warn: true));
+            Foot("關閉", Close, "BtnPrimary").Focus();
         }
 
         // ---------------------------------------------------------------- pages: install
@@ -506,6 +550,7 @@ namespace DeviceHubSetup
         void ShowWelcome()
         {
             updating = false;
+            reinstalling = false;
             Rail(InstallSteps, 0);
             Page("安裝 DeviceHub Agent", "Agent 會在這台電腦背景執行，每 15 秒把 CPU、記憶體、磁碟和網路狀態回報給你的 DeviceHub 伺服器。");
             PageBody.Children.Add(Card(Rows(
@@ -521,7 +566,7 @@ namespace DeviceHubSetup
         {
             device = null;
             connectNote = note;
-            Rail(updating ? UpdateSteps : InstallSteps, updating ? 0 : 1);
+            Rail(Steps, updating ? 0 : 1);
             Page(updating && note != null ? "需要新的 Token" : "連線到 DeviceHub");
             if (note != null) PageBody.Children.Add(Banner(note, warn: true));
             else PageBody.Children.Add(Text("貼上 Dashboard「設定」頁顯示的網址和 Token。按「確認」時會先向伺服器確認，沒問題才會繼續。", "#A3AAB2", 13, top: 6));
@@ -569,10 +614,10 @@ namespace DeviceHubSetup
             FootNote.Text = "可以用 Ctrl+V 或右鍵貼上";
             Button back = null;
             // Back goes to the page this one was reached from: the welcome page on a new
-            // install, the update page when the saved settings still work. Otherwise this is
-            // the first page, so there is only 取消.
+            // install, the update page when the saved settings still work or could not be
+            // checked. Otherwise this is the first page, so there is only 取消.
             if (!updating) back = Foot("上一步", ShowWelcome);
-            else if (savedDevice != null) back = Foot("上一步", ShowUpdate);
+            else if (savedDevice != null || savedProblem != null) back = Foot("上一步", ShowUpdate);
             else Foot("取消", Close);
             var confirm = Foot("確認", null, "BtnPrimary");
 
@@ -661,8 +706,8 @@ namespace DeviceHubSetup
 
         void ShowReady()
         {
-            Rail(updating ? UpdateSteps : InstallSteps, updating ? 0 : 2);
-            Page(updating ? "準備更新" : "準備安裝", "確認下面的內容，按「" + (updating ? "更新" : "安裝") + "」開始。");
+            Rail(Steps, updating ? 0 : 2);
+            Page("準備" + Verb, "確認下面的內容，按「" + Verb + "」開始。");
             PageBody.Children.Add(Card(Rows(
                 Row("設備", device.Name),
                 Row("伺服器", url, mono: true),
@@ -672,7 +717,7 @@ namespace DeviceHubSetup
                 Row("回報間隔", "15 秒"))));
             PageBody.Children.Add(Text("Token 只存在這台電腦的 agent.env，只有系統管理員能讀取。", "#8A919A", 12, top: 12));
             Foot("上一步", () => ShowConnect(connectNote));
-            Foot(updating ? "更新" : "安裝", () => _ = InstallAsync(), "BtnPrimary").Focus();
+            Foot(Verb, () => _ = InstallAsync(), "BtnPrimary").Focus();
         }
 
         // ---------------------------------------------------------------- pages: update
@@ -685,27 +730,57 @@ namespace DeviceHubSetup
             url = saved.Url;
             token = saved.Token;
             device = savedDevice;
-            Rail(UpdateSteps, 0);
-            Page("更新 DeviceHub Agent", "這台電腦已經裝過 Agent。更新只會換掉程式，伺服器網址和 Token 照舊沿用。");
-            string seen = device.SecondsSinceSeen == null ? "尚未回報"
-                : device.SecondsSinceSeen < 90 ? $"{device.SecondsSinceSeen:0} 秒前"
-                : device.SecondsSinceSeen < 5400 ? $"{device.SecondsSinceSeen / 60:0} 分鐘前" : $"{device.SecondsSinceSeen / 3600:0} 小時前";
+            bool verified = device != null;
+            Rail(Steps, 0);
+            Page(reinstalling ? "重新安裝 DeviceHub Agent" : "更新 DeviceHub Agent",
+                reinstalling ? "這台電腦保留了上次解除安裝時的設定，會沿用原本的伺服器網址和 Token，不用再貼一次。"
+                             : "這台電腦已經裝過 Agent。更新只會換掉程式，伺服器網址和 Token 照舊沿用。");
+            if (!verified)
+                PageBody.Children.Add(Banner(
+                    $"目前無法向伺服器確認原本的設定：{savedProblem}\n" +
+                    "伺服器暫時連不到時，原本的 Token 通常仍然有效，不需要重新發行。可以等連線恢復後按「重試」，" +
+                    $"或直接沿用原本的設定{Verb}（未經確認）。", warn: true));
+
             var deviceText = new TextBlock { FontSize = 13 };
-            deviceText.Inlines.Add(device.Name);
-            deviceText.Inlines.Add(new System.Windows.Documents.Run(" · Token 有效") { Foreground = Brush("#8DD3A6"), FontSize = 12 });
-            PageBody.Children.Add(Card(Rows(
-                Row("版本", $"{Installed.Version ?? "舊版（PowerShell 安裝）"} → {Paths.Version}", mono: true),
+            var rows = new System.Collections.Generic.List<(string, UIElement)>
+            {
+                reinstalling ? Row("版本", Paths.Version, mono: true)
+                             : Row("版本", $"{Installed.Version ?? "舊版（PowerShell 安裝）"} → {Paths.Version}", mono: true),
                 ("設備", deviceText),
                 Row("伺服器", url, mono: true),
-                Row("最後回報", seen))));
+            };
+            if (verified)
+            {
+                deviceText.Inlines.Add(device.Name);
+                deviceText.Inlines.Add(new System.Windows.Documents.Run(" · Token 有效") { Foreground = Brush("#8DD3A6"), FontSize = 12 });
+                string seen = device.SecondsSinceSeen == null ? "尚未回報"
+                    : device.SecondsSinceSeen < 90 ? $"{device.SecondsSinceSeen:0} 秒前"
+                    : device.SecondsSinceSeen < 5400 ? $"{device.SecondsSinceSeen / 60:0} 分鐘前" : $"{device.SecondsSinceSeen / 3600:0} 小時前";
+                rows.Add(Row("最後回報", seen));
+            }
+            else
+            {
+                deviceText.Inlines.Add(new System.Windows.Documents.Run("未確認（連不到伺服器），沿用原本的 Token") { Foreground = Brush("#EBD3A2") });
+            }
+            PageBody.Children.Add(Card(Rows(rows.ToArray())));
+
             var change = new TextBlock { Margin = new Thickness(0, 12, 0, 0), FontSize = 12 };
-            change.Inlines.Add(new System.Windows.Documents.Run("更新時 Agent 會暫停約 10 秒，Dashboard 不會把它判成離線。 ") { Foreground = Brush("#8A919A") });
+            if (!reinstalling)
+                change.Inlines.Add(new System.Windows.Documents.Run("更新時 Agent 會暫停約 10 秒，Dashboard 不會把它判成離線。 ") { Foreground = Brush("#8A919A") });
             var link = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("改用其他伺服器或 Token")) { Foreground = Brush("#C9D3DE") };
             link.Click += (s, e) => { token = ""; ShowConnect(null); };
             change.Inlines.Add(link);
             PageBody.Children.Add(change);
             Foot("取消", Close);
-            Foot("更新", () => _ = InstallAsync(), "BtnPrimary").Focus();
+            if (verified)
+            {
+                Foot(Verb, () => _ = InstallAsync(), "BtnPrimary").Focus();
+            }
+            else
+            {
+                Foot($"沿用原設定{Verb}", () => _ = InstallAsync());
+                Foot("重試", () => _ = CheckSavedAsync(), "BtnPrimary").Focus();
+            }
         }
 
         // ---------------------------------------------------------------- install
@@ -724,9 +799,8 @@ namespace DeviceHubSetup
 
         async Task InstallAsync()
         {
-            var steps = updating ? UpdateSteps : InstallSteps;
-            Rail(steps, updating ? 1 : 3);
-            Page(updating ? "正在更新" : "正在安裝");
+            Rail(Steps, updating ? 1 : 3);
+            Page("正在" + Verb);
             var bar = new ProgressBar { Height = 6, Margin = new Thickness(0, 16, 0, 0), Maximum = 6, Foreground = Brush("#9DB9E0"), Background = Brush("#22262B"), BorderThickness = new Thickness(0) };
             var status = Text("", "#8A919A", 12, top: 8);
             PageBody.Children.Add(bar);
@@ -756,7 +830,9 @@ namespace DeviceHubSetup
 
                 current = copy; status.Text = "複製程式檔案…"; copy.Running();
                 if (demoStopAt == 1) return;
-                await Work(() => Agent.CopyFiles(), 1);
+                // Lock down ProgramData\DeviceHub first: the engine also works in it (removes the
+                // old PowerShell install's folders), and nothing may land there with loose permissions.
+                await Work(() => { DataFolder.Secure(); Agent.CopyFiles(); }, 1);
                 copy.Done(); bar.Value = 2;
 
                 current = write; status.Text = "寫入設定…"; write.Running();
@@ -777,9 +853,10 @@ namespace DeviceHubSetup
 
                 current = wait; status.Text = "等待伺服器收到第一次回報…"; wait.Running("最多 30 秒");
                 if (demoStopAt == 5) return;
-                bool reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(30));
+                var reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(30));
                 SetBusy(false);
-                if (reported) { wait.Done(); bar.Value = 6; ShowDone(DateTime.Now); }
+                // Also fills in the device when the saved settings were used unverified.
+                if (reported != null) { device = reported; wait.Done(); bar.Value = 6; ShowDone(DateTime.Now); }
                 else ShowNoHeartbeat();
             }
             catch (Exception ex)
@@ -797,7 +874,7 @@ namespace DeviceHubSetup
 
         void ShowDone(DateTime at)
         {
-            Rail(updating ? UpdateSteps : InstallSteps, updating ? 2 : 4);
+            Rail(Steps, updating ? 2 : 4);
             Page(null);
             PageBody.Children.Add(Outcome(true, $"{device.Name} 已開始回報", $"伺服器在 {at:HH:mm:ss} 收到第一次心跳。"));
             PageBody.Children.Add(Card(Rows(
@@ -811,7 +888,7 @@ namespace DeviceHubSetup
 
         void ShowNoHeartbeat()
         {
-            Rail(updating ? UpdateSteps : InstallSteps, updating ? 2 : 4);
+            Rail(Steps, updating ? 2 : 4);
             Page(null);
             PageBody.Children.Add(Outcome(false, "已安裝，但沒有收到回報", "Agent 有啟動，30 秒內伺服器沒有收到心跳。程式和設定都已裝好，問題排除後會自動開始回報。"));
             var head = new DockPanel { Margin = new Thickness(0, 16, 0, 0) };
@@ -847,8 +924,8 @@ namespace DeviceHubSetup
             foreach (Button b in FootButtons.Children) b.IsEnabled = false;
             var since = DateTime.Now;
             try { await Task.Run(() => Agent.Start()); } catch { }
-            bool reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since, TimeSpan.FromSeconds(30));
-            if (reported) ShowDone(DateTime.Now); else ShowNoHeartbeat();
+            var reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since, TimeSpan.FromSeconds(30));
+            if (reported != null) { device = reported; ShowDone(DateTime.Now); } else ShowNoHeartbeat();
         }
 
         static UIElement Outcome(bool ok, string title, string lead)
