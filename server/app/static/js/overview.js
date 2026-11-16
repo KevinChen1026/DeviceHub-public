@@ -15,6 +15,7 @@ import {
   startPolling,
   statusPill,
   statusReason,
+  syncChildren,
 } from "./core.js";
 
 // Charts change slowly; the cards themselves poll every 5 s.
@@ -35,6 +36,7 @@ const sparks = new Map();
 // The last device and range picked here are kept in this browser.
 const savedId = Number(recall("trend.device")) || null;
 let trendId = null;
+let trendToken = 0;
 let trendRange = recall("trend.range", Object.keys(RANGE_TITLE)) ?? "1h";
 
 // ---------- cards ----------
@@ -150,7 +152,7 @@ function card(device) {
 }
 
 function renderCards() {
-  grid.replaceChildren(...devices.map(card));
+  syncChildren(grid, ...devices.map(card));
 }
 
 // ---------- resource trend ----------
@@ -159,14 +161,19 @@ function charted() {
   return devices.filter((d) => d.expects_agent);
 }
 
+/** Keep the selection on a device that exists. Returns true when it changed. */
 function renderTrendButtons() {
   const list = charted();
   trend.hidden = list.length === 0;
-  if (!list.length) return;
-  if (!list.some((d) => d.id === trendId)) {
+  const before = trendId;
+  if (!list.length) {
+    trendId = null;
+  } else if (!list.some((d) => d.id === trendId)) {
     const saved = list.find((d) => d.id === savedId);
     trendId = (saved ?? list.find((d) => d.agent_status === "ok") ?? list[0]).id;
   }
+  if (trendId !== before) trendToken += 1; // a chart still loading belongs to the old device
+  if (!list.length) return trendId !== before;
   const same =
     trendDevices.childElementCount === list.length &&
     list.every((d, i) => trendDevices.children[i].dataset.id === String(d.id));
@@ -182,6 +189,7 @@ function renderTrendButtons() {
   for (const button of trendDevices.children) {
     button.setAttribute("aria-pressed", String(button.dataset.id === String(trendId)));
   }
+  return trendId !== before;
 }
 
 function readout(label, value, sub) {
@@ -218,8 +226,6 @@ async function getJson(url) {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
-
-let trendToken = 0;
 
 async function loadTrend() {
   if (trendId === null) return;
@@ -318,8 +324,11 @@ startPolling((list) => {
   devices = list;
   empty.hidden = list.length > 0;
   renderCards();
-  renderTrendButtons();
+  const selectionChanged = renderTrendButtons();
   renderTrendNow();
+  // The selected device is gone (or first chosen): the chart must follow it now,
+  // not at the next minute tick. The first load is done below.
+  if (selectionChanged && started) loadTrend();
   // The first chart load waits for the device list, which says what to chart.
   if (!started) {
     started = true;

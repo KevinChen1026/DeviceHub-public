@@ -9,6 +9,7 @@ import {
   startPolling,
   statusPill,
   statusReason,
+  syncChildren,
 } from "./core.js";
 
 const tbody = document.getElementById("devices");
@@ -54,5 +55,5 @@ function row(device) {
 startPolling((devices) => {
   empty.hidden = devices.length > 0;
   table.hidden = devices.length === 0;
-  tbody.replaceChildren(...devices.map(row));
+  syncChildren(tbody, ...devices.map(row));
 });

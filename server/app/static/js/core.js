@@ -18,7 +18,7 @@ class HttpError extends Error {
 }
 
 /** An AbortSignal that fires after `ms`; falls back for browsers without AbortSignal.timeout. */
-function timeoutSignal(ms) {
+export function timeoutSignal(ms) {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
     return AbortSignal.timeout(ms);
   }
@@ -47,6 +47,68 @@ export const REASON_TEXT = {
 export function statusReason(device) {
   if (device.status === "online") return null;
   return REASON_TEXT[device.status_reason] ?? null;
+}
+
+// ---------- server clock ----------
+
+// A phone's clock can be minutes off. Ages are therefore computed from what the
+// server says "now" is (its server_time, or the Date header of a response) plus
+// the time elapsed on this device since that answer arrived. Elapsed time is a
+// difference of two readings of the same clock, so a wrong clock cancels out.
+let serverAnchor = null;
+
+/** Record the server's current time, as of this moment. Accepts ISO text or a Date header. */
+export function noteServerTime(value) {
+  const t = value ? new Date(value).getTime() : NaN;
+  if (Number.isFinite(t)) serverAnchor = { server: t, local: Date.now() };
+}
+
+/** The server's current time in ms, extrapolated; the local clock until the server was heard. */
+export function serverNow() {
+  return serverAnchor ? serverAnchor.server + (Date.now() - serverAnchor.local) : Date.now();
+}
+
+/** Seconds from an ISO timestamp (server time) to the server's now; null without a timestamp. */
+export function secondsSince(iso) {
+  return iso ? Math.max(0, (serverNow() - new Date(iso).getTime()) / 1000) : null;
+}
+
+// ---------- dates ----------
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+
+/** "08:10", or "08:10:33" with `seconds`. */
+export function clock(iso, seconds = false) {
+  const d = new Date(iso);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return seconds ? `${hm}:${pad(d.getSeconds())}` : hm;
+}
+
+/**
+ * "11/12 08:10", or "2025/11/12 08:10" when the year is not the current one
+ * (the audit log is kept for two years). The one formatter for dated times.
+ */
+export function formatDateTime(iso, seconds = false) {
+  const d = new Date(iso);
+  const sameYear = d.getFullYear() === new Date(serverNow()).getFullYear();
+  const date = `${sameYear ? "" : `${d.getFullYear()}/`}${d.getMonth() + 1}/${d.getDate()}`;
+  return `${date} ${clock(iso, seconds)}`;
+}
+
+/** "今天 21:42", "昨天 08:10", or formatDateTime for anything older. */
+export function dayClock(iso) {
+  const d = new Date(iso);
+  const today = new Date(serverNow());
+  const days = Math.round(
+    (new Date(today.getFullYear(), today.getMonth(), today.getDate()) -
+      new Date(d.getFullYear(), d.getMonth(), d.getDate())) /
+      86400e3,
+  );
+  if (days === 0) return `今天 ${clock(iso)}`;
+  if (days === 1) return `昨天 ${clock(iso)}`;
+  return formatDateTime(iso);
 }
 
 export const TYPE_LABEL = {
@@ -111,6 +173,78 @@ export function el(tag, props = {}, ...children) {
   Object.assign(node, props);
   node.append(...children.filter((child) => child !== null && child !== undefined));
   return node;
+}
+
+// ---------- in-place updates ----------
+
+function patchAttributes(old, next) {
+  for (const { name } of [...old.attributes]) {
+    if (!next.hasAttribute(name)) old.removeAttribute(name);
+  }
+  for (const { name, value } of next.attributes) {
+    if (name === "style") {
+      // Through the style object: the CSP forbids writing the attribute itself.
+      for (const prop of [...old.style]) {
+        if (!next.style.getPropertyValue(prop)) old.style.removeProperty(prop);
+      }
+      for (const prop of next.style) {
+        if (old.style.getPropertyValue(prop) !== next.style.getPropertyValue(prop)) {
+          old.style.setProperty(prop, next.style.getPropertyValue(prop));
+        }
+      }
+    } else if (old.getAttribute(name) !== value) {
+      old.setAttribute(name, value);
+    }
+  }
+}
+
+/** Make `old` look like `next`, touching only what differs. Returns the node to keep. */
+function patchNode(old, next) {
+  if (old.nodeType === Node.TEXT_NODE && next.nodeType === Node.TEXT_NODE) {
+    if (old.data !== next.data) old.data = next.data;
+    return old;
+  }
+  const same =
+    old.nodeType === Node.ELEMENT_NODE &&
+    next.nodeType === Node.ELEMENT_NODE &&
+    old.namespaceURI === next.namespaceURI &&
+    old.localName === next.localName;
+  if (!same) return next;
+  patchAttributes(old, next);
+  patchChildren(old, [...next.childNodes]);
+  return old;
+}
+
+function patchChildren(parent, nextNodes) {
+  const current = [...parent.childNodes];
+  nextNodes.forEach((next, i) => {
+    const old = current[i];
+    if (!old) {
+      parent.append(next);
+      return;
+    }
+    const kept = patchNode(old, next);
+    if (kept !== old) old.replaceWith(kept);
+  });
+  for (const extra of current.slice(nextNodes.length)) extra.remove();
+}
+
+/**
+ * Like parent.replaceChildren(...nodes), but nodes whose content did not change
+ * stay in the page. Replacing them every poll cleared the text selection, so an
+ * IP or MAC could not be copied on a phone. The new nodes must carry no event
+ * listeners: an unchanged old node is kept and the new one is thrown away.
+ */
+export function syncChildren(parent, ...nodes) {
+  patchChildren(
+    parent,
+    nodes.flat().map((node) => (typeof node === "string" ? document.createTextNode(node) : node)),
+  );
+}
+
+/** Set text only when it differs, so an unchanged value is not re-created under a selection. */
+export function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
 }
 
 export function formatAge(seconds) {
@@ -189,6 +323,35 @@ export function summarize(devices) {
   return parts;
 }
 
+/** The sidebar's server light and text. */
+function showServerState(ok, label = "無法連線到伺服器") {
+  const dot = document.getElementById("server-dot");
+  const text = document.getElementById("server-text");
+  if (!dot || !text) return;
+  dot.className = ok ? "dot ok" : "dot timeout";
+  text.textContent = ok ? "中央伺服器正常" : label;
+}
+
+/**
+ * For pages that do not poll the API (設定, placeholders): check /health now and
+ * every 15 s so the sidebar light says what is true instead of a fixed "正常".
+ */
+export function watchServerHealth(intervalMs = 15000) {
+  async function check() {
+    try {
+      const response = await fetch("/health", { cache: "no-store", signal: timeoutSignal(FETCH_TIMEOUT_MS) });
+      showServerState(response.ok, "伺服器回應異常");
+    } catch {
+      showServerState(false);
+    }
+  }
+  check();
+  setInterval(check, intervalMs);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") check();
+  });
+}
+
 /**
  * Poll the API and call `render` after every successful fetch.
  * On failure the last render stays on screen and its ages keep counting, so
@@ -205,8 +368,6 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
   const refresh = document.getElementById("refresh");
   const notice = document.getElementById("notice");
   const noticeText = document.getElementById("notice-text");
-  const serverDot = document.getElementById("server-dot");
-  const serverText = document.getElementById("server-text");
 
   let fetchedAt = 0;
   let inFlight = false;
@@ -216,8 +377,7 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
   function setConnection(ok, message = "", label = "無法連線到伺服器") {
     notice.hidden = ok;
     noticeText.textContent = message;
-    serverDot.className = ok ? "dot ok" : "dot timeout";
-    serverText.textContent = ok ? "中央伺服器正常" : label;
+    showServerState(ok, label);
   }
 
   function tick() {
@@ -272,8 +432,10 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
       const body = await response.json();
       received = true;
       fetchedAt = Date.now();
+      // The detail endpoint has no server_time; the Date header says the same.
+      noteServerTime(body.server_time ?? response.headers.get("Date"));
       if (isList) {
-        summary.replaceChildren(...summarize(body.devices));
+        syncChildren(summary, ...summarize(body.devices));
         render(body.devices);
       } else {
         render(body);

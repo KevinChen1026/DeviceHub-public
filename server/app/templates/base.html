@@ -31,7 +31,7 @@
     </div>
 
     <div class="sidebar-foot">
-      <div class="server-state"><span class="dot ok" id="server-dot" aria-hidden="true"></span><span id="server-text">中央伺服器正常</span></div>
+      <div class="server-state"><span class="dot" id="server-dot" aria-hidden="true"></span><span id="server-text">檢查伺服器…</span></div>
       <div class="num faint">v{{ version }}</div>
     </div>
   </nav>
@@ -40,6 +40,9 @@
     {% block content %}{% endblock %}
   </main>
 </div>
-{% block scripts %}{% endblock %}
+{#- Pages without live data still check the server; pages with their own script replace this. -#}
+{% block scripts %}
+<script type="module" src="{{ url_for('static', path='js/health.js') }}"></script>
+{% endblock %}
 </body>
 </html>

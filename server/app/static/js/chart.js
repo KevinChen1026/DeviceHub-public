@@ -109,6 +109,7 @@ export function statusSpans(changes, start, end, statuses = ["offline"]) {
  *   series         [{ label, color, points: [{t, avg, min, max}], band }]
  *                  band: also shade between min and max
  *   yMax           fixed axis maximum (100 for percentages); default: rounded data max
+ *   emptyMax       axis maximum when there is nothing above zero to scale to (default 1)
  *   format         value -> text, for the axis and the hover readout
  *   shaded         [{ from, to }] spans drawn behind the lines (offline)
  *   height         pixel height of the plot (default 220)
@@ -136,10 +137,23 @@ export function lineChart(options) {
     for (const s of series) {
       for (const p of s.points) top = Math.max(top, (s.band ? p.max : p.avg) ?? 0);
     }
-    yMax = niceMax(top);
+    // Nothing above zero (no data, or all zero): a made-up range that reads
+    // sensibly in the chart's own unit, not a 1 that formats like its half.
+    yMax = niceMax(top > 0 ? top : (options.emptyMax ?? 1));
+    // A tiny maximum can format identically at 0, half and full ("1 / 1 / 0");
+    // widen the scale until the three labels differ.
+    for (let i = 0; i < 6 && new Set([yMax, yMax / 2, 0].map((v) => format(v))).size < 3; i += 1) {
+      yMax = niceMax(yMax * 1.5);
+    }
   }
 
-  const x = (t) => ((ms(t) + half - start) / span) * VIEW_W;
+  // Where a point sits: the middle of its bucket, kept inside the plot. The
+  // newest bucket is still filling, so its middle can lie past `end`; unclamped
+  // that point was drawn outside the plot and clipped away. The inset keeps the
+  // line's own width from being cut at the edge.
+  const inset = span * 0.003;
+  const centre = (t) => Math.min(Math.max(ms(t) + half, start + inset), end - inset);
+  const x = (t) => ((centre(t) - start) / span) * VIEW_W;
   // Keep a pixel of room at both edges so 0 and the maximum are not clipped.
   const y = (v) => 1 + (1 - Math.min(Math.max(v / yMax, 0), 1)) * (height - 2);
   // A lone point between two gaps still needs a visible mark.
@@ -224,7 +238,7 @@ export function lineChart(options) {
     xAxis.append(el("span", {}, timeLabel(start + (span * i) / ticks, span)));
   }
 
-  attachHover(area, { series, start, span, half, format, bucketS });
+  attachHover(area, { series, start, span, centre, format, bucketS });
 
   const node = el("div", { className: "chart" }, yAxis, el("div", { className: "chart-main" }, area, xAxis));
   if (label) {
@@ -235,7 +249,7 @@ export function lineChart(options) {
 }
 
 /** Vertical guide and a readout of every series at the bucket under the pointer. */
-function attachHover(area, { series, start, span, half, format, bucketS }) {
+function attachHover(area, { series, start, span, centre, format, bucketS }) {
   const guide = el("div", { className: "chart-guide", hidden: true });
   const tip = el("div", { className: "chart-tip", hidden: true });
   area.append(guide, tip);
@@ -251,13 +265,13 @@ function attachHover(area, { series, start, span, half, format, bucketS }) {
   area.addEventListener("pointermove", (event) => {
     const box = area.getBoundingClientRect();
     const ratio = (event.clientX - box.left) / box.width;
-    const at = start + ratio * span - half;
+    const at = start + ratio * span;
     let index = 0;
     for (let i = 1; i < times.length; i += 1) {
-      if (Math.abs(times[i] - at) < Math.abs(times[index] - at)) index = i;
+      if (Math.abs(centre(times[i]) - at) < Math.abs(centre(times[index]) - at)) index = i;
     }
     const t = times[index];
-    const left = ((t + half - start) / span) * box.width;
+    const left = ((centre(t) - start) / span) * box.width;
 
     const rows = series.map((s) => {
       const value = s.points[index]?.avg;

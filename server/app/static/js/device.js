@@ -9,6 +9,8 @@ import {
   TASK_ACTIVE,
   TYPE_LABEL,
   ageLabel,
+  clock,
+  dayClock,
   el,
   formatBytes,
   formatGb,
@@ -17,9 +19,14 @@ import {
   ramPercent,
   recall,
   remember,
+  secondsSince,
+  serverNow,
+  noteServerTime,
+  setText,
   startPolling,
   statusPill,
   statusReason,
+  syncChildren,
   taskSeconds,
 } from "./core.js";
 
@@ -42,33 +49,6 @@ let range = recall("detail.range", Object.keys(RANGE_TITLE)) ?? "24h";
 let device = null;
 
 // ---------- formatting ----------
-
-function pad(n) {
-  return String(n).padStart(2, "0");
-}
-
-function clock(iso, seconds = false) {
-  const d = new Date(iso);
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return seconds ? `${hm}:${pad(d.getSeconds())}` : hm;
-}
-
-/** "今天 21:42", "昨天 08:10" or "11/12 08:10". */
-function dayClock(iso) {
-  const d = new Date(iso);
-  const today = new Date();
-  const days = Math.round(
-    (new Date(today.getFullYear(), today.getMonth(), today.getDate()) -
-      new Date(d.getFullYear(), d.getMonth(), d.getDate())) /
-      86400e3,
-  );
-  const prefix = days === 0 ? "今天" : days === 1 ? "昨天" : `${d.getMonth() + 1}/${d.getDate()}`;
-  return `${prefix} ${clock(iso)}`;
-}
-
-function secondsSince(iso) {
-  return iso ? Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000) : null;
-}
 
 /** Bytes as "684 GB" or "1.8 TB" (binary units, like Windows Explorer). */
 function formatSize(bytes) {
@@ -183,7 +163,8 @@ function renderStats(d) {
   if (offered.has("disk_write")) {
     sensors.push(stat("磁碟寫入", formatRate(live ? d.disk_write_bps : null), stale ?? "系統碟"));
   }
-  stats.replaceChildren(
+  syncChildren(
+    stats,
     stat("CPU", percentText(live ? d.cpu_percent : null), stale),
     stat(
       "記憶體",
@@ -210,14 +191,14 @@ function renderRdp(d) {
   const address = document.getElementById("rdp-address");
   const copy = document.getElementById("rdp-copy");
   const note = document.getElementById("rdp-note");
-  address.textContent = d.rdp_address ?? "未設定";
+  setText(address, d.rdp_address ?? "未設定");
   address.classList.toggle("faint", !d.rdp_address);
   copy.hidden = !d.rdp_address;
   if (!d.rdp_address) {
-    note.textContent = "這台設備沒有設定 RDP 埠。";
+    setText(note, "這台設備沒有設定 RDP 埠。");
   } else {
     const check = d.probe_target ? `可達性以 TCP ${d.probe_target.split(":").pop()} 判斷` : "這裡不檢查 RDP 是否可連";
-    note.replaceChildren("以 ", el("span", { className: "num" }, "mstsc"), ` 連線。RDP 埠只用於顯示，${check}。`);
+    syncChildren(note, "以 ", el("span", { className: "num" }, "mstsc"), ` 連線。RDP 埠只用於顯示，${check}。`);
   }
 }
 
@@ -232,7 +213,8 @@ function renderInfo(d) {
     ["MAC（WOL）", d.mac_address],
     ["可達性檢查", d.probe_target ? `TCP ${d.probe_target}` : null],
   ];
-  document.getElementById("info").replaceChildren(
+  syncChildren(
+    document.getElementById("info"),
     ...rows.flatMap(([label, value]) => [
       el("dt", {}, label),
       el("dd", { className: value ? "num" : "faint" }, value ?? "未設定"),
@@ -244,30 +226,29 @@ function renderDisks(body) {
   const box = document.getElementById("disks");
   if (!body.disks) {
     const none = device?.is_server ? "尚未採集磁碟。" : device?.expects_agent ? "Agent 尚未回報磁碟。" : "沒有磁碟資料。";
-    box.replaceChildren(el("p", { className: "section-note" }, none));
+    syncChildren(box, el("p", { className: "section-note" }, none));
     return;
   }
-  box.replaceChildren(
-    ...body.disks.map((disk) => {
-      const percent = (disk.used_bytes / disk.total_bytes) * 100;
-      const fill = el("div", { className: "meter-fill" });
-      fill.style.width = `${Math.min(100, percent)}%`;
-      return el(
+  const items = body.disks.map((disk) => {
+    const percent = (disk.used_bytes / disk.total_bytes) * 100;
+    const fill = el("div", { className: "meter-fill" });
+    fill.style.width = `${Math.min(100, percent)}%`;
+    return el(
+      "div",
+      { className: "disk" },
+      el(
         "div",
-        { className: "disk" },
-        el(
-          "div",
-          { className: "disk-head" },
-          el("span", { className: "num" }, disk.mount),
-          el("span", { className: "num muted" }, `${formatSize(disk.used_bytes)} / ${formatSize(disk.total_bytes)} · ${Math.round(percent)}%`),
-        ),
-        el("div", { className: "meter-track" }, fill),
-      );
-    }),
-  );
+        { className: "disk-head" },
+        el("span", { className: "num" }, disk.mount),
+        el("span", { className: "num muted" }, `${formatSize(disk.used_bytes)} / ${formatSize(disk.total_bytes)} · ${Math.round(percent)}%`),
+      ),
+      el("div", { className: "meter-track" }, fill),
+    );
+  });
   if (body.collected_at) {
-    box.append(el("p", { className: "section-note" }, "回報於 ", el("span", { className: "num" }, dayClock(body.collected_at))));
+    items.push(el("p", { className: "section-note" }, "回報於 ", el("span", { className: "num" }, dayClock(body.collected_at))));
   }
+  syncChildren(box, ...items);
 }
 
 // ---------- history and chart ----------
@@ -291,7 +272,8 @@ function reasonText(reason) {
 function renderHistory(changes) {
   const recent = changes.slice(0, 10);
   document.getElementById("history-empty").hidden = recent.length > 0;
-  document.getElementById("history").replaceChildren(
+  syncChildren(
+    document.getElementById("history"),
     ...recent.map((change) =>
       el(
         "tr",
@@ -371,6 +353,7 @@ function renderNetChart(rx, tx, changes) {
       bucketS: rx.bucket_s,
       height: 140,
       format: formatRate,
+      emptyMax: 1000,
       shaded: statusSpans(changes, rx.start, rx.end, ["offline"]),
       label: `${RANGE_TITLE[range]}網路下載與上傳速率`,
       series: [
@@ -397,6 +380,7 @@ const SENSORS = {
     title: "CPU 溫度",
     color: "var(--chart-temp)",
     format: formatTemp,
+    emptyMax: 100,
     has: (d) => d.cpu_temp_c !== null,
   },
   disk_write: {
@@ -404,6 +388,7 @@ const SENSORS = {
     title: "系統碟寫入",
     color: "var(--chart-disk-write)",
     format: formatRate,
+    emptyMax: 1000,
     has: (d) => d.disk_write_bps !== null,
   },
 };
@@ -485,6 +470,7 @@ async function loadSensor() {
         bucketS: series.bucket_s,
         height: 140,
         format: spec.format,
+        emptyMax: spec.emptyMax,
         shaded: statusSpans(history.changes, series.start, series.end, ["offline"]),
         label: `${RANGE_TITLE[range]}${spec.title}`,
         series: [{ label: spec.title, color: spec.color, points: series.points, band: BANDED.has(range) }],
@@ -552,9 +538,23 @@ const wakeStatus = document.getElementById("wake-status");
 
 let wakeTask = null;
 let wakeError = null;
+let wakeErrorTimer = null;
 let wakeTimer = null;
-// Server clock minus this browser's, so the countdown follows the server's deadline.
-let clockOffsetMs = 0;
+// True from the click until the POST has answered; polling must not re-enable the button meanwhile.
+let wakeSending = false;
+// How long a failed wake's message stays up.
+const WAKE_ERROR_MS = 10_000;
+
+function setWakeError(message) {
+  clearTimeout(wakeErrorTimer);
+  wakeError = message;
+  if (message) {
+    wakeErrorTimer = setTimeout(() => {
+      wakeError = null;
+      renderWake();
+    }, WAKE_ERROR_MS);
+  }
+}
 
 function wakeActive() {
   return wakeTask !== null && TASK_ACTIVE.has(wakeTask.status);
@@ -563,18 +563,20 @@ function wakeActive() {
 function renderWake() {
   document.getElementById("power-card").hidden = !device?.wol_enabled;
   const active = wakeActive();
-  wakeButton.disabled = active;
-  wakeButton.textContent = active ? "喚醒中…" : "喚醒";
+  const busy = active || wakeSending;
+  wakeButton.disabled = busy;
+  wakeButton.textContent = busy ? "喚醒中…" : "喚醒";
 
   if (wakeError) {
-    wakeStatus.textContent = wakeError;
+    setText(wakeStatus, wakeError);
   } else if (!wakeTask) {
-    wakeStatus.textContent = "送出 Wake-on-LAN 封包，並等到設備真的上線才算成功。";
+    setText(wakeStatus, "送出 Wake-on-LAN 封包，並等到設備真的上線才算成功。");
   } else if (active) {
-    const now = Date.now() + clockOffsetMs;
-    const waited = Math.max(0, Math.round((now - new Date(wakeTask.started_at)) / 1000));
+    // The server's clock, so a wrong phone clock does not skew the countdown.
+    const waited = Math.max(0, Math.round((serverNow() - new Date(wakeTask.started_at)) / 1000));
     const limit = Math.round((new Date(wakeTask.deadline_at) - new Date(wakeTask.started_at)) / 1000);
-    wakeStatus.replaceChildren(
+    syncChildren(
+      wakeStatus,
       "封包已送出，等待設備上線… ",
       el("span", { className: "num" }, `${Math.min(waited, limit)} / ${limit} 秒`),
     );
@@ -584,7 +586,7 @@ function renderWake() {
     if (wakeTask.status === "succeeded" && wakeTask.success_reason !== "already_online" && took !== null) {
       parts.push("，花了 ", el("span", { className: "num" }, `${took} 秒`));
     }
-    wakeStatus.replaceChildren(...parts);
+    syncChildren(wakeStatus, ...parts);
   }
 }
 
@@ -598,8 +600,10 @@ async function loadWake() {
   const wasActive = wakeActive();
   try {
     const body = await getJson(`/api/tasks?device_id=${deviceId}&limit=20`);
-    clockOffsetMs = new Date(body.server_time) - Date.now();
+    noteServerTime(body.server_time);
     wakeTask = body.tasks.find((task) => task.action === "wol") ?? null;
+    // Someone else's wake is under way: an old failure message no longer applies.
+    if (wakeActive()) setWakeError(null);
   } catch {
     // Keep what is shown; the live poll reports a lost connection.
   }
@@ -610,15 +614,19 @@ async function loadWake() {
 }
 
 wakeButton.addEventListener("click", async () => {
-  wakeButton.disabled = true;
-  wakeError = null;
+  if (wakeSending) return;
+  wakeSending = true;
+  setWakeError(null);
+  renderWake();
   try {
     const response = await fetch(`${api}/wake`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
     const body = await response.json().catch(() => null);
     if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
     wakeTask = body;
   } catch (error) {
-    wakeError = `無法喚醒：${error.message}`;
+    setWakeError(`無法喚醒：${error.message}`);
+  } finally {
+    wakeSending = false;
   }
   renderWake();
   scheduleWake();
@@ -642,7 +650,7 @@ function render(d) {
     parts.push(el("span", {}, `· ${SINCE_LABEL[d.status]} `, el("span", { className: "num" }, dayClock(d.status_since))));
   }
   summary.className = "detail-summary";
-  summary.replaceChildren(...parts);
+  syncChildren(summary, ...parts);
 
   // Devices without an agent (NAS) have no CPU, RAM or network history.
   document.getElementById("cpu-card").hidden = !d.expects_agent;
@@ -651,7 +659,7 @@ function render(d) {
   // Before the readings: they show what is offered.
   if (offerSensors(d)) loadSensor();
 
-  document.getElementById("status-grid").replaceChildren(networkCell(d), agentCell(d), powerCell(d), overallCell(d));
+  syncChildren(document.getElementById("status-grid"), networkCell(d), agentCell(d), powerCell(d), overallCell(d));
   renderStats(d);
   renderRdp(d);
   renderInfo(d);

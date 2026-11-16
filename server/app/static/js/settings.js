@@ -4,7 +4,10 @@
 // server probes follows from the network location the user picks, never from
 // what an address looks like.
 
-import { TYPE_LABEL, el } from "./core.js";
+import { TYPE_LABEL, el, formatDateTime, timeoutSignal, watchServerHealth } from "./core.js";
+
+// This page does not poll the API; keep the sidebar light honest with a light /health check.
+watchServerHealth();
 
 const API = "/api/settings/devices";
 // Change requests carry this header; the server refuses them without it (CSRF).
@@ -318,14 +321,8 @@ const reveal = document.getElementById("token-reveal");
 const removeRevoked = document.getElementById("remove-revoked");
 let revokedCount = 0;
 
-function pad(n) {
-  return String(n).padStart(2, "0");
-}
-
 function when(iso) {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return iso ? formatDateTime(iso) : "—";
 }
 
 function tokenRow(token) {
@@ -501,6 +498,7 @@ const AUDIT_LABEL = {
   token_revoked: "撤銷 Token",
   token_removed: "移除 Token",
   backup_requested: "立即備份",
+  wake_requested: "喚醒",
 };
 
 const auditRows = document.getElementById("audit-rows");
@@ -545,6 +543,16 @@ const backupRows = document.getElementById("backup-rows");
 const noBackups = document.getElementById("no-backups");
 const BACKUP_NOW_LABEL = backupNow.textContent;
 
+// copy_status of a backup record. "copying" is the NAS copy still in progress.
+const COPY_COPYING = "copying";
+const COPY_LABEL = { succeeded: "已複製", failed: "失敗", skipped: "沒有複製", [COPY_COPYING]: "複製中" };
+
+// After a backup is started the card is re-read this often until it has finished.
+const BACKUP_POLL_MS = 2000;
+const BACKUP_WATCH_LIMIT_MS = 5 * 60_000;
+const BACKUP_REQUEST_LIMIT_MS = 60_000;
+let backupWatchTimer = null;
+
 function fileSize(bytes) {
   if (bytes === null || bytes === undefined) return "—";
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -573,8 +581,11 @@ function copyCell(info) {
   if (!info.copy_configured) return backupCell("第二份複本", "未設定", "", "設定 DEVICEHUB_BACKUP_COPY_DIR 後啟用");
   if (!latest) return backupCell("第二份複本", "—", "", "已設定，等第一次備份");
   if (latest.copy_status === "succeeded") return backupCell("第二份複本", "已複製", "ok", "NAS 上保留同樣的份數");
+  if (latest.copy_status === COPY_COPYING) return backupCell("第二份複本", COPY_LABEL[COPY_COPYING], "", "正在複製到 NAS，完成後這裡會更新");
   if (latest.copy_status === "failed") return backupCell("第二份複本", "失敗", "warn", "本機備份不受影響");
-  return backupCell("第二份複本", "沒有複製", "warn", "本機備份失敗，沒有檔案可複製");
+  if (latest.copy_status === "skipped") return backupCell("第二份複本", COPY_LABEL.skipped, "warn", "本機備份失敗，沒有檔案可複製");
+  // A status this page does not know (a newer server): show it as is rather than guess.
+  return backupCell("第二份複本", String(latest.copy_status ?? "—"), "", "");
 }
 
 /** Why the card is in the warning colour, or null when all is well. */
@@ -625,6 +636,12 @@ function renderBackups(info) {
   );
   noBackups.hidden = info.files.length > 0;
   setBackupBusy(info.running);
+  return info;
+}
+
+/** Whether the server is still working on a backup, including the copy to the NAS. */
+function backupInProgress(info) {
+  return Boolean(info?.running) || info?.latest?.copy_status === COPY_COPYING;
 }
 
 function setBackupBusy(busy) {
@@ -632,36 +649,78 @@ function setBackupBusy(busy) {
   backupNow.textContent = busy ? "備份中…" : BACKUP_NOW_LABEL;
 }
 
+/** Read the card. Returns the status, or null when it could not be read. */
 async function loadBackups() {
   try {
-    const response = await fetch(BACKUP_API, { headers: { Accept: "application/json" } });
+    const response = await fetch(BACKUP_API, {
+      headers: { Accept: "application/json" },
+      signal: timeoutSignal(15000),
+    });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    renderBackups(await response.json());
+    return renderBackups(await response.json());
   } catch (error) {
     backupWarning.hidden = false;
     backupWarning.textContent = `無法讀取備份狀態（${error.message}）。`;
+    return null;
   }
 }
 
+/**
+ * Re-read the backup card until the backup (and its copy) has finished. This
+ * page does not poll, so without it a button left on 「備份中…」 never came back.
+ * Gives up after a few minutes and frees the button.
+ */
+function watchBackup() {
+  if (backupWatchTimer !== null) return;
+  const startedAt = Date.now();
+  async function tick() {
+    const info = await loadBackups();
+    if (backupInProgress(info) && Date.now() - startedAt < BACKUP_WATCH_LIMIT_MS) {
+      backupWatchTimer = setTimeout(tick, BACKUP_POLL_MS);
+      return;
+    }
+    backupWatchTimer = null;
+    if (backupInProgress(info) || info === null) {
+      // Out of patience (or the server cannot be read): do not leave the button stuck.
+      setBackupBusy(false);
+      backupWarning.hidden = false;
+      backupWarning.textContent = "備份還沒有回報完成。可稍後重新整理頁面確認結果。";
+    }
+    loadAudit();
+  }
+  backupWatchTimer = setTimeout(tick, BACKUP_POLL_MS);
+}
+
 backupNow.addEventListener("click", async () => {
-  // The request answers when the backup is done, so the button stays busy until then.
+  // Busy until the backup is seen to be finished: the request may answer only
+  // when it started, or not at all, so the status is polled afterwards.
   setBackupBusy(true);
   let failure = null;
   try {
-    const response = await fetch(BACKUP_API, { method: "POST", headers: WRITE_HEADERS });
+    const response = await fetch(BACKUP_API, {
+      method: "POST",
+      headers: WRITE_HEADERS,
+      signal: timeoutSignal(BACKUP_REQUEST_LIMIT_MS),
+    });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
       throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
     }
   } catch (error) {
-    failure = `立即備份沒有完成（${error.message}）。`;
+    // A timeout is not a failure: the backup may be running. The status says.
+    if (error?.name !== "TimeoutError" && error?.name !== "AbortError") {
+      failure = `立即備份沒有完成（${error.message}）。`;
+    }
   }
   // A backup that ran and failed is shown by the card itself.
-  await Promise.all([loadBackups(), loadAudit()]);
+  const [info] = await Promise.all([loadBackups(), loadAudit()]);
   if (failure) {
     backupWarning.hidden = false;
     backupWarning.textContent = failure;
     setBackupBusy(false);
+  } else if (backupInProgress(info) || info === null) {
+    setBackupBusy(true);
+    watchBackup();
   }
 });
 
@@ -697,7 +756,7 @@ document.getElementById("reveal-close").addEventListener("click", () => {
 await loadDevices();
 await loadTokens();
 showInstallerLink("installer-card-download");
-await loadBackups();
+if (backupInProgress(await loadBackups())) watchBackup();
 await loadAudit();
 
 // /settings?device=3 opens that device's form (linked from the detail page).
