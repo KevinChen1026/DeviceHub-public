@@ -7,6 +7,15 @@ import httpx
 
 from devicehub_shared import Heartbeat, HeartbeatResponse
 
+# Server text copied into log lines is cut to this many characters.
+DETAIL_MAX_CHARS = 300
+
+
+def snippet(text: str, limit: int = DETAIL_MAX_CHARS) -> str:
+    """Single-line, length-limited text that is safe to put in a log line."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "..."
+
 
 class ReportError(Exception):
     """A heartbeat could not be delivered. `fatal` means retrying will not help
@@ -41,15 +50,24 @@ class Reporter:
         except httpx.HTTPError as exc:
             raise ReportError(f"cannot reach server: {exc.__class__.__name__}: {exc}") from exc
 
-        if response.status_code in (401, 403):
+        status = response.status_code
+        if status in (401, 403):
+            raise ReportError(f"server rejected the agent token (HTTP {status})", fatal=True)
+        if status in (400, 422):
+            # The payload itself was refused; say why (never log headers or the token).
             raise ReportError(
-                f"server rejected the agent token (HTTP {response.status_code})", fatal=True
+                f"server rejected the heartbeat (HTTP {status}): {snippet(response.text)}",
+                fatal=True,
             )
-        if response.status_code == 400:
-            raise ReportError(f"server rejected the heartbeat: {response.text}", fatal=True)
-        if response.status_code != 200:
-            raise ReportError(f"unexpected response: HTTP {response.status_code}")
-        return HeartbeatResponse.model_validate(response.json())
+        if status != 200:
+            raise ReportError(f"unexpected response: HTTP {status}")
+        try:
+            return HeartbeatResponse.model_validate(response.json())
+        except ValueError as exc:  # bad JSON, bad encoding, or a schema mismatch
+            raise ReportError(
+                "unreadable response from server (HTTP 200): "
+                f"{exc.__class__.__name__}: {snippet(str(exc), 200)}"
+            ) from exc
 
     def close(self) -> None:
         self._client.close()

@@ -34,8 +34,13 @@ class AgentSettings(BaseSettings):
     interval_s: float = Field(default=15, ge=5)
     # Disk usage changes slowly, so it rides along only every few minutes.
     disk_interval_s: float = Field(default=300, ge=15)
-    # Upper bound for the retry delay while the server is unreachable.
+    # Retry-delay cap for errors that will not fix themselves quickly (token or
+    # payload rejected: HTTP 400/401/403/422).
     max_backoff_s: float = Field(default=300, ge=5)
+    # Retry-delay cap for network-type failures (unreachable, timeout, 5xx,
+    # unreadable reply). Kept below the server's 90 s agent timeout so a restarted
+    # Pi or a laptop that regained its network is heard from quickly.
+    network_max_backoff_s: float = Field(default=40, ge=5)
     request_timeout_s: float = Field(default=10, gt=0)
 
 

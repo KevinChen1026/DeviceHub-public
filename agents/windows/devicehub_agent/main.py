@@ -29,27 +29,47 @@ def run(settings: AgentSettings) -> None:
     collector = Collector(settings.disk_interval_s)
     collector.prime()
     failures = 0
+    last_fatal = False
     log.info(
         "agent %s reporting to %s every %ss", __version__, settings.server_url, settings.interval_s
     )
     try:
         while True:
-            time.sleep(next_delay(settings.interval_s, failures, settings.max_backoff_s))
+            time.sleep(backoff_delay(settings, failures, last_fatal))
             try:
                 reporter.send(collector.build_heartbeat())
             except ReportError as exc:
                 failures += 1
+                last_fatal = exc.fatal
                 # Fatal errors keep retrying too (slowly): the token may be
                 # reissued on the server while the agent keeps running.
                 level = logging.ERROR if exc.fatal else logging.WARNING
-                retry_in = next_delay(settings.interval_s, failures, settings.max_backoff_s)
+                retry_in = backoff_delay(settings, failures, last_fatal)
                 log.log(level, "%s (failure #%d, retry in %.0fs)", exc, failures, retry_in)
+            except Exception:  # last resort: one bad iteration must not end the agent
+                failures += 1
+                last_fatal = False
+                retry_in = backoff_delay(settings, failures, last_fatal)
+                log.exception(
+                    "unexpected error in the heartbeat loop (failure #%d, retry in %.0fs)",
+                    failures,
+                    retry_in,
+                )
             else:
                 if failures:
                     log.info("connection restored after %d failed attempt(s)", failures)
                 failures = 0
+                last_fatal = False
     finally:
         reporter.close()
+
+
+def backoff_delay(settings: AgentSettings, failures: int, fatal: bool) -> float:
+    """Delay before the next attempt. Network-type failures use the short cap,
+    errors that need a human (token or payload rejected) the long one."""
+    cap = settings.max_backoff_s if fatal else settings.network_max_backoff_s
+    # Never wait less than the normal interval, whatever the caps are set to.
+    return next_delay(settings.interval_s, failures, max(cap, settings.interval_s))
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -80,6 +100,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     setup_logging(args.log_file)
 
+    try:
+        return _main(args)
+    except KeyboardInterrupt:
+        log.info("stopped")
+        return 0
+    except Exception:
+        # Without this the traceback goes to a stderr nobody reads.
+        log.exception("agent stopped by a fatal error")
+        return 1
+
+
+def _main(args: argparse.Namespace) -> int:
     env_file = resolve_env_file(args.env_file)
     if args.env_file and not env_file.is_file():
         # An explicit path that does not exist is a broken install, not "use defaults".
@@ -91,10 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     if not settings.token:
         log.error("DEVICEHUB_AGENT_TOKEN is not set (settings file: %s)", env_file)
         return 2
-    try:
-        run(settings)
-    except KeyboardInterrupt:
-        log.info("stopped")
+    run(settings)
     return 0
 
 

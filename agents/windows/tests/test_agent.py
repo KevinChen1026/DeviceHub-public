@@ -59,3 +59,161 @@ def test_unreachable_server_is_retryable():
     with pytest.raises(ReportError) as excinfo:
         reporter.send(Collector().build_heartbeat())
     assert not excinfo.value.fatal
+
+
+# --- response handling -------------------------------------------------------
+
+
+def _heartbeat():
+    return Collector().build_heartbeat()
+
+
+def test_non_json_200_is_a_retryable_report_error():
+    reporter = _reporter_with(lambda request: httpx.Response(200, text="<html>proxy</html>"))
+    with pytest.raises(ReportError) as excinfo:
+        reporter.send(_heartbeat())
+    assert not excinfo.value.fatal
+    assert "unreadable response" in str(excinfo.value)
+
+
+def test_wrong_schema_200_is_a_retryable_report_error():
+    reporter = _reporter_with(
+        lambda request: httpx.Response(200, json={"unexpected": ["x" * 5000]})
+    )
+    with pytest.raises(ReportError) as excinfo:
+        reporter.send(_heartbeat())
+    assert not excinfo.value.fatal
+    assert len(str(excinfo.value)) < 400
+
+
+@pytest.mark.parametrize(
+    ("status_code", "fatal"),
+    [(400, True), (401, True), (403, True), (422, True), (500, False), (502, False), (503, False)],
+)
+def test_status_classification(status_code, fatal):
+    reporter = _reporter_with(lambda request: httpx.Response(status_code, text="nope"))
+    with pytest.raises(ReportError) as excinfo:
+        reporter.send(_heartbeat())
+    assert excinfo.value.fatal is fatal
+
+
+def test_422_reason_is_in_the_message_truncated_and_without_the_token():
+    detail = '{"detail":[{"loc":["body","metrics"],"msg":"' + "y" * 2000 + '"}]}'
+    reporter = _reporter_with(lambda request: httpx.Response(422, text=detail))
+    with pytest.raises(ReportError) as excinfo:
+        reporter.send(_heartbeat())
+    message = str(excinfo.value)
+    assert "422" in message and "metrics" in message
+    assert len(message) < 450
+    assert "dh_test" not in message and "Bearer" not in message
+
+
+# --- backoff caps and the loop -----------------------------------------------
+
+
+def _settings(**overrides):
+    from devicehub_agent.config import AgentSettings
+
+    return AgentSettings(_env_file=None, token="dh_test", **overrides)
+
+
+def test_backoff_caps_depend_on_the_error_class():
+    from devicehub_agent.main import backoff_delay
+
+    settings = _settings()
+    assert backoff_delay(settings, 0, False) == 15
+    assert backoff_delay(settings, 20, False) == settings.network_max_backoff_s <= 45
+    assert backoff_delay(settings, 20, True) == settings.max_backoff_s == 300
+    assert backoff_delay(settings, 1, False) == 30
+
+
+def test_existing_env_with_max_backoff_still_loads_and_never_undercuts_interval():
+    from devicehub_agent.main import backoff_delay
+
+    settings = _settings(max_backoff_s=60, interval_s=120)
+    assert backoff_delay(settings, 5, False) == 120
+    assert backoff_delay(settings, 5, True) == 120
+
+
+class _StopLoop(BaseException):
+    pass
+
+
+def _run_loop(monkeypatch, send, iterations, build=None):
+    """Run agent_main.run() with a fake reporter/collector; returns the sleeps."""
+    from devicehub_agent import main as agent_main
+
+    class FakeReporter:
+        def __init__(self, *args):
+            pass
+
+        def send(self, heartbeat):
+            return send()
+
+        def close(self):
+            pass
+
+    class FakeCollector:
+        def __init__(self, *args):
+            pass
+
+        def prime(self):
+            pass
+
+        def build_heartbeat(self):
+            return build() if build else object()
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > iterations:
+            raise _StopLoop
+
+    monkeypatch.setattr(agent_main, "Reporter", FakeReporter)
+    monkeypatch.setattr(agent_main, "Collector", FakeCollector)
+    monkeypatch.setattr(agent_main.time, "sleep", fake_sleep)
+    with pytest.raises(_StopLoop):
+        agent_main.run(_settings())
+    return sleeps
+
+
+def test_unexpected_exception_does_not_end_the_loop_and_is_logged(monkeypatch, caplog):
+    calls = []
+
+    def send():
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    with caplog.at_level("INFO", logger="devicehub_agent"):
+        sleeps = _run_loop(monkeypatch, send, iterations=4)
+
+    assert len(calls) == 4
+    assert sleeps[-1] <= 40  # short cap
+    errors = [r for r in caplog.records if r.exc_info]
+    assert len(errors) == 4 and "boom" in caplog.text
+
+
+def test_collection_error_does_not_end_the_loop(monkeypatch, caplog):
+    def build():
+        raise OSError("psutil failed")
+
+    with caplog.at_level("INFO", logger="devicehub_agent"):
+        sleeps = _run_loop(monkeypatch, lambda: None, iterations=3, build=build)
+
+    assert len(sleeps) == 4
+    assert "psutil failed" in caplog.text
+
+
+def test_loop_uses_the_long_cap_only_after_a_fatal_error(monkeypatch):
+    def send():
+        raise ReportError("rejected", fatal=True)
+
+    sleeps = _run_loop(monkeypatch, send, iterations=12)
+    assert max(sleeps) == 300
+
+    def send_net():
+        raise ReportError("cannot reach server")
+
+    sleeps = _run_loop(monkeypatch, send_net, iterations=12)
+    assert max(sleeps) == 40

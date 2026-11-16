@@ -88,3 +88,44 @@ def test_run_starts_with_settings_from_the_file(tmp_path, monkeypatch, restore_l
 
     assert agent_main.main(["--env-file", str(env_file)]) == 0
     assert seen["token"] == "dh_secret"
+
+
+def test_fatal_startup_exception_is_logged_to_the_file(tmp_path, monkeypatch, restore_logging):
+    monkeypatch.delenv("DEVICEHUB_AGENT_TOKEN", raising=False)
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("DEVICEHUB_AGENT_TOKEN=dh_secret\n", encoding="utf-8")
+    log_file = tmp_path / "agent.log"
+
+    def explode(settings):
+        raise RuntimeError("startup exploded")
+
+    monkeypatch.setattr(agent_main, "run", explode)
+
+    code = agent_main.main(["--env-file", str(env_file), "--log-file", str(log_file)])
+
+    assert code == 1
+    text = log_file.read_text(encoding="utf-8")
+    assert "startup exploded" in text and "Traceback" in text
+
+
+def test_keyboard_interrupt_exits_cleanly(tmp_path, monkeypatch, restore_logging):
+    monkeypatch.delenv("DEVICEHUB_AGENT_TOKEN", raising=False)
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("DEVICEHUB_AGENT_TOKEN=dh_secret\n", encoding="utf-8")
+
+    def interrupt(settings):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_main, "run", interrupt)
+    assert agent_main.main(["--env-file", str(env_file)]) == 0
+
+
+def test_old_agent_env_with_max_backoff_still_loads(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEVICEHUB_AGENT_MAX_BACKOFF_S", raising=False)
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(
+        "DEVICEHUB_AGENT_TOKEN=t\nDEVICEHUB_AGENT_MAX_BACKOFF_S=120\n", encoding="utf-8"
+    )
+    settings = load_settings(env_file)
+    assert settings.max_backoff_s == 120
+    assert settings.network_max_backoff_s == 40
