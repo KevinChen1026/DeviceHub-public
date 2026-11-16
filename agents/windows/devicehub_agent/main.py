@@ -23,6 +23,12 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUP_COUNT = 5
 
+# The first heartbeat goes out this long after start, not a whole interval
+# later. CPU usage and network rates are measured over the window that
+# prime() opens: sent at once, CPU would be measured over a few milliseconds
+# (psutil then reports 0.0 or a spike) and the rates would be noise.
+FIRST_SAMPLE_WINDOW_S = 2.0
+
 
 def run(settings: AgentSettings) -> None:
     reporter = Reporter(settings.server_url, settings.token, settings.request_timeout_s)
@@ -34,8 +40,8 @@ def run(settings: AgentSettings) -> None:
         "agent %s reporting to %s every %ss", __version__, settings.server_url, settings.interval_s
     )
     try:
+        time.sleep(min(FIRST_SAMPLE_WINDOW_S, settings.interval_s))
         while True:
-            time.sleep(backoff_delay(settings, failures, last_fatal))
             try:
                 reporter.send(collector.build_heartbeat())
             except ReportError as exc:
@@ -60,6 +66,7 @@ def run(settings: AgentSettings) -> None:
                     log.info("connection restored after %d failed attempt(s)", failures)
                 failures = 0
                 last_fatal = False
+            time.sleep(backoff_delay(settings, failures, last_fatal))
     finally:
         reporter.close()
 

@@ -92,16 +92,42 @@ namespace DeviceHubSetup
             Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
         }
 
-        public static string Normalize(string url) => (url ?? "").Trim().TrimEnd('/');
+        /// <summary>
+        /// A typed or pasted server address as scheme://host[:port]: surrounding spaces, a path
+        /// (e.g. /settings copied from the address bar), query and fragment are dropped, and
+        /// https:// is assumed when no scheme was typed. Text that is no http(s) URL with a host
+        /// comes back trimmed (with https:// added if it had no scheme), for CheckAsync to reject.
+        /// </summary>
+        public static string Normalize(string url)
+        {
+            string text = (url ?? "").Trim();
+            if (text.Length == 0) return text;
+            if (text.IndexOf("://", StringComparison.Ordinal) < 0) text = "https://" + text;
+            if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) || uri.Host.Length == 0)
+                return text;
+            // Authority is host[:port] (default port left out, user name and password dropped).
+            return uri.Scheme + "://" + uri.Authority;
+        }
+
+        /// <summary>Whether the address (as Normalize would make it) is plain http: the token would travel unencrypted.</summary>
+        public static bool IsPlainHttp(string url) =>
+            Normalize(url).StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The base the requests are made against. Only the trailing slash is removed: a URL saved
+        /// by an earlier version is used as it is, exactly like the agent uses it.
+        /// </summary>
+        static string Base(string url) => (url ?? "").Trim().TrimEnd('/');
 
         public static async Task<CheckResult> CheckAsync(string url, string token)
         {
             var result = new CheckResult();
-            url = Normalize(url);
+            url = Base(url);
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-                (uri.Scheme != "https" && uri.Scheme != "http"))
+                (uri.Scheme != "https" && uri.Scheme != "http") || uri.Host.Length == 0)
             {
-                result.ServerProblem = "網址格式不正確，要以 https:// 開頭，例如 https://pi5.xxxx.ts.net";
+                result.ServerProblem = "網址格式不正確，例如 https://pi5.xxxx.ts.net";
                 return result;
             }
 
@@ -147,7 +173,7 @@ namespace DeviceHubSetup
         {
             try
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, Normalize(url) + "/api/agent/whoami");
+                var request = new HttpRequestMessage(HttpMethod.Get, Base(url) + "/api/agent/whoami");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 var response = await Http.SendAsync(request).ConfigureAwait(false);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
@@ -190,6 +216,36 @@ namespace DeviceHubSetup
         public string Url;
         public string Token;
         public string Interval = "15";
+        // Set by Load when the saved interval could not be used as it was: what was changed and why.
+        public string IntervalNote;
+
+        // The agent refuses to start below 5 s (agents/windows/devicehub_agent/config.py,
+        // interval_s >= 5). Above 60 s the device would look offline between heartbeats
+        // (the server's agent timeout is 90 s, server/app/config.py).
+        public const double MinIntervalS = 5;
+        public const double MaxIntervalS = 60;
+
+        public double IntervalSeconds =>
+            double.TryParse(Interval, NumberStyles.Float, CultureInfo.InvariantCulture, out double s) ? s : 15;
+
+        /// <summary>A saved DEVICEHUB_AGENT_INTERVAL_S made safe for the agent; `note` says what changed, or is null.</summary>
+        public static string CheckedInterval(string raw, out string note)
+        {
+            note = null;
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) ||
+                double.IsNaN(seconds) || double.IsInfinity(seconds))
+            {
+                note = $"原本的回報間隔「{raw}」不是數字，改用預設的 15 秒";
+                return "15";
+            }
+            double kept = Math.Min(MaxIntervalS, Math.Max(MinIntervalS, seconds));
+            string text = kept.ToString("0.###", CultureInfo.InvariantCulture);
+            if (kept != seconds)
+                note = kept > seconds
+                    ? $"原本的 {raw} 秒低於 Agent 接受的下限，改為 {text} 秒"
+                    : $"原本的 {raw} 秒會讓 Dashboard 在兩次回報之間判成離線，改為 {text} 秒";
+            return text;
+        }
 
         /// <summary>
         /// The saved settings, or null. Call only after DataFolder.Problem() returned null:
@@ -212,7 +268,8 @@ namespace DeviceHubSetup
                 var value = line.Substring(eq + 1).Trim().Trim('"', '\'');
                 if (key == "DEVICEHUB_AGENT_SERVER_URL") settings.Url = value;
                 else if (key == "DEVICEHUB_AGENT_TOKEN") settings.Token = value;
-                else if (key == "DEVICEHUB_AGENT_INTERVAL_S" && value.Length > 0) settings.Interval = value;
+                else if (key == "DEVICEHUB_AGENT_INTERVAL_S" && value.Length > 0)
+                    settings.Interval = CheckedInterval(value, out settings.IntervalNote);
             }
             return settings;
         }
@@ -594,6 +651,9 @@ namespace DeviceHubSetup
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <!-- The default 7 is below normal; 4-6 are normal priority class and 5 also normal thread
+         priority. A light monitoring agent: never above normal. -->
+    <Priority>5</Priority>
     <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
@@ -623,6 +683,25 @@ namespace DeviceHubSetup
             var (code, output) = Installed.Run("schtasks.exe", $"/Run /TN \"{Paths.TaskName}\"");
             if (code != 0) throw new InvalidOperationException("無法啟動 Agent：" + output.Trim());
         }
+
+        /// <summary>
+        /// Stop the agent and start it again. A running agent may be sitting in a long retry
+        /// delay after failures; a new process sends its first heartbeat right away. (A plain
+        /// /Run is ignored while the task is running: MultipleInstancesPolicy IgnoreNew.)
+        /// </summary>
+        public static void Restart()
+        {
+            Stop();
+            Start();
+        }
+
+        /// <summary>
+        /// How long to wait for the first report: one whole interval and some margin, at least
+        /// 30 s, at most 90 s. The agent sends its first heartbeat about 2 s after starting
+        /// (agents/windows/devicehub_agent/main.py); the margin covers a slow first connection.
+        /// </summary>
+        public static TimeSpan FirstReportTimeout(AgentSettings settings) =>
+            TimeSpan.FromSeconds(Math.Min(90, Math.Max(30, Math.Ceiling(settings.IntervalSeconds) + 15)));
 
         /// <summary>
         /// Wait until the server has a heartbeat newer than `since`. Returns the device the token

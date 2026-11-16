@@ -7,7 +7,8 @@
 ;
 ; This engine only:
 ;   - copies the PyInstaller build to {autopf}\DeviceHub Agent
-;   - copies the setup app there too (it is the uninstall screen)
+;   - copies the setup app there too (it is the uninstall screen), with the
+;     licence texts of the fonts it embeds
 ;   - registers DeviceHub Agent under Windows "Apps" and provides the
 ;     silent uninstaller the setup app calls when uninstalling
 ;   - removes the folders of the old PowerShell-based install
@@ -52,6 +53,12 @@ SetupIconFile={#IconFile}
 [Files]
 Source: "{#AgentDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SetupExe}"; DestDir: "{app}"; DestName: "DeviceHubSetup.exe"; Flags: ignoreversion
+; The setup app embeds Inter, Noto Sans TC and JetBrains Mono (SIL OFL 1.1, see
+; deploy/windows/setup/make_fonts.py); the licence has to go with them. Relative
+; sources resolve against this script's folder.
+Source: "..\..\..\server\app\static\fonts\inter-LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "Inter-OFL.txt"; Flags: ignoreversion
+Source: "..\..\..\server\app\static\fonts\noto-sans-tc-5.3.1\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "NotoSansTC-OFL.txt"; Flags: ignoreversion
+Source: "..\..\..\server\app\static\fonts\jetbrains-mono-LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "JetBrainsMono-OFL.txt"; Flags: ignoreversion
 
 [InstallDelete]
 ; Leftovers of a previous version's bundled files.

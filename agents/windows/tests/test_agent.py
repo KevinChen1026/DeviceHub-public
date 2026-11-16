@@ -205,6 +205,48 @@ def test_collection_error_does_not_end_the_loop(monkeypatch, caplog):
     assert "psutil failed" in caplog.text
 
 
+def test_first_heartbeat_is_sent_without_waiting_an_interval(monkeypatch):
+    events = []
+
+    def send():
+        events.append("send")
+
+    def build():
+        events.append("build")
+        return object()
+
+    from devicehub_agent import main as agent_main
+
+    sleeps = _run_loop(monkeypatch, send, iterations=3, build=build)
+    settings = _settings()
+    # Only the short measuring window comes before the first heartbeat ...
+    assert sleeps[0] == agent_main.FIRST_SAMPLE_WINDOW_S < settings.interval_s
+    assert events[:2] == ["build", "send"]
+    # ... and the interval separates the following ones while healthy.
+    assert sleeps[1:] == [settings.interval_s] * (len(sleeps) - 1)
+
+
+def test_backoff_after_a_failed_first_heartbeat_is_unchanged(monkeypatch):
+    def send():
+        raise ReportError("cannot reach server")
+
+    sleeps = _run_loop(monkeypatch, send, iterations=4)
+    from devicehub_agent.main import FIRST_SAMPLE_WINDOW_S
+
+    assert sleeps == [FIRST_SAMPLE_WINDOW_S, 30, 40, 40, 40]
+
+
+def test_first_heartbeat_after_the_window_is_valid():
+    collector = Collector()
+    collector.prime()
+    heartbeat = collector.build_heartbeat()
+    # The shared protocol accepts it (rates may be None, but here they are set).
+    from devicehub_shared.protocol import Heartbeat
+
+    Heartbeat.model_validate(heartbeat.model_dump())
+    assert heartbeat.metrics.disks, "the first heartbeat carries the disks"
+
+
 def test_loop_uses_the_long_cap_only_after_a_fatal_error(monkeypatch):
     def send():
         raise ReportError("rejected", fatal=True)

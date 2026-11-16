@@ -40,6 +40,10 @@ namespace DeviceHubSetup
         DeviceInfo device;
         // The note the connect page was opened with, so 上一步 from the ready page shows it again.
         string connectNote;
+        // The plain-http address the person agreed to use (asked once per address and run).
+        string httpAccepted;
+        // How long the install waits for the first report (depends on the interval), in seconds.
+        int waitSeconds = 30;
 
         public MainWindow(bool uninstall = false, bool snapshot = false)
         {
@@ -596,6 +600,20 @@ namespace DeviceHubSetup
                 eye.Content = show ? "隱藏" : "顯示";
             };
 
+            // Under the URL box: what the address was shortened to, and the plain-http warning.
+            var urlNote = Text("", "#EBD3A2", 12, top: 6);
+            urlNote.Visibility = Visibility.Collapsed;
+            urlField.Element.Children.Add(urlNote);
+            Action<string> showUrlNote = changed =>
+            {
+                string http = Server.IsPlainHttp(urlBox.Text)
+                    ? "http:// 不加密：Token 和回報內容會以明文經過網路。請盡量用 https:// 網址。" : null;
+                string text = string.Join("\n", new[] { changed, http }.Where(t => t != null));
+                urlNote.Text = text;
+                urlNote.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            };
+            showUrlNote(null);
+
             PageBody.Children.Add(urlField.Element);
             PageBody.Children.Add(tokenField.Element);
 
@@ -635,7 +653,7 @@ namespace DeviceHubSetup
                 }
                 confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
             };
-            urlBox.TextChanged += (s, e) => refresh();
+            urlBox.TextChanged += (s, e) => { refresh(); showUrlNote(null); };
             hidden.PasswordChanged += (s, e) => refresh();
             shown.TextChanged += (s, e) => refresh();
             confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
@@ -647,7 +665,30 @@ namespace DeviceHubSetup
                     ShowReady();
                     return;
                 }
-                url = Server.Normalize(urlBox.Text);
+                string typed = urlBox.Text.Trim();
+                url = Server.Normalize(typed);
+                if (url != typed)
+                {
+                    // Show what is actually used (fires TextChanged, which resets the note first).
+                    urlBox.Text = url;
+                    // A trailing slash or upper-case host name is not worth a note.
+                    if (!string.Equals(url, typed.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+                        showUrlNote(typed.IndexOf("://", StringComparison.Ordinal) < 0
+                            ? $"已改成 {url}（沒寫 http:// 或 https:// 時用 https://）。"
+                            : $"已改成 {url}：只需要到主機名稱和連接埠，後面的路徑已去掉。");
+                }
+                // Plain http works (e.g. a LAN test server), but only when asked for explicitly.
+                if (Server.IsPlainHttp(url) && !demo && url != httpAccepted && MessageBox.Show(this,
+                        $"{url} 使用 http://，連線沒有加密。\n\n" +
+                        "Agent Token 和每次回報的內容會以明文經過網路，同一個網路上的其他人可能看到 Token 並冒用它。" +
+                        "只建議在自己的區網測試時使用；平常請用 https:// 網址（例如 Tailscale 的 https://pi5.xxxx.ts.net）。\n\n" +
+                        "仍要使用 http:// 嗎？",
+                        "未加密的連線", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                {
+                    urlBox.Focus();
+                    return;
+                }
+                if (Server.IsPlainHttp(url)) httpAccepted = url;
                 token = tokenText();
                 SetBusy(true);
                 confirm.IsEnabled = false;
@@ -690,6 +731,14 @@ namespace DeviceHubSetup
             (url.Length == 0 ? (Control)urlBox : note != null ? hidden : (Control)hidden).Focus();
         }
 
+        // The interval this run writes: the saved one (already checked by AgentSettings.Load) or the default.
+        string PlannedInterval => saved?.Interval ?? "15";
+
+        /// <summary>The 伺服器 row; a plain-http address is marked as unencrypted.</summary>
+        static (string, UIElement) ServerRow(string address) =>
+            Server.IsPlainHttp(address) ? Row("伺服器", address + "（http，未加密）", mono: true, color: "#EBD3A2")
+                                        : Row("伺服器", address, mono: true);
+
         static UIElement DeviceCard(DeviceInfo d)
         {
             string type = d.Type == "desktop" ? "桌機" : d.Type == "laptop" ? "筆電" : d.Type == "raspberry_pi" ? "Raspberry Pi" : d.Type;
@@ -710,11 +759,11 @@ namespace DeviceHubSetup
             Page("準備" + Verb, "確認下面的內容，按「" + Verb + "」開始。");
             PageBody.Children.Add(Card(Rows(
                 Row("設備", device.Name),
-                Row("伺服器", url, mono: true),
+                ServerRow(url),
                 Row("程式", Paths.AppDir, mono: true),
                 Row("設定與記錄", Paths.DataDir, mono: true),
                 Row("啟動方式", "開機時以 SYSTEM 執行，不需登入；停止後自動重啟"),
-                Row("回報間隔", "15 秒"))));
+                Row("回報間隔", PlannedInterval + " 秒"))));
             PageBody.Children.Add(Text("Token 只存在這台電腦的 agent.env，只有系統管理員能讀取。", "#8A919A", 12, top: 12));
             Foot("上一步", () => ShowConnect(connectNote));
             Foot(Verb, () => _ = InstallAsync(), "BtnPrimary").Focus();
@@ -747,8 +796,11 @@ namespace DeviceHubSetup
                 reinstalling ? Row("版本", Paths.Version, mono: true)
                              : Row("版本", $"{Installed.Version ?? "舊版（PowerShell 安裝）"} → {Paths.Version}", mono: true),
                 ("設備", deviceText),
-                Row("伺服器", url, mono: true),
+                ServerRow(url),
             };
+            // Only when the saved interval had to be changed (it is otherwise carried over silently).
+            if (saved.IntervalNote != null)
+                rows.Add(Row("回報間隔", saved.IntervalNote, color: "#EBD3A2"));
             if (verified)
             {
                 deviceText.Inlines.Add(device.Name);
@@ -811,14 +863,15 @@ namespace DeviceHubSetup
             var write = new CheckLine("寫入設定並限制讀取權限");
             var task = new CheckLine("建立開機排程工作");
             var start = new CheckLine("啟動 Agent");
+            var settings = new AgentSettings { Url = url, Token = token, Interval = PlannedInterval };
+            waitSeconds = (int)Agent.FirstReportTimeout(settings).TotalSeconds;
             var wait = new CheckLine("等待伺服器收到第一次回報");
-            wait.Pending("最多 30 秒");
+            wait.Pending($"最多 {waitSeconds} 秒");
             var list = new StackPanel();
             foreach (var line in new[] { stop, copy, write, task, start, wait }) list.Children.Add(line.Element);
             PageBody.Children.Add(Card(list));
             var cancel = Foot("取消", null, enabled: false);
 
-            var settings = new AgentSettings { Url = url, Token = token, Interval = saved?.Interval ?? "15" };
             SetBusy(true);
             CheckLine current = stop;
             try
@@ -851,9 +904,9 @@ namespace DeviceHubSetup
                 await Work(() => Agent.Start(), 4);
                 start.Done(); bar.Value = 5;
 
-                current = wait; status.Text = "等待伺服器收到第一次回報…"; wait.Running("最多 30 秒");
+                current = wait; status.Text = "等待伺服器收到第一次回報…"; wait.Running($"最多 {waitSeconds} 秒");
                 if (demoStopAt == 5) return;
-                var reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(30));
+                var reported = await Agent.WaitForHeartbeatAsync(settings, startedAt, TimeSpan.FromSeconds(waitSeconds));
                 SetBusy(false);
                 // Also fills in the device when the saved settings were used unverified.
                 if (reported != null) { device = reported; wait.Done(); bar.Value = 6; ShowDone(DateTime.Now); }
@@ -886,11 +939,14 @@ namespace DeviceHubSetup
             Foot("完成", Close, "BtnPrimary").Focus();
         }
 
-        void ShowNoHeartbeat()
+        void ShowNoHeartbeat(string problem = null)
         {
             Rail(Steps, updating ? 2 : 4);
             Page(null);
-            PageBody.Children.Add(Outcome(false, "已安裝，但沒有收到回報", "Agent 有啟動，30 秒內伺服器沒有收到心跳。程式和設定都已裝好，問題排除後會自動開始回報。"));
+            PageBody.Children.Add(Outcome(false, "已安裝，但沒有收到回報",
+                problem == null
+                    ? $"Agent 有啟動，{waitSeconds} 秒內伺服器沒有收到心跳。程式和設定都已裝好，問題排除後會自動開始回報。"
+                    : $"重新啟動 Agent 失敗：{problem}"));
             var head = new DockPanel { Margin = new Thickness(0, 16, 0, 0) };
             var path = Text(Paths.LogFile, "#A3AAB2", 12, mono: true);
             DockPanel.SetDock(path, Dock.Right);
@@ -912,20 +968,71 @@ namespace DeviceHubSetup
                 ? "伺服器拒絕了 Token：可能已在「設定」頁撤銷。發行新的 Token，再執行一次安裝程式貼上。"
                 : log.Contains("Timeout") || log.Contains("cannot reach")
                     ? "連線逾時通常是 Tailscale 斷線，或防火牆擋住了這台電腦的對外連線。"
-                    : "可以開啟記錄檔查看完整內容；排除問題後按「再試一次」。";
+                    : "可以查看完整的記錄檔；排除問題後按「再試一次」，Agent 會重新啟動並立刻回報。";
             PageBody.Children.Add(Text(hint, "#8A919A", 12, top: 12));
-            Foot("開啟記錄檔", () => Process.Start("notepad.exe", $"\"{Paths.LogFile}\""));
-            Foot("再試一次", () => _ = RetryHeartbeatAsync());
+            Foot("查看記錄檔", () => ShowLog(problem));
+            var retry = Foot("再試一次", null);
+            retry.Click += (s, e) => _ = RetryHeartbeatAsync(retry);
             Foot("關閉", Close, "BtnPrimary");
         }
 
-        async Task RetryHeartbeatAsync()
+        /// <summary>
+        /// Restart the agent, so one that is waiting out a long retry delay reports right away,
+        /// then wait for its report again.
+        /// </summary>
+        async Task RetryHeartbeatAsync(Button retry)
         {
             foreach (Button b in FootButtons.Children) b.IsEnabled = false;
+            retry.Content = "重新啟動 Agent…";
+            SetBusy(true);
             var since = DateTime.Now;
-            try { await Task.Run(() => Agent.Start()); } catch { }
-            var reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since, TimeSpan.FromSeconds(30));
+            try
+            {
+                await Task.Run(() => Agent.Restart());
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false);
+                ShowNoHeartbeat(ex.Message);
+                return;
+            }
+            retry.Content = $"等待回報（最多 {waitSeconds} 秒）…";
+            var reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since,
+                TimeSpan.FromSeconds(waitSeconds));
+            SetBusy(false);
             if (reported != null) { device = reported; ShowDone(DateTime.Now); } else ShowNoHeartbeat();
+        }
+
+        /// <summary>
+        /// The agent's log, read-only inside this window. Not opened in Notepad: this app runs
+        /// elevated, so Notepad would too (with an administrator's Open dialog), and an editor
+        /// started without elevation cannot read the file (SYSTEM and Administrators only).
+        /// </summary>
+        void ShowLog(string problem)
+        {
+            Page("Agent 記錄檔");
+            PageBody.Children.Add(Text(Paths.LogFile + "（最後 500 行）", "#8A919A", 12, top: 4, mono: true));
+            var view = new TextBox
+            {
+                IsReadOnly = true, IsReadOnlyCaretVisible = true, TextWrapping = TextWrapping.NoWrap, FontSize = 11.5,
+                VerticalContentAlignment = VerticalAlignment.Top, Foreground = Brush("#A3AAB2"),
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            };
+            Action load = () =>
+            {
+                view.Text = Agent.LogTail(500);
+                view.CaretIndex = view.Text.Length;
+                view.ScrollToEnd();
+            };
+            load();
+            // Scrolling needs the laid-out control; the first time, wait until it is.
+            view.Loaded += (s, e) => view.ScrollToEnd();
+            var box = Box("#22262B", "#0B0D0F", 8, new Thickness(8, 6, 4, 6), view, new Thickness(0, 8, 0, 0));
+            box.Height = 286;
+            PageBody.Children.Add(box);
+            FootNote.Text = "可以選取並複製內容";
+            Foot("重新整理", load);
+            Foot("返回", () => ShowNoHeartbeat(problem), "BtnPrimary").Focus();
         }
 
         static UIElement Outcome(bool ok, string title, string lead)

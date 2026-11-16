@@ -44,6 +44,19 @@
     <Resource Include="$(FontsDir)\*.ttf" Link="Fonts\%(Filename)%(Extension)" />
     <Resource Include="DeviceHub.ico" />
   </ItemGroup>
+  <!--
+    The fonts' SIL OFL 1.1 texts travel inside the exe with the fonts (the setup
+    exe is also handed around on its own); engine.iss installs the same files to
+    {app}\licenses.
+  -->
+  <PropertyGroup>
+    <FontLicenses>..\..\..\server\app\static\fonts</FontLicenses>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(FontLicenses)\inter-LICENSE.txt" LogicalName="Licenses.Inter-OFL.txt" />
+    <EmbeddedResource Include="$(FontLicenses)\noto-sans-tc-5.3.1\LICENSE.txt" LogicalName="Licenses.NotoSansTC-OFL.txt" />
+    <EmbeddedResource Include="$(FontLicenses)\jetbrains-mono-LICENSE.txt" LogicalName="Licenses.JetBrainsMono-OFL.txt" />
+  </ItemGroup>
 
   <ItemGroup Condition="Exists('$(EngineExe)')">
     <EmbeddedResource Include="$(EngineExe)" LogicalName="DeviceHubAgentEngine.exe" />
