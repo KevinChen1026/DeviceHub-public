@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer run of the same ref makes the older one pointless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux matches production (Raspberry Pi); Windows is the dev machine.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # Every workspace member plus the root "dev" group (pytest, ruff, httpx).
+      # uv reads .python-version (3.13) and downloads that Python if missing.
+      - name: Install dependencies
+        run: uv sync --all-packages --locked
+
+      - name: Tests
+        run: uv run pytest
+
+      # Lint once, on Linux. Separate steps, so a lint failure never hides the
+      # test result (and vice versa).
+      - name: Ruff check
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: uv run ruff check
+
+      - name: Ruff format
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: uv run ruff format --check

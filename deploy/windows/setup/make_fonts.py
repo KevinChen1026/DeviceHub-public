@@ -36,7 +36,9 @@ def used_characters() -> str:
     return "".join(sorted(c for c in chars if c.isprintable()))
 
 
-def static_instance(source: Path, family: str, style: str, weight: int, out: Path, text: str | None):
+def static_instance(
+    source: Path, family: str, style: str, weight: int, out: Path, text: str | None
+):
     font = TTFont(source)
     font = instancer.instantiateVariableFont(font, {"wght": weight}, updateFontNames=False)
     if text is not None:
@@ -53,8 +55,12 @@ def static_instance(source: Path, family: str, style: str, weight: int, out: Pat
     for record in list(names.names):
         if record.nameID in (16, 17, 21, 22, 25):
             names.removeNames(nameID=record.nameID)
-    for name_id, value in ((1, family), (2, "Regular" if style == "Regular" else style),
-                           (4, full), (6, full.replace(" ", "-"))):
+    for name_id, value in (
+        (1, family),
+        (2, "Regular" if style == "Regular" else style),
+        (4, full),
+        (6, full.replace(" ", "-")),
+    ):
         names.setName(value, name_id, 3, 1, 0x409)
         names.setName(value, name_id, 1, 0, 0)
     if style != "Regular":
@@ -78,11 +84,25 @@ def main() -> None:
 
     text = used_characters()
     for style, weight in WEIGHTS.items():
-        static_instance(STATIC_FONTS / "inter-latin-wght-normal.woff2", "Inter", style, weight,
-                        out_dir / f"Inter-{style}.ttf", None)
-        static_instance(noto, "Noto Sans TC", style, weight, out_dir / f"NotoSansTC-{style}.ttf", text)
-    static_instance(STATIC_FONTS / "jetbrains-mono-latin-wght-normal.woff2", "JetBrains Mono",
-                    "Regular", 400, out_dir / "JetBrainsMono-Regular.ttf", None)
+        static_instance(
+            STATIC_FONTS / "inter-latin-wght-normal.woff2",
+            "Inter",
+            style,
+            weight,
+            out_dir / f"Inter-{style}.ttf",
+            None,
+        )
+        static_instance(
+            noto, "Noto Sans TC", style, weight, out_dir / f"NotoSansTC-{style}.ttf", text
+        )
+    static_instance(
+        STATIC_FONTS / "jetbrains-mono-latin-wght-normal.woff2",
+        "JetBrains Mono",
+        "Regular",
+        400,
+        out_dir / "JetBrainsMono-Regular.ttf",
+        None,
+    )
     for path in sorted(out_dir.glob("*.ttf")):
         print(f"{path.name}: {path.stat().st_size // 1024} KB")
 
