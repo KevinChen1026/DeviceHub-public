@@ -36,6 +36,7 @@ from app.models import (
     AuditLog,
     Backup,
 )
+from app.models.backup import COPY_RUNNING
 from conftest import DEV_USER, make_settings
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -594,7 +595,10 @@ def test_server_catches_up_on_startup(tmp_path):
     with TestClient(create_app(settings)) as test_client:
         deadline = time.monotonic() + 10
         body = test_client.get(URL).json()
-        while body["latest"] is None and time.monotonic() < deadline:
+        # The record appears as "copying" first; wait for the copy to settle.
+        while time.monotonic() < deadline and (
+            body["latest"] is None or body["latest"]["copy_status"] == COPY_RUNNING
+        ):
             time.sleep(0.05)
             body = test_client.get(URL).json()
 
