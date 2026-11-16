@@ -1,0 +1,3 @@
+# power_bot/bot.py uses discord.app_commands, discord.ui.View and decorated buttons (2.x only).
+# 2.4 is the first release that imports on Python 3.13, which the Pi runs (plan 2.3).
+discord.py>=2.4,<3

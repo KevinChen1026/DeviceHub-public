@@ -18,7 +18,7 @@ Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶�
 
 Windows Agent 可安裝為開機時以 SYSTEM 啟動（不需登入），見 [docs/agent-windows.md](docs/agent-windows.md)。
 
-伺服器每 15 秒對有設定探測埠的設備做一次 TCP 連線檢查，和 Agent 心跳一起判斷綜合狀態（在線／部分異常／離線／未知，規劃書 5.3）。連續 3 次探測失敗才算連不上；每次狀態轉換都寫入 `status_history`，可從 `GET /api/devices/{id}/status-history` 讀取。
+伺服器每 15 秒對有設定探測埠的設備做一次 TCP 連線檢查，和 Agent 心跳一起判斷綜合狀態（在線／部分異常／離線／未知，規劃書 5.3）。連續 3 次探測失敗才算連不上；每次狀態轉換（以及狀態不變但原因改變時）都寫入 `status_history`，可從 `GET /api/devices/{id}/status-history` 讀取。
 
 Agent 回報的 CPU、RAM、網路速率每 60 秒取平均寫入 `metrics` 一列；這段時間沒有心跳就不寫，查詢時是空白而不是 0。磁碟用量每 5 分鐘回報一次。
 

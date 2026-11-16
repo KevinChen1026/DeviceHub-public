@@ -2,7 +2,7 @@
 
 ## 個人跨設備管理平台 --- 專案前期規劃書
 
-> 文件版本：1.4\
+> 文件版本：1.10\
 > 規劃階段：前期需求與系統設計\
 > 主要開發語言：Python\
 > 核心部署設備：Raspberry Pi 5\
@@ -22,6 +22,7 @@
 | 1.7  | 2026-11-14 | 0.4.1：設定頁可刪除設備、移除 Token；新增 `audit_log`（9.10）；記下「Agent 偵測 Token 被拒絕時提示使用者」待辦 |
 | 1.8  | 2026-11-14 | 規劃 0.5.0：Pi 本機監控的做法（10.2，`devices.is_server` 全系統最多一台、CPU 溫度與儲存寫入量）、每日備份與 NAS 複本（11.5、新增 9.11 `backups`）；重要服務狀態延到 Phase 6；6.4 記下日後可能少用或停用 `power_bot` |
 | 1.9  | 2026-11-15 | 0.5.0：Pi 本機監控與每日備份完成，Phase 1 只剩在 Pi 上的實機驗證；備份 migration 編號為 0010（排在 0009 `is_server` 之後） |
+| 1.10 | 2026-11-16 | 與 0.5.2 的實作同步（只改已完成部分的描述，不動待辦與勾選）：2.4 `power_bot` 多了 `powerlogic.py`；8.2／8.3／8.5 排程改為 asyncio 背景迴圈、前端無 Bootstrap 與 Chart.js、輪詢 5 秒；9.1 補 `network_location`、9.5 改為每個寫入視窗一列並補 `sample_count`、9.7／9.9 補 AUTOINCREMENT 與實際錯誤代碼、9.11 補 `copying`；10.1 Windows Agent 改為 PyInstaller 加 WPF 安裝程式；11.1／11.2／11.5 補上 CSRF、請求大小上限、安全標頭、host 必須是 loopback 與備份複本驗證；第 20 節更新目前進度 |
 
 ------------------------------------------------------------------------
 
@@ -196,11 +197,12 @@ DS220j 為入門型 NAS，不預設其適合承擔額外的應用伺服器工作
 
 ## 2.4 現有程式：power_bot
 
-專案目錄中的 `power_bot/` 是目前實際使用中的 Discord 電源控制 Bot，由兩個檔案組成：
+專案目錄中的 `power_bot/` 是目前實際使用中的 Discord 電源控制 Bot，由三個檔案組成：
 
 | 檔案                     | 執行位置 | 功能 |
 | ------------------------ | -------- | ---- |
 | `power_bot/bot.py`       | Pi 5     | Discord 斜線指令 `/wake`、`/sleep`、`/shutdown`、`/abort`、`/status`；送出 WOL 封包、以 TCP 22 探測主機、透過 SSH 送出動作代號 |
+| `power_bot/powerlogic.py` | Pi 5（與 `bot.py` 放同一個資料夾） | `bot.py` 的純邏輯：abort 結果判讀、連續探測規則、失敗訊息；不依賴 discord 與網路，單元測試在 `power_bot/tests/` |
 | `power_bot/powerctl.ps1` | 家中桌機 | sshd 的 forced command dispatcher，只接受白名單動作代號：`ping`、`sleep`、`shutdown`、`shutdown-force`、`abort`，並寫入稽核 log |
 
 ### 已具備、DeviceHub 直接沿用的設計
@@ -479,7 +481,7 @@ Tailscale 節點顯示在線，不等於 Agent 一定正常；Agent 沒有回報
 
 **Pi 5（中央伺服器本機）：** 後端能執行即代表設備在運作；本機服務健康檢查失敗時為 Partial。
 
-**誤報抑制：** 必須連續失敗 N 次（預設 3 次，可在 `device_config` 設定）才轉為 Offline／Partial。每次狀態轉換都寫入 `status_history`。
+**誤報抑制：** 必須連續失敗 N 次（預設 3 次，可在 `device_config` 設定）才轉為 Offline／Partial。每次狀態轉換都寫入 `status_history`；狀態不變但原因改變時（例如離線的原因由「Agent 停止回報」變成「連不上設備」）也寫一筆，`from_status` 與 `to_status` 相同。
 
 ## 5.4 中央伺服器自我監控
 
@@ -798,7 +800,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | NAS Adapter          | SNMP v3（優先）／DSM API 整合                          |
 | Database Layer       | 資料存取與資料模型                                     |
 
-**Scheduler 執行方式：** 第一版 FastAPI 以單一 uvicorn worker 執行，Scheduler（APScheduler）在同一個 process 內運作。若日後改為多個 worker，必須把 Scheduler 拆成獨立 process，否則排程工作會被重複執行。
+**Scheduler 執行方式：** 第一版 FastAPI 以單一 uvicorn worker 執行，Scheduler 是同一個 process 內的幾個 asyncio 背景迴圈（批次寫入、連線檢查、彙整與清理、Pi 本機採集、每日備份；見 `server/app/main.py`），不使用 APScheduler。若日後改為多個 worker，必須把 Scheduler 拆成獨立 process，否則排程工作會被重複執行。
 
 ## 8.3 前端架構
 
@@ -806,9 +808,9 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 
 -   Jinja2 模板（由 FastAPI 輸出）。
 -   HTML、CSS、JavaScript，不使用前端建置工具。
--   Bootstrap 或自行設計的元件。
--   Chart.js 或其他合適的圖表套件。
--   即時更新第一版採定時輪詢（例如每 15 秒）；確有需要時再改用 SSE 或 WebSocket。
+-   自行撰寫的 CSS 元件，不使用 Bootstrap；字型由 `/static/fonts` 提供，不載入外部資源。
+-   自行撰寫的 SVG 折線圖（`static/js/chart.js`），不使用 Chart.js。
+-   即時更新第一版採定時輪詢（每 5 秒）；確有需要時再改用 SSE 或 WebSocket。
 
 選擇 Web Dashboard 的原因：
 
@@ -846,14 +848,14 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | ORM                | SQLAlchemy 2.x                     | --- |
 | Migration          | Alembic                            | 從第一張資料表開始使用 |
 | 資料庫             | SQLite（WAL 模式）                 | --- |
-| 排程               | APScheduler                        | 與 FastAPI 同一 process |
-| 前端               | Jinja2 + Bootstrap + Chart.js      | 無建置流程 |
+| 排程               | asyncio 背景迴圈                   | 與 FastAPI 同一 process；不使用 APScheduler |
+| 前端               | Jinja2 + 自寫 CSS／JavaScript + 自寫 SVG 圖表 | 無建置流程；不使用 Bootstrap 與 Chart.js |
 | Discord            | discord.py                         | 沿用 `power_bot` 的斜線指令與按鈕寫法 |
 | 電源控制           | OpenSSH（Pi 端 `ssh` 指令，`asyncio.create_subprocess_exec`）+ 桌機 `powerctl.ps1` | 沿用 `power_bot`；不經 shell 組字串 |
 | Agent 系統資訊     | psutil、pynvml（NVIDIA）           | 溫度另外評估 |
 | NAS                | pysnmp（SNMP v3）                  | --- |
 | Pi 部署            | systemd unit（`Restart=always`）   | --- |
-| Windows Agent 部署 | 工作排程器「系統啟動時」觸發，或包成 Windows 服務（NSSM／pywin32） | 不依賴使用者登入 |
+| Windows Agent 部署 | PyInstaller 打包成 exe，由 WPF 安裝程式（內含 Inno Setup 引擎）安裝，以工作排程器「系統啟動時」觸發 | 不依賴使用者登入；不使用 Windows 服務（NSSM／pywin32） |
 
 ------------------------------------------------------------------------
 
@@ -873,12 +875,13 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 
 | 欄位              | 說明 |
 | ----------------- | ---- |
-| id                | 內部設備 ID |
+| id                | 內部設備 ID（AUTOINCREMENT：設備刪除後 id 不會再發給新設備） |
 | name              | 設備名稱 |
 | device_type       | desktop / laptop / nas / raspberry_pi |
 | hostname          | 主機名稱 |
 | os_name           | 作業系統 |
 | os_version        | 系統版本 |
+| network_location  | 網路位置：home（與 Pi 同區網，以 `lan_ip` 探測，可用 WOL）/ remote（只經 Tailscale，以 `tailscale_address` 探測）；由使用者選擇，不從位址格式推測，預設 home |
 | tailscale_node_id | Tailscale 節點 ID（用來對應 `tailscale status` 的結果） |
 | tailscale_address | MagicDNS 名稱或 Tailscale IP，用於網路可達性檢查 |
 | lan_ip            | 區網 IP（選填） |
@@ -935,7 +938,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 
 ## 9.4 status_history
 
-狀態轉換紀錄，Phase 1 起就建立。用於在線紀錄、在線時間統計，也是事件中心的基礎。
+狀態轉換紀錄，Phase 1 起就建立。用於在線紀錄、在線時間統計，也是事件中心的基礎。狀態不變、只有原因改變的紀錄 `from_status` 與 `to_status` 相同，統計在線時間與產生事件時要略過或另行處理。
 
 | 欄位        | 說明 |
 | ----------- | ---- |
@@ -948,13 +951,14 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 
 ## 9.5 metrics
 
-原始監控數據。採寬表設計，**每次回報寫入一列**，不是每個指標各寫一列，以減少 SQLite 寫入次數。
+原始監控數據。採寬表設計，**每台設備每個寫入視窗（約 60 秒，見 4.4）寫入一列**，列中的數值是視窗內各次心跳的平均；不是每次回報一列，也不是每個指標各寫一列，以減少 SQLite 寫入次數。視窗內沒有心跳就不寫，所以缺列代表沒有資料，不是 0。
 
 | 欄位            | 說明 |
 | --------------- | ---- |
 | id              | 資料 ID |
 | device_id       | 設備 ID |
-| collected_at    | 收集時間（伺服器時間） |
+| collected_at    | 收集時間（伺服器時間；視窗內最後一次心跳的時間） |
+| sample_count    | 這一列平均了幾次心跳 |
 | cpu_percent     | CPU 使用率 |
 | ram_used_bytes  | RAM 使用量 |
 | ram_total_bytes | RAM 總量 |
@@ -962,7 +966,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | net_tx_bps      | 網路傳送速率 |
 | cpu_temp_c      | CPU 溫度（選填，0.5.0；目前只有 Pi 回報） |
 | disk_write_bps  | 系統碟寫入速率（選填，0.5.0；目前只有 Pi 回報，用於實測 4.4 的 microSD 寫入量） |
-| extra           | JSON：依設備而異的指標（各磁碟容量、GPU 等） |
+| extra           | JSON：依設備而異的指標（各磁碟容量 `disks`；GPU 等待 Phase 2），只有該視窗收到磁碟回報時才有 |
 
 建立 `(device_id, collected_at)` 索引。
 
@@ -981,7 +985,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | max_value    | 最大值 |
 | sample_count | 樣本數 |
 
-彙整的指標：`cpu`、`ram`、`net_rx`、`net_tx`；0.5.0 加入 `cpu_temp`、`disk_write`。
+彙整的指標：`cpu`、`ram`、`net_rx`、`net_tx`；0.5.0 加入 `cpu_temp`、`disk_write`。每日區間從 `DEVICEHUB_TIMEZONE` 當地的午夜起算（仍以 UTC 儲存）；`(device_id, bucket, metric_name, bucket_start)` 唯一。
 
 ## 9.7 tasks
 
@@ -989,7 +993,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 
 | 欄位           | 說明 |
 | -------------- | ---- |
-| id             | 任務 ID |
+| id             | 任務 ID（AUTOINCREMENT，刪除後不重用） |
 | device_id      | 目標設備 |
 | action         | 操作種類：wol / sleep / shutdown / shutdown_force / abort（後續：restart 等） |
 | params         | JSON：操作參數 |
@@ -1002,7 +1006,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | completed_at   | 完成時間 |
 | parent_task_id | 上游任務（例如強制關機任務指向被阻擋的關機任務） |
 | success_reason | 成功判斷依據（例如 probe_port、agent_heartbeat、already_online、already_offline、went_offline） |
-| error_code     | 錯誤代碼（例如 ssh_failed、blocked_by_app、confirmation_expired、aborted、timeout） |
+| error_code     | 錯誤代碼（已使用：timeout、send_failed、interrupted、internal_error；Phase 3 預計：ssh_failed、blocked_by_app、confirmation_expired、aborted） |
 | result_message | 執行結果說明 |
 
 同一設備、同一操作若已有未結束的任務，不重複建立，直接回傳既有任務。
@@ -1032,7 +1036,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 
 | 欄位         | 說明 |
 | ------------ | ---- |
-| id           | Token ID |
+| id           | Token ID（AUTOINCREMENT，刪除後不重用） |
 | token_type   | agent / service |
 | device_id    | 綁定的設備（agent 類型必填；service 類型為空） |
 | name         | 用途說明 |
@@ -1091,7 +1095,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 | status        | succeeded / failed |
 | file_name     | 備份檔名（不含目錄） |
 | size_bytes    | 檔案大小 |
-| copy_status   | 第二份複本：succeeded / failed / skipped（未設定複本目錄） |
+| copy_status   | 第二份複本：succeeded / failed / skipped（未設定複本目錄）/ copying（複製進行中；伺服器在這時中斷的紀錄，下次啟動時改記為 failed） |
 | error_message | 失敗原因（本機備份或複本） |
 
 保留 1 年，每天清理一次。
@@ -1115,12 +1119,12 @@ Agent 與服務（Discord Bot）的身分憑證。
 執行方式：
 
 -   **開發期間：** 以一般 Python 程式在主控台執行（`uv run devicehub-agent`），方便除錯。
--   **部署：** 以 `deploy/windows/install-agent.ps1` 安裝為工作排程器工作 `\DeviceHub\DeviceHub Agent`（安裝與驗收步驟見 `docs/agent-windows.md`）：
+-   **部署：** 以 WPF 安裝程式 `DeviceHub-Agent-Setup-<版本>.exe` 安裝為工作排程器工作 `\DeviceHub\DeviceHub Agent`。安裝程式由 `deploy/windows/build-agent-installer.ps1` 建置：PyInstaller 把 Agent 打包成 exe，Inno Setup 做檔案引擎，WPF 程式（`deploy/windows/setup/`）包住引擎、詢問伺服器網址與 Token 並先向伺服器確認；建好後上傳到 Pi，由設定頁提供下載。安裝、更新與驗收步驟見 `docs/agent-windows.md`。工作內容：
     -   「系統啟動時」觸發，以 SYSTEM 身分執行。**不能採用「使用者登入時」啟動**，否則 WOL 喚醒後停在登入畫面時 Agent 不會回報。
-    -   另設每 5 分鐘的重複觸發作為看門狗（`MultipleInstances=IgnoreNew`）：工作排程器的「失敗時重新啟動」在程序以錯誤結束時不會觸發。
+    -   另設每 5 分鐘的重複觸發作為看門狗（`MultipleInstances=IgnoreNew`）：工作排程器的「失敗時重新啟動」在程序以錯誤結束時不會觸發（工作同時也設了每分鐘重新啟動、最多 999 次）。
     -   使用電池時也執行；執行時間上限設為無限制（預設 3 天會強制結束）。
-    -   程式安裝在 `C:\ProgramData\DeviceHub\`，使用獨立的 Python 3.13 與依 `uv.lock` 建立的 venv，與開發環境分開。整個目錄移除繼承權限，只有 SYSTEM 與 Administrators 可寫入（避免一般使用者放入檔案讓 SYSTEM 執行）。
-    -   設定檔 `agent.env` 只有 SYSTEM 與 Administrators 可讀；日誌寫入 `logs\agent.log` 並輪替。
+    -   程式安裝在 `C:\Program Files\DeviceHub Agent\`（`devicehub-agent.exe`，已內含 Python 與依 `uv.lock` 安裝的套件；目標電腦不需要 Python、uv 或這個 repo），一般使用者無法寫入。設定與日誌放在 `C:\ProgramData\DeviceHub\`，該目錄移除繼承權限，只有 SYSTEM 與 Administrators 可存取（避免一般使用者放入檔案讓 SYSTEM 執行，或讀到 Token）。
+    -   設定檔 `agent.env` 只有 SYSTEM 與 Administrators 可讀；日誌寫入 `logs\agent.log`，超過 1 MB 輪替、保留 5 份。
     -   選擇工作排程器而非 Windows 服務：不需第三方工具（NSSM）或 pywin32；Phase 2 的休眠通知可用 `PowerRegisterSuspendResumeNotification`，不需要服務。
 -   **Tailscale 必須開啟「Run unattended」**，否則沒有使用者登入時 Tailscale 不會連線，Agent 連不到 Pi。
 -   Agent 不開放任何監聽埠。
@@ -1133,7 +1137,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 
 更新方式：
 
--   第一版手動更新（更新程式碼後重新啟動排程或服務）。
+-   第一版手動更新：在設定頁下載新版安裝程式再執行一次；它會偵測到已安裝的 Agent，Token 仍有效就直接更新，不用再貼。
 -   Dashboard 依回報的版本標示需要更新的 Agent；自動更新機制於有需求時再評估。
 
 ## 10.2 Pi Monitor
@@ -1173,14 +1177,17 @@ NAS 不需要安裝自製 Agent。
 
 ## 11.1 網路安全
 
--   FastAPI 只綁定 `127.0.0.1`，對外一律經由 `tailscale serve` 提供 HTTPS，只有 Tailscale 網路能存取。
+-   FastAPI 只綁定 `127.0.0.1`，對外一律經由 `tailscale serve` 提供 HTTPS，只有 Tailscale 網路能存取。`DEVICEHUB_HOST` 不是 loopback 位址時伺服器拒絕啟動：身分 header 只有在除了 tailscaled 之外沒有人連得到這個埠時才可信（`server/app/config.py`）。
 -   不直接將管理 API 暴露至公網（不使用 Tailscale Funnel 或路由器埠轉發）。
 -   依照實際需求設定 Tailscale ACL 或 Grants。
 -   不假設 Tailscale 本身能取代應用程式層的權限驗證。
 
 ## 11.2 API 安全
 
--   **使用者驗證：** 使用 `tailscale serve` 附加的使用者身分 header（例如 `Tailscale-User-Login`），後端比對允許的帳號清單。由於 FastAPI 只綁定 localhost，外部無法偽造此 header。第一版不需要自行實作登入系統。
+-   **使用者驗證：** 使用 `tailscale serve` 附加的使用者身分 header（例如 `Tailscale-User-Login`），後端比對允許的帳號清單；清單為空時拒絕所有人。由於 FastAPI 只綁定 localhost，外部無法偽造此 header。第一版不需要自行實作登入系統。本機開發用的 `DEVICEHUB_DEV_USER` 對經過 proxy 的請求不生效。
+-   **CSRF 防護：** `tailscale serve` 會替瀏覽器送出的任何請求附上使用者身分，包括由其他網站觸發的請求。因此 Dashboard 的所有變更請求（新增、修改、刪除設備，喚醒，備份，Token 發行、撤銷與移除）都必須帶 `X-DeviceHub-Request: 1` header，且 `Sec-Fetch-Site`（有送的話）只能是 `same-origin` 或 `none`，否則回 403。瀏覽器對跨來源請求加自訂 header 前必須先通過 CORS 預檢，而伺服器不會核准，所以其他網站送不出這個 header；Dashboard 自己的 script 會附上（`server/app/core/auth.py` 的 `require_dashboard_write`）。
+-   **請求大小上限：** 請求 body 上限 64 KB（`DEVICEHUB_MAX_BODY_BYTES`），超過回 413，在讀進記憶體之前就拒絕（`server/app/core/http.py`）。
+-   **安全標頭與縮小暴露面：** 每個回應都帶 Content-Security-Policy（`default-src 'none'`；script、style、font、img、connect 只允許同源；`frame-ancestors 'none'`；頁面沒有 inline script 或 style）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`。`/docs`、`/redoc`、`/openapi.json` 關閉，uvicorn 不記 access log。
 -   **Agent 驗證：** 每個 Agent 使用獨立的 Agent Token（見 9.9）。
 -   **服務驗證：** Discord Bot 使用服務 Token。
 -   不允許未授權設備回報資料。
@@ -1220,10 +1227,11 @@ NAS 不需要安裝自製 Agent。
 -   **第二份複本（0.5.0 一起做）：** 設定 `DEVICEHUB_BACKUP_COPY_DIR` 時，每份備份再複製到該目錄，同樣只保留最近幾份。
     -   這個目錄是 NAS 受限共用資料夾在 Pi 上的掛載點；掛載方式寫在 `docs/deployment.md`，由使用者在 Pi 上設定。
     -   目錄不是掛載點時（例如 NAS 沒掛上）視為複本失敗，不寫入，避免備份悄悄寫回 microSD。
+    -   複本寫完後讀回比對 SHA-256；複製有逾時（`DEVICEHUB_BACKUP_COPY_TIMEOUT_S`，預設 120 秒），掛載卡住時不會拖住後續備份與關機；失敗留下的 `.tmp` 會被清掉。
     -   複本失敗不影響本機備份，結果記在 `backups.copy_status`（見 9.11）。
 -   備份檔包含設備資訊、操作紀錄與 Token 雜湊：目錄權限 700、檔案 600。
 -   設定頁新增「備份」卡片：最近一次備份的時間、大小、結果與複本狀態，本機目前保留的備份，以及「立即備份」按鈕（寫入操作紀錄）。超過 26 小時沒有成功的備份，或最近一次失敗時，以警示色標示；Phase 4 事件中心完成後改為發送通知。
--   還原：`devicehub-admin restore <備份檔>`。伺服器執行中時拒絕執行；先檢查備份檔完整性，把目前的資料庫改名保留，再換上備份；下次啟動時 Alembic 會把較舊的備份升級到最新 schema。步驟寫在 `docs/deployment.md`。
+-   還原：`devicehub-admin restore <備份檔>`。伺服器執行中時拒絕執行；先檢查備份檔完整性，把目前的資料庫另存成單一完整的 `devicehub.db.before-restore-<時間>`，再以一次改名換上備份（中途被打斷不會留下空資料庫）；下次啟動時 Alembic 會把較舊的備份升級到最新 schema（升級前另存 `devicehub.db.before-upgrade-<版本>`）。步驟寫在 `docs/deployment.md`。
 -   每個 Phase 結束時至少做一次還原測試。
 
 ------------------------------------------------------------------------
@@ -1784,7 +1792,7 @@ MVP 的目的不是功能多，而是驗證核心架構可行、穩定、安全�
 
 # 20. 結語與下一步
 
-0.3.0 已經完成監控部分（Agent、狀態判斷、指標、Dashboard、安裝程式）。MVP 還缺 Web 喚醒、Pi 本機監控與每日備份。
+0.5.0 起 Phase 1（MVP）的功能都已完成（Agent、狀態判斷、指標、Dashboard、安裝程式、Web 喚醒、Pi 本機監控、每日備份），目前只剩在 Pi 上的實機驗證。
 
 建議開發順序：
 

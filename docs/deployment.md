@@ -336,7 +336,7 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 
 5. 還原錯了想換回去：停止服務，對 `devicehub.db.before-restore-<時間>` 再執行一次 `restore`（同一個指令，檔名換成它），再啟動服務。這一步也會把剛才還原的資料庫留成另一個 `before-restore` 檔。
 
-6. 確定沒問題、不會再換回去之後，才刪掉留下來的舊資料庫。先看清楚有哪些檔案，只刪 `before-restore` 開頭的，不要動 `devicehub.db`、`devicehub.db-wal`、`devicehub.db-shm`（服務執行中這兩個屬於正在使用的資料庫）：
+6. `restore` 只保留最近 2 份 `before-restore`，更舊的會自動刪除並印出刪了哪些，平常不必手動清。想提早騰出空間的話，確定沒問題、不會再換回去之後再刪。先看清楚有哪些檔案，只刪 `before-restore` 開頭的，不要動 `devicehub.db`、`devicehub.db-wal`、`devicehub.db-shm`（服務執行中這兩個屬於正在使用的資料庫）：
 
    ```bash
    ls -l ~/devicehub/server/data/
@@ -395,4 +395,4 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 ## 已知限制
 
 - **信任邊界**：Pi 上任何本機程序都能連 `127.0.0.1:8000`，並自行帶上 `Tailscale-User-Login` header 冒用身分；伺服器無法分辨那是 `tailscale serve` 加的還是別人加的。因此 Pi 上的本機帳號與程序都被視為 Dashboard 的使用者，等同 `DEVICEHUB_ALLOWED_USERS` 裡的人。Pi 只有單一使用者時不成問題；不要在 Pi 上放不信任的帳號或服務。
-- **設定 API 的 `PUT` 是整筆取代**：`PUT /api/settings/devices/{id}` 省略的欄位會被重設為預設值（位址清空、旗標回到預設），不是保留原值。Dashboard 與 `devicehub-admin` 每次都送完整欄位；自己呼叫 API 時也請送完整欄位，只改一項時先 `GET` 再改。
+- **設定 API 的 `PUT` 是整筆取代，而且要送完整欄位**：`PUT /api/settings/devices/{id}` 少任何一個欄位都會回 422 並列出缺的欄位，不會默默把它重設。Dashboard 與 `devicehub-admin` 每次都送完整欄位；自己呼叫 API 只改一項時，先 `GET` 再把整筆送回去。
