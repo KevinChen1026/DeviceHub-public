@@ -1,5 +1,7 @@
-from datetime import UTC, datetime, timedelta, timezone
+import time
+from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from app import cli
@@ -8,17 +10,50 @@ from app.database import make_engine, make_session_factory
 from app.models import ApiToken, AuditLog, Device
 
 
-def test_times_are_shown_in_the_local_timezone(monkeypatch):
-    taipei = timezone(timedelta(hours=8))
-    stored = datetime(2026, 11, 13, 14, 9, 57, tzinfo=UTC)
+def test_times_are_converted_by_the_real_local_timezone_rules():
+    """No fake: the expected text comes from an independent conversion.
 
-    class FakeDatetime(datetime):
-        def astimezone(self, tz=None):
-            return datetime.astimezone(self, tz or taipei)
+    Whatever zone the machine is in (UTC on CI), the shown time must be the stored
+    instant, with the offset of that zone on that date, in the documented format.
+    """
+    for stored in (
+        datetime(2026, 1, 13, 14, 9, 57, tzinfo=UTC),
+        datetime(2026, 7, 13, 14, 9, 57, tzinfo=UTC),  # the other side of any DST
+    ):
+        shown = cli._local_time(stored)
+        parsed = datetime.strptime(shown, "%Y-%m-%d %H:%M:%S %z")
+        assert parsed == stored  # the same instant, not just the same digits
+        assert parsed.utcoffset() == stored.astimezone().utcoffset()
+        assert shown == stored.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
-    local = cli._local_time(FakeDatetime.fromtimestamp(stored.timestamp(), tz=UTC))
 
-    assert local == "2026-11-13 22:09:57 +0800"
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="TZ cannot be changed at runtime on Windows")
+@pytest.mark.parametrize(
+    ("zone", "when", "expected"),
+    [
+        ("Asia/Taipei", datetime(2026, 11, 13, 14, 9, 57, tzinfo=UTC), "2026-11-13 22:09:57 +0800"),
+        ("UTC", datetime(2026, 11, 13, 14, 9, 57, tzinfo=UTC), "2026-11-13 14:09:57 +0000"),
+        # Daylight saving: the offset depends on the date.
+        (
+            "America/New_York",
+            datetime(2026, 1, 13, 14, 9, 57, tzinfo=UTC),
+            "2026-01-13 09:09:57 -0500",
+        ),
+        (
+            "America/New_York",
+            datetime(2026, 7, 13, 14, 9, 57, tzinfo=UTC),
+            "2026-07-13 10:09:57 -0400",
+        ),
+    ],
+)
+def test_times_are_shown_in_a_fixed_local_timezone(monkeypatch, zone, when, expected):
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        assert cli._local_time(when) == expected
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def run_cli(tmp_path, monkeypatch, *argv) -> int:

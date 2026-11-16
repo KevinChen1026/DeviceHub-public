@@ -700,19 +700,20 @@ def test_second_server_on_the_same_database_is_refused(client, tmp_path):
 # ---------- devicehub-admin restore ----------
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 @pytest.fixture
 def cli_db(tmp_path, monkeypatch):
-    """A database made by the CLI, with nothing listening on its server port."""
+    """A database made by the CLI, with nothing listening on its server port.
+
+    The port is bound but never listened on, and held until the test ends: no
+    other process can take it, and connecting to it is still refused. (Binding
+    and releasing would leave a gap in which another process could listen there.)
+    """
     db_file = tmp_path / "data" / "devicehub.db"
     monkeypatch.setenv("DEVICEHUB_DB_PATH", str(db_file))
     monkeypatch.setenv("DEVICEHUB_HOST", "127.0.0.1")
-    monkeypatch.setenv("DEVICEHUB_PORT", str(free_port()))
+    reserved = socket.socket()
+    reserved.bind(("127.0.0.1", 0))
+    monkeypatch.setenv("DEVICEHUB_PORT", str(reserved.getsockname()[1]))
     add = (
         "add-device",
         "DESKTOP",
@@ -723,8 +724,11 @@ def cli_db(tmp_path, monkeypatch):
         "--lan-ip",
         "192.168.0.10",
     )
-    assert cli.main(list(add)) == 0
-    return db_file
+    try:
+        assert cli.main(list(add)) == 0
+        yield db_file
+    finally:
+        reserved.close()
 
 
 def take_backup(db_file) -> str:

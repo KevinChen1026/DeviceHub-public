@@ -3,14 +3,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from app.core.history import Sample, bucketize
+from app.core.state import StateStore
 from app.core.timeutil import utcnow
 from app.main import create_app
-from app.models import Metric
+from app.models import ApiToken, DeviceStatus, Metric, StatusHistory
 from conftest import Admin, bearer, heartbeat_body, make_settings
+from devicehub_shared import Heartbeat
 
 URL = "/api/agent/heartbeat"
 GiB = 1024**3
@@ -105,6 +107,61 @@ def test_samples_survive_a_failed_flush(client, agent):
     row = _rows(client)[-1]
     assert row.sample_count == 2
     assert row.cpu_percent == pytest.approx(60)
+
+
+@pytest.mark.parametrize("newer_heartbeat", [False, True])
+def test_a_failed_flush_gives_back_everything_it_took(client, admin, newer_heartbeat):
+    """Not only the samples: the status change, the device's own row (dirty) and the
+    token's last-used time are written by the next successful flush, and a newer
+    value that arrived in between wins over the older one that was put back."""
+    device_id = admin.add_device("DESKTOP", "desktop")
+    admin.issue_token(device_id)
+    with client.app.state.session_factory() as session:
+        token_id = session.scalar(select(ApiToken.id))
+    t0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    later = t0 + timedelta(seconds=15)
+    store = StateStore()
+    session_factory = client.app.state.session_factory
+
+    def beat(at, cpu):
+        body = heartbeat_body(metrics=_metrics(cpu=cpu), collected_at=at.isoformat())
+        store.record_heartbeat(device_id, token_id, Heartbeat.model_validate(body), at)
+
+    beat(t0, cpu=10)
+
+    class Broken:
+        def begin(self):
+            raise OperationalError("UPDATE", {}, sqlite3.OperationalError("database is locked"))
+
+    with pytest.raises(OperationalError):
+        store.flush(Broken())
+    # Nothing reached the database.
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Metric)) == 0
+        assert session.scalar(select(func.count()).select_from(StatusHistory)) == 0
+        assert session.get(DeviceStatus, device_id) is None
+        assert session.get(ApiToken, token_id).last_used_at is None
+
+    if newer_heartbeat:
+        beat(later, cpu=30)
+    assert store.flush(session_factory) == 1
+
+    newest = later if newer_heartbeat else t0
+    with session_factory() as session:
+        (metric,) = session.scalars(select(Metric))
+        assert metric.sample_count == (2 if newer_heartbeat else 1)
+        assert metric.cpu_percent == pytest.approx(20 if newer_heartbeat else 10)
+        (change,) = session.scalars(select(StatusHistory))
+        assert (change.from_status, change.to_status) == ("unknown", "online")
+        status = session.get(DeviceStatus, device_id)
+        assert (status.overall_status, status.agent_status) == ("online", "ok")
+        assert status.last_seen_at == newest
+        assert session.get(ApiToken, token_id).last_used_at == newest
+    # And once is enough: nothing is left to write twice.
+    assert store.flush(session_factory) == 0
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Metric)) == 1
+        assert session.scalar(select(func.count()).select_from(StatusHistory)) == 1
 
 
 DISKS = [{"mount": "C:\\", "used_bytes": 300 * GiB, "total_bytes": 1000 * GiB}]

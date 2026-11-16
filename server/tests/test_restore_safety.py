@@ -29,20 +29,18 @@ def _url(path) -> str:
     return f"sqlite:///{path.as_posix()}"
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     """Where the CLI's database lives; nothing there yet and nothing on its port."""
     path = tmp_path / "data" / "devicehub.db"
     monkeypatch.setenv("DEVICEHUB_DB_PATH", str(path))
     monkeypatch.setenv("DEVICEHUB_HOST", "127.0.0.1")
-    monkeypatch.setenv("DEVICEHUB_PORT", str(_free_port()))
-    return path
+    # Bound but never listened on, and held until the test ends: nobody else can
+    # take the port, and connecting to it is still refused.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("DEVICEHUB_PORT", str(reserved.getsockname()[1]))
+        yield path
 
 
 def _audit_rows(path) -> int:

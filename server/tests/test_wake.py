@@ -1,4 +1,6 @@
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
@@ -8,7 +10,7 @@ from sqlalchemy import select
 from app.core.timeutil import utcnow
 from app.core.wake import send_magic_packet
 from app.main import create_app
-from app.models import ACTION_WOL, SOURCE_WEB, TASK_RUNNING, Task
+from app.models import ACTION_WOL, SOURCE_WEB, TASK_RUNNING, AuditLog, Task
 from conftest import DEV_USER, Admin, bearer, heartbeat_body, make_settings
 
 WRITE = {"X-DeviceHub-Request": "1"}
@@ -42,7 +44,10 @@ class Network:
 
 @pytest.fixture
 def wake_client(tmp_path):
-    settings = make_settings(tmp_path, wol_timeout_s=0.3, wol_probe_interval_s=0.01)
+    # A long timeout: a wake that is meant to succeed must not lose a race against
+    # the clock on a slow machine. The one test that wants the timeout to run out
+    # shortens it itself (see test_wake_times_out_when_the_device_never_answers).
+    settings = make_settings(tmp_path, wol_timeout_s=30, wol_probe_interval_s=0.01)
     with TestClient(create_app(settings)) as test_client:
         network = Network()
         service = test_client.app.state.wake
@@ -127,6 +132,10 @@ def test_wake_of_a_device_that_is_already_on_sends_nothing(wake_client):
 
 
 def test_wake_times_out_when_the_device_never_answers(wake_client):
+    # _wake measures the timeout with the event loop's own clock (no injection
+    # point), so this waits in real time. Only the lower bound matters here: a
+    # slow machine makes the test slower, never wrong.
+    wake_client.app.state.settings.wol_timeout_s = 0.2
     device_id = _desktop(wake_client)
 
     task = _finished(wake_client, _wake(wake_client, device_id).json()["id"])
@@ -179,6 +188,38 @@ def test_second_wake_while_one_is_running_returns_the_same_task(tmp_path):
         third = _wake(client, device_id)
         assert third.status_code == 202
         assert third.json()["id"] != first.json()["id"]
+
+
+def test_simultaneous_wakes_create_exactly_one_task(wake_client):
+    """Several requests in flight at once, from separate threads released together.
+
+    (The test above sends them one after the other and so cannot tell a lock from
+    no lock.)
+    """
+    device_id = _desktop(wake_client)
+    count = 8
+    barrier = threading.Barrier(count)
+
+    def request(_):
+        barrier.wait(timeout=10)
+        return _wake(wake_client, device_id)
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        responses = list(pool.map(request, range(count)))
+
+    assert sorted(r.status_code for r in responses) == [200] * (count - 1) + [202]
+    assert len({r.json()["id"] for r in responses}) == 1
+    listed = wake_client.get("/api/tasks", params={"device_id": device_id}).json()["tasks"]
+    assert len(listed) == 1
+    with wake_client.app.state.session_factory() as session:
+        assert len(session.scalars(select(Task)).all()) == 1
+        audited = [e for e in session.scalars(select(AuditLog)) if e.action == "wake_requested"]
+    assert len(audited) == 1
+    # One runner, so one set of packets.
+    deadline = time.monotonic() + 10
+    while len(wake_client.network.packets) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(wake_client.network.packets) == 3
 
 
 def test_send_failure_fails_the_task(wake_client):
@@ -446,6 +487,7 @@ def test_wake_without_probe_port_sends_packets_although_the_agent_reported_recen
 ):
     # The agent's last heartbeat is seconds old, but the machine may have shut
     # down right after it: only a probe could tell, and there is none.
+    wake_client.app.state.settings.wol_timeout_s = 0.2  # ends with a timeout
     device_id = _desktop(wake_client, probe_port=None)
     token = Admin(wake_client).issue_token(device_id)
     wake_client.post("/api/agent/heartbeat", json=heartbeat_body(), headers=bearer(token))

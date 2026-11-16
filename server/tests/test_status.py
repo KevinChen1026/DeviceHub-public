@@ -1,6 +1,6 @@
 import asyncio
 import socket
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,6 +65,38 @@ class Checks:
             self.now += timedelta(seconds=advance_s)
             changes += asyncio.run(run_checks(self.state, probe=self._probe, now=self.now))
         return changes
+
+
+TIMEOUT_S = 90
+T0 = datetime(2026, 11, 16, 12, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("silent_for_s", "expected"),
+    [
+        (0, st.AGENT_OK),
+        (89.9, st.AGENT_OK),
+        (90, st.AGENT_OK),  # exactly the timeout still counts as reporting (<=)
+        (90.001, st.AGENT_TIMEOUT),
+        (90.1, st.AGENT_TIMEOUT),
+        (3600, st.AGENT_TIMEOUT),
+        # A heartbeat stamped slightly ahead of the server clock is not a timeout.
+        (-5, st.AGENT_OK),
+    ],
+)
+def test_agent_timeout_boundary(silent_for_s, expected):
+    seen = T0 - timedelta(seconds=silent_for_s)
+    assert st.agent_state(seen, T0, TIMEOUT_S) == expected
+
+
+def test_agent_never_heard_from_is_unknown_not_timed_out():
+    assert st.agent_state(None, T0, TIMEOUT_S) == st.AGENT_UNKNOWN
+
+
+def test_agent_timeout_follows_the_configured_value():
+    seen = T0 - timedelta(seconds=45)
+    assert st.agent_state(seen, T0, 45) == st.AGENT_OK
+    assert st.agent_state(seen, T0, 44.9) == st.AGENT_TIMEOUT
 
 
 @pytest.fixture
@@ -237,9 +269,14 @@ def test_status_history_of_a_missing_device_is_404(client):
 
 
 def test_tcp_probe_tells_an_open_port_from_a_closed_one():
-    with socket.socket() as listener:
+    # Both sockets stay open for the whole test, so no other process can take
+    # either port in between. Bound but not listening: the connection is refused.
+    with socket.socket() as listener, socket.socket() as not_listening:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        port = listener.getsockname()[1]
-        assert asyncio.run(tcp_probe("127.0.0.1", port, 2)) is True
-    assert asyncio.run(tcp_probe("127.0.0.1", port, 2)) is False
+        not_listening.bind(("127.0.0.1", 0))
+        open_port = listener.getsockname()[1]
+        closed_port = not_listening.getsockname()[1]
+
+        assert asyncio.run(tcp_probe("127.0.0.1", open_port, 2)) is True
+        assert asyncio.run(tcp_probe("127.0.0.1", closed_port, 2)) is False
