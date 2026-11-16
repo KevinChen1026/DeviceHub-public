@@ -1,4 +1,4 @@
-<#
+﻿<#
     powerctl.ps1 — 桌機端電源控制 dispatcher
 
     由 sshd 透過 authorized_keys 的 forced command 呼叫，指令內容從
@@ -150,10 +150,26 @@ switch -CaseSensitive ($cmd) {
     'abort' {
         Write-AuditLog 'abort'
         # 取消倒數中的關機。誤送 /shutdown 時來得及反悔。
+        # 結束碼約定（bot 端 powerlogic.interpret_abort 依此判讀）：
+        #   0 = 已取消（stdout: ok）
+        #   2 = 本來就沒有待處理的關機（shutdown /a 回 1116；stdout: nothing pending）
+        #   1 = 其他失敗（stderr 帶原因）
+        # 不能把非 0 一律當成「沒有待處理」：倒數在最後一兩秒時取消不了，
+        # 呼叫端必須能分辨「取消成功」與「來不及」。
         Invoke-Quiet 'shutdown.exe /a'
-        # 1116 = 本來就沒有待處理的關機，對呼叫端來說一樣是「現在沒有關機排程」
-        if ($LASTEXITCODE -eq 0) { Write-Output 'ok' } else { Write-Output 'ok (nothing pending)' }
-        exit 0
+        $abortRc = $LASTEXITCODE
+        if ($abortRc -eq 0) {
+            Write-Output 'ok'
+            exit 0
+        }
+        if ($abortRc -eq 1116) {
+            Write-AuditLog 'abort: nothing pending'
+            Write-Output 'nothing pending'
+            exit 2
+        }
+        Write-AuditLog "abort failed rc=$abortRc"
+        [Console]::Error.WriteLine("abort failed rc=$abortRc")
+        exit 1
     }
 
     default {

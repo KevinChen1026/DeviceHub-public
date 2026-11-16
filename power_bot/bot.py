@@ -19,6 +19,14 @@ import socket
 
 import discord
 from discord import app_commands
+from powerlogic import (
+    AbortOutcome,
+    OfflineTracker,
+    SshResult,
+    abort_message,
+    failure_message,
+    interpret_abort,
+)
 
 # ============================================================
 # 設定區：請依你的環境修改以下數值
@@ -103,18 +111,19 @@ async def is_online(ip: str, port: int = PROBE_PORT, timeout: float = 1.5) -> bo
         writer.close()
         await writer.wait_closed()
         return True
-    except (OSError, asyncio.TimeoutError):
+    except (TimeoutError, OSError):
         return False
 
 
-async def run_ssh(action: str, timeout: float = 20.0) -> tuple[bool, str, str]:
-    """在 PC 上執行一個動作代號，回傳 (是否成功, stdout, stderr)。
+async def run_ssh(action: str, timeout: float = 20.0) -> SshResult:
+    """在 PC 上執行一個動作代號，回傳 SshResult。
 
     action 只能是本檔案頂端定義的 CMD_* 常數。絕對不要把使用者輸入傳
     進來——本地雖然用 create_subprocess_exec 不經 shell，但 ssh 會把
     字串交給「遠端」處理。遠端的 forced command dispatcher 是第二道
     防線，不是唯一一道。
     """
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "ssh",
@@ -130,23 +139,50 @@ async def run_ssh(action: str, timeout: float = 20.0) -> tuple[bool, str, str]:
         out = stdout.decode(errors="replace").strip()
         err = stderr.decode(errors="replace").strip()
         if proc.returncode == 0:
-            return True, out, err
-        return False, out, err or f"ssh 結束碼 {proc.returncode}"
-    except asyncio.TimeoutError:
-        return False, "", "SSH 連線逾時"
+            return SshResult(0, out, err)
+        return SshResult(proc.returncode, out, err or f"ssh 結束碼 {proc.returncode}")
+    except TimeoutError:
+        # wait_for 只取消等待，不會結束子行程；不殺掉的話 ssh 會一直掛著。
+        await _kill(proc)
+        # 逾時不代表動作沒生效（命令可能已經送到桌機），所以標記為「結果不明」
+        return SshResult(None, "", "SSH 逾時", timed_out=True)
     except OSError as exc:
-        return False, "", str(exc)
+        return SshResult(None, "", str(exc))
 
 
-async def send_action(action: str) -> bool:
+async def _kill(proc: "asyncio.subprocess.Process | None") -> None:
+    """結束子行程並回收，避免留下殭屍行程。"""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (TimeoutError, OSError):
+        log.warning("無法回收逾時的 ssh 子行程")
+
+
+async def send_action(action: str) -> SshResult:
     """送出動作並記錄結果。失敗細節只寫進 log，不回傳給 Discord。"""
-    ok, out, err = await run_ssh(action)
-    if ok:
-        log.info("動作 %s 成功（回應：%s）", action, out or "(空)")
+    result = await run_ssh(action)
+    if result.ok:
+        log.info("動作 %s 成功（回應：%s）", action, result.out or "(空)")
+    elif result.timed_out:
+        log.error("動作 %s 逾時，結果不明", action)
     else:
         # stderr 可能含內網位址、路徑、金鑰指紋，只留在 Pi 的 log 裡
-        log.error("動作 %s 失敗：%s", action, err)
-    return ok
+        log.error("動作 %s 失敗：%s", action, result.err)
+    return result
+
+
+async def do_abort() -> AbortOutcome:
+    """送出 abort 並判讀結果。/abort 指令與取消按鈕共用，兩邊的說法才會一致。"""
+    result = await send_action(CMD_ABORT)
+    outcome = interpret_abort(result)
+    log.info("取消關機結果：%s（回應：%s）", outcome.value, result.out or "(空)")
+    return outcome
 
 
 # ============================================================
@@ -196,11 +232,14 @@ async def wait_until_offline(
     if view is not None:
         watched.append(("pressed", view.pressed))
 
+    # 單次探測失敗不算離線（封包遺失、桌機瞬間忙碌），要連續失敗才算
+    tracker = OfflineTracker()
+
     while loop.time() < deadline:
         for name, event in watched:
             if event.is_set():
                 return name
-        if not await is_online(PC_LAN_IP):
+        if tracker.observe(await is_online(PC_LAN_IP)):
             return "offline"
         if not watched:
             await asyncio.sleep(PROBE_INTERVAL)
@@ -337,8 +376,9 @@ async def sleep(interaction: discord.Interaction) -> None:
 
     await interaction.edit_original_response(content="正在送出睡眠指令...")
 
-    if not await send_action(CMD_SLEEP):
-        await interaction.edit_original_response(content="睡眠指令執行失敗，詳見 log。")
+    sleep_result = await send_action(CMD_SLEEP)
+    if not sleep_result.ok:
+        await interaction.edit_original_response(content=failure_message("睡眠", sleep_result))
         return
 
     if await wait_until_offline(SLEEP_TIMEOUT) == "offline":
@@ -374,8 +414,11 @@ async def shutdown(interaction: discord.Interaction) -> None:
     # 送出的是不加 /f 的優雅關機：有未存檔資料的程式可以擋下來。
     # 被擋住的話下面會偵測到並提供強制關機，這樣「丟掉未存檔資料」
     # 永遠是你明確按下去的結果，而不是預設行為。
-    if not await send_action(CMD_SHUTDOWN):
-        await interaction.edit_original_response(content="關機指令送出失敗，詳見 log。")
+    shutdown_result = await send_action(CMD_SHUTDOWN)
+    if not shutdown_result.ok:
+        await interaction.edit_original_response(
+            content=failure_message("關機", shutdown_result)
+        )
         return
 
     abort_signal = asyncio.Event()
@@ -416,16 +459,22 @@ async def run_shutdown(
         )
         return
 
+    countdown_over = False
     if result == "pressed":
-        if await send_action(CMD_ABORT):
-            await interaction.edit_original_response(content="已取消關機。", view=None)
-        else:
-            # 罕見：倒數在 SSH 往返途中就跑完了
+        outcome = await do_abort()
+        if outcome is AbortOutcome.NOTHING_PENDING:
+            # 按鈕按得太晚：倒數已跑完，關機正在進行。不能說「已取消」，
+            # 也不能就此結束，接下來照常等主機關機（或被程式擋下）。
+            countdown_over = True
             await interaction.edit_original_response(
-                content="取消失敗，關機可能已經開始，請用 /status 確認。",
+                content=f"來不及取消：{abort_message(outcome)}\n等待關機結果...",
                 view=None,
             )
-        return
+        else:
+            await interaction.edit_original_response(
+                content=abort_message(outcome), view=None
+            )
+            return
 
     if result == "offline":
         await interaction.edit_original_response(content="主機已關機。", view=None)
@@ -434,10 +483,11 @@ async def run_shutdown(
     # 取消窗口關閉。這裡一定要把按鈕收掉：倒數跑完之後 Windows 就不接受
     # shutdown /a 了，留著按鈕等於提供一個必然失敗的選項，而且按下去會讓
     # 主流程提早 return，再也不會回報關機到底成功沒有。
-    await interaction.edit_original_response(
-        content=f"已超過可取消時間，關機執行中（最多再等 {SHUTDOWN_TIMEOUT} 秒）...",
-        view=None,
-    )
+    if not countdown_over:
+        await interaction.edit_original_response(
+            content=f"已超過可取消時間，關機執行中（最多再等 {SHUTDOWN_TIMEOUT} 秒）...",
+            view=None,
+        )
 
     # 第二階段：單純等關機完成。仍然要聽 abort_signal——關機卡在「應用程式
     # 阻止關機」畫面時，shutdown /a 有機會還吃得下去。
@@ -484,9 +534,10 @@ async def run_shutdown(
 
     await interaction.edit_original_response(content="正在強制關機...", view=None)
 
-    if not await send_action(CMD_SHUTDOWN_FORCE):
+    force_result = await send_action(CMD_SHUTDOWN_FORCE)
+    if not force_result.ok:
         await interaction.edit_original_response(
-            content="強制關機指令送出失敗，詳見 log。"
+            content=failure_message("強制關機", force_result)
         )
         return
 
@@ -509,26 +560,17 @@ async def abort(interaction: discord.Interaction) -> None:
         await interaction.edit_original_response(content="主機目前未運作。")
         return
 
-    ok, out, err = await run_ssh(CMD_ABORT)
-    if not ok:
-        log.error("取消關機失敗：%s", err)
-        await interaction.edit_original_response(content="取消失敗，詳見 log。")
-        return
+    outcome = await do_abort()
 
-    log.info("取消關機成功（回應：%s）", out or "(空)")
-    nothing_pending = "nothing pending" in out
-
-    if not nothing_pending and active_shutdown is not None:
+    if outcome is AbortOutcome.ABORTED and active_shutdown is not None:
         # 真的取消掉了才通知進行中的 /shutdown，讓那則訊息也一起收尾。
-        # "nothing pending" 代表倒數早就跑完、Windows 不再接受 shutdown /a，
+        # NOTHING_PENDING 代表倒數早就跑完、Windows 不再接受 shutdown /a，
         # 這時候把 /shutdown 的訊息改成「已取消」會是謊話——它該繼續等
         # 關機到底有沒有成功。
         active_shutdown.set()
         log.info("已通知進行中的 /shutdown：關機由 /abort 取消")
 
-    await interaction.edit_original_response(
-        content="本來就沒有待處理的關機。" if nothing_pending else "已取消關機。"
-    )
+    await interaction.edit_original_response(content=abort_message(outcome))
 
 
 @client.tree.command(name="status", description="查詢主機電源狀態")
@@ -542,11 +584,11 @@ async def status(interaction: discord.Interaction) -> None:
         return
 
     # 順便驗證控制通道，避免「看起來在線但其實 /sleep 送不進去」
-    ok, _, err = await run_ssh(CMD_PING, timeout=15.0)
-    if ok:
+    ping = await run_ssh(CMD_PING, timeout=15.0)
+    if ping.ok:
         await interaction.edit_original_response(content="主機：運作中（控制通道正常）")
     else:
-        log.error("控制通道異常：%s", err)
+        log.error("控制通道異常：%s", ping.err)
         await interaction.edit_original_response(
             content="主機：運作中（⚠ SSH 控制通道異常，詳見 log）"
         )
