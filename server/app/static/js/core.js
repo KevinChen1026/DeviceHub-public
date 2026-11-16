@@ -6,6 +6,27 @@
 // a fixed offset and offset + 15 instead of 0 and 15.
 const POLL_MS = 5000;
 
+// A request that gets no answer (a phone that changed networks mid-request)
+// would otherwise hang for minutes and keep the offline banner from showing.
+const FETCH_TIMEOUT_MS = 10000;
+
+class HttpError extends Error {
+  constructor(status) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+/** An AbortSignal that fires after `ms`; falls back for browsers without AbortSignal.timeout. */
+function timeoutSignal(ms) {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(ms);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 export const STATUS_LABEL = { online: "在線", partial: "部分異常", offline: "離線", unknown: "未知" };
 
 export const AGENT_LABEL = { ok: "正常", timeout: "逾時", unknown: "尚未回報" };
@@ -19,6 +40,7 @@ export const REASON_TEXT = {
   unreachable: "連不上設備",
   no_heartbeat: "Agent 停止回報",
   no_data: "還沒有足夠的資料",
+  disabled: "已停用監控",
 };
 
 /** Sentence explaining the status, or null when the device is online. */
@@ -188,12 +210,14 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
 
   let fetchedAt = 0;
   let inFlight = false;
+  // True once the response body arrived; later errors come from rendering, not the network.
+  let received = false;
 
-  function setConnection(ok, message = "") {
+  function setConnection(ok, message = "", label = "無法連線到伺服器") {
     notice.hidden = ok;
     noticeText.textContent = message;
     serverDot.className = ok ? "dot ok" : "dot timeout";
-    serverText.textContent = ok ? "中央伺服器正常" : "無法連線到伺服器";
+    serverText.textContent = ok ? "中央伺服器正常" : label;
   }
 
   function tick() {
@@ -204,14 +228,49 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
     }
   }
 
+  /** Banner and header wording for a failed poll, by what actually went wrong. */
+  function describeFailure(error) {
+    if (error instanceof HttpError) {
+      if (error.status === 401 || error.status === 403) {
+        return {
+          label: "未登入或無權限",
+          text: `伺服器拒絕了請求（HTTP ${error.status}），可能尚未登入或沒有權限。顯示的是最後取得的資料。`,
+        };
+      }
+      return {
+        label: "伺服器回應異常",
+        text: `伺服器回應了錯誤（HTTP ${error.status}），顯示的是最後取得的資料。`,
+      };
+    }
+    if (!received && (error instanceof TypeError || error?.name === "TimeoutError" || error?.name === "AbortError")) {
+      // fetch rejects with TypeError when the network is down; our own timeout aborts it.
+      const why = error?.name === "TypeError" ? "網路連不上" : "等待逾時";
+      return {
+        label: "無法連線到伺服器",
+        text: `無法連線到 DeviceHub 伺服器（${why}），顯示的是最後取得的資料。`,
+      };
+    }
+    return {
+      label: "資料處理失敗",
+      text: `收到的資料無法顯示（${error?.message ?? error}），顯示的是最後取得的資料。`,
+    };
+  }
+
   async function poll() {
+    // A poll that is still running (the timeout guarantees it ends) blocks the
+    // next one, so slow requests cannot pile up.
     if (inFlight) return;
     inFlight = true;
+    received = false;
     refresh.disabled = true;
     try {
-      const response = await fetch(url, { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const response = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: timeoutSignal(FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) throw new HttpError(response.status);
       const body = await response.json();
+      received = true;
       fetchedAt = Date.now();
       if (isList) {
         summary.replaceChildren(...summarize(body.devices));
@@ -222,7 +281,8 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
       updated.textContent = new Date().toLocaleTimeString("zh-TW", { hour12: false });
       setConnection(true);
     } catch (error) {
-      setConnection(false, `無法連線到 DeviceHub 伺服器（${error.message}），顯示的是最後取得的資料。`);
+      const failure = describeFailure(error);
+      setConnection(false, failure.text, failure.label);
     } finally {
       inFlight = false;
       refresh.disabled = false;
@@ -233,4 +293,9 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
   poll();
   setInterval(poll, POLL_MS);
   setInterval(tick, 1000);
+  // Timers are throttled or frozen while the tab is hidden (a phone in a pocket,
+  // a network change): catch up the moment the page is seen again.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") poll();
+  });
 }

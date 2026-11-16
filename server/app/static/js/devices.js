@@ -20,7 +20,10 @@ function row(device) {
   if (device.hostname && device.hostname !== device.name) link.title = device.hostname;
   const name = el("td", {}, link);
 
-  const ram = ramPercent(device);
+  // Numbers from a device that stopped reporting are stale; show "—" like the
+  // overview and detail pages do.
+  const live = device.agent_status === "ok";
+  const ram = live ? ramPercent(device) : null;
   const ramText =
     ram === null
       ? "—"
@@ -41,7 +44,7 @@ function row(device) {
     status,
     el("td", { className: "muted" }, device.network_status ? NETWORK_LABEL[device.network_status] : "未設定"),
     el("td", { className: "muted" }, device.expects_agent ? AGENT_LABEL[device.agent_status] : "不使用"),
-    el("td", { className: "num" }, device.cpu_percent === null ? "—" : `${device.cpu_percent.toFixed(0)}%`),
+    el("td", { className: "num" }, !live || device.cpu_percent === null ? "—" : `${device.cpu_percent.toFixed(0)}%`),
     el("td", { className: "num" }, ramText),
     el("td", {}, ageLabel(device.seconds_since_seen)),
     version,

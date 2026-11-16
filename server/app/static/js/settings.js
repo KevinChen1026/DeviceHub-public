@@ -28,6 +28,8 @@ const nextStepIssue = document.getElementById("next-step-issue");
 let devices = [];
 // null while adding a new device.
 let editingId = null;
+// True while a token is being issued (see issueToken).
+let issuing = false;
 
 // ---------- list ----------
 
@@ -176,9 +178,25 @@ function closeForm() {
   editingId = null;
 }
 
+/**
+ * A port field as a number, null when left empty ("not set"), or undefined when
+ * what was typed is not a port. Full-width digits ("２２") count as digits.
+ */
 function port(name) {
-  const value = field(name).value.trim();
-  return value === "" ? null : Number(value);
+  const value = field(name)
+    .value.trim()
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  if (value === "") return null;
+  if (!/^\d+$/.test(value)) return undefined;
+  const number = Number(value);
+  return number >= 1 && number <= 65535 ? number : undefined;
+}
+
+/** Sentences for port fields that hold something other than a port; empty when fine. */
+function portErrors() {
+  return ["probe_port", "rdp_port"]
+    .filter((name) => port(name) === undefined)
+    .map((name) => `${FIELD_LABEL[name]}需為 1–65535 的數字，或留空代表不設定`);
 }
 
 function payload() {
@@ -238,6 +256,11 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (chosenLocation() === null) {
     showErrors(["請選擇網路位置：家中或外地。"]);
+    return;
+  }
+  const badPorts = portErrors();
+  if (badPorts.length > 0) {
+    showErrors(badPorts);
     return;
   }
   const adding = editingId === null;
@@ -359,7 +382,7 @@ function fillIssuePicker() {
     ...eligible.map((d) => el("option", { value: String(d.id) }, d.name)),
   );
   if (eligible.some((d) => String(d.id) === keep)) issueDevice.value = keep;
-  document.getElementById("issue-token").disabled = eligible.length === 0;
+  document.getElementById("issue-token").disabled = eligible.length === 0 || issuing;
   const server = devices.find((d) => d.is_server);
   const note = document.getElementById("server-token-note");
   note.hidden = !server;
@@ -404,6 +427,13 @@ async function showInstallerLink(boxId) {
 }
 
 async function issueToken(deviceId) {
+  // A second click while the request runs would issue a second token whose
+  // value nobody sees; both entry points stay disabled until it answers.
+  if (issuing) return;
+  issuing = true;
+  const issueButton = document.getElementById("issue-token");
+  issueButton.disabled = true;
+  nextStepIssue.disabled = true;
   try {
     const response = await fetch(`${API}/${deviceId}/tokens`, { method: "POST", headers: WRITE_HEADERS });
     const body = await response.json().catch(() => null);
@@ -414,6 +444,10 @@ async function issueToken(deviceId) {
   } catch (error) {
     notice.hidden = false;
     noticeText.textContent = `發行失敗（${error.message}）。`;
+  } finally {
+    issuing = false;
+    nextStepIssue.disabled = false;
+    fillIssuePicker();
   }
 }
 
