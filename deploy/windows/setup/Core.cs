@@ -81,15 +81,31 @@ namespace DeviceHubSetup
         public bool Ok => ServerOk && Device != null;
     }
 
+    /// <summary>Outcome of POST /api/agent/revoke.</summary>
+    enum RevokeOutcome
+    {
+        // 204: the server revoked the token.
+        Revoked,
+        // 401 from DeviceHub: unknown, already revoked or expired; nothing left to revoke.
+        AlreadyInvalid,
+        // No connection, timeout, or any other answer: the token may still be valid.
+        Failed,
+    }
+
     static class Server
     {
         static readonly HttpClient Http;
+        // For the revoke: a redirect is not followed. .NET Framework would repeat a redirected
+        // POST as a GET without the Authorization header, and the 401 that comes back would look
+        // like "already revoked". A redirect counts as "could not revoke" instead.
+        static readonly HttpClient NoRedirect;
 
         static Server()
         {
             // .NET Framework may still default to TLS 1.0.
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            NoRedirect = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
         }
 
         /// <summary>
@@ -200,6 +216,52 @@ namespace DeviceHubSetup
             catch (Exception ex)
             {
                 return (null, $"無法確認 Token（{Root(ex).Message.TrimEnd('.', '。')}）。", false);
+            }
+        }
+
+        /// <summary>
+        /// Ask the server to revoke this token (POST /api/agent/revoke, server/app/api/agent.py),
+        /// against the URL exactly as the agent uses it. Never throws. Returns the outcome, why it
+        /// failed (ready to show, or null), and whether the server answered at all.
+        /// </summary>
+        public static async Task<(RevokeOutcome, string, bool)> RevokeAsync(string url, string token)
+        {
+            url = Base(url);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != "https" && uri.Scheme != "http") || uri.Host.Length == 0)
+                return (RevokeOutcome.Failed, "設定裡的伺服器網址格式不正確", false);
+            try
+            {
+                var request = new HttpRequestMessage(HttpMethod.Post, url + "/api/agent/revoke");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                using (var response = await NoRedirect.SendAsync(request).ConfigureAwait(false))
+                {
+                    if (response.StatusCode == HttpStatusCode.NoContent)
+                        return (RevokeOutcome.Revoked, null, true);
+                    string code = ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture);
+                    if (response.StatusCode == HttpStatusCode.Unauthorized)
+                    {
+                        // Only DeviceHub's own answer means the token is no longer valid; a 401
+                        // from something in between (a proxy asking for a login) says nothing about it.
+                        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        if (body.Contains("invalid agent token"))
+                            return (RevokeOutcome.AlreadyInvalid, null, true);
+                    }
+                    return (RevokeOutcome.Failed, $"伺服器回應 HTTP {code}", true);
+                }
+            }
+            catch (TaskCanceledException)
+            {
+                return (RevokeOutcome.Failed, "伺服器 10 秒內沒有回應", false);
+            }
+            catch (FormatException)
+            {
+                // The Authorization header refused the saved token (e.g. a space inside it).
+                return (RevokeOutcome.Failed, "設定裡的 Token 格式不正確", false);
+            }
+            catch (Exception ex)
+            {
+                return (RevokeOutcome.Failed, $"連不到伺服器：{Root(ex).Message.TrimEnd('.', '。')}", false);
             }
         }
 

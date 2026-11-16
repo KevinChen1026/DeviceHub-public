@@ -1078,7 +1078,18 @@ namespace DeviceHubSetup
                 Row("設定與記錄", Paths.DataDir, mono: true))));
             var keep = new CheckBox { Content = "保留設定與記錄檔（之後重新安裝不用再貼 Token）", IsChecked = true, Margin = new Thickness(0, 16, 0, 0) };
             PageBody.Children.Add(keep);
-            PageBody.Children.Add(Banner("解除安裝不會撤銷 Token。這台電腦不再使用的話，記得到 Dashboard「設定」撤銷它的 Token。", warn: false));
+            // What happens to the token follows the checkbox.
+            var note = Banner("", warn: false);
+            var noteText = (TextBlock)((Border)note.Child).Child;
+            Action explain = () => noteText.Text = keep.IsChecked == true
+                ? "保留設定時不會撤銷 Token：它在伺服器上仍然有效，之後重新安裝會直接沿用。" +
+                  "這台電腦不再使用的話，請取消勾選，或之後到 Dashboard「設定」撤銷它的 Token。"
+                : "會先向伺服器撤銷這台電腦的 Agent Token，再刪除設定，之後要重新安裝得發行新的 Token。" +
+                  "伺服器連不到時仍會繼續解除安裝，完成後會告訴你要到 Dashboard「設定」手動撤銷。";
+            explain();
+            keep.Checked += (s, e) => explain();
+            keep.Unchecked += (s, e) => explain();
+            PageBody.Children.Add(note);
             Foot("取消", Close);
             Foot("解除安裝", () => _ = UninstallAsync(keep.IsChecked == true), "BtnDanger");
         }
@@ -1088,17 +1099,47 @@ namespace DeviceHubSetup
             Page("正在解除安裝");
             var stop = new CheckLine("停止 Agent");
             var task = new CheckLine("移除開機排程工作");
+            var revoke = new CheckLine("撤銷 Agent Token");
             var files = new CheckLine("移除程式檔案");
             var data = new CheckLine("設定與記錄檔");
             var list = new StackPanel();
-            foreach (var line in new[] { stop, task, files, data }) list.Children.Add(line.Element);
+            foreach (var line in new[] { stop, task, revoke, files, data }) list.Children.Add(line.Element);
             PageBody.Children.Add(Card(list));
             SetBusy(true);
+            // Read before anything is removed, and only from a folder that only SYSTEM or
+            // administrators could have written: a token or URL from anywhere else is never sent.
+            string folderProblem = null;
+            AgentSettings env = null;
+            if (!keepData && !demo)
+                (folderProblem, env) = await Task.Run(() => ReadForRevoke());
+            // Said on the final page: what became of the token (null: nothing to say).
+            UIElement tokenNote = null;
             CheckLine current = stop;
             try
             {
                 stop.Running(); await Work(() => Agent.Stop(), 10); stop.Done();
                 current = task; task.Running(); await Work(() => Agent.RemoveTask(), 11); task.Done();
+                // The agent is stopped and nothing restarts it, so it does not go on sending
+                // heartbeats with a revoked token. Never fails the uninstall.
+                current = revoke;
+                if (keepData) revoke.Skipped("保留設定，Token 仍然有效");
+                else if (demo) revoke.Skipped("略過");
+                else if (folderProblem != null)
+                {
+                    revoke.Skipped("設定資料夾不安全，未撤銷");
+                    tokenNote = Banner(
+                        "沒有撤銷 Token：設定資料夾的權限不安全，為了安全沒有讀取或送出裡面的設定。" +
+                        "這台電腦的 Token 若還有效，請到 Dashboard「設定」撤銷它。", warn: true);
+                }
+                else if (env == null || string.IsNullOrEmpty(env.Url) || string.IsNullOrEmpty(env.Token))
+                {
+                    revoke.Skipped("沒有找到 Token");
+                }
+                else
+                {
+                    revoke.Running();
+                    tokenNote = await RevokeAsync(env, revoke);
+                }
                 current = files; files.Running(); await Work(() => Agent.RemoveFiles(), 12); files.Done();
                 current = data;
                 if (keepData) data.Skipped("依你的選擇保留");
@@ -1107,6 +1148,7 @@ namespace DeviceHubSetup
                 PageBody.Children.Insert(0, Text(keepData ? "之後要重新安裝，執行安裝程式即可，會沿用保留的設定。" : "DeviceHub Agent 已從這台電腦移除。", "#A3AAB2", 13, top: 6));
                 PageBody.Children.Insert(0, Heading("已解除安裝"));
                 PageBody.Children.RemoveAt(2); // the "正在解除安裝" heading
+                if (tokenNote != null) PageBody.Children.Add(tokenNote);
                 Foot("關閉", Close, "BtnPrimary").Focus();
             }
             catch (Exception ex)
@@ -1114,8 +1156,61 @@ namespace DeviceHubSetup
                 SetBusy(false);
                 current.Failed("失敗");
                 PageBody.Children.Add(Text(ex.Message, "#F2A396", 12, top: 10));
+                // A later step failed: what happened to the token still matters.
+                if (tokenNote != null) PageBody.Children.Add(tokenNote);
                 Foot("關閉", Close, "BtnPrimary");
             }
+        }
+
+        /// <summary>
+        /// The saved settings for the revoke, or why the data folder is not trusted (then no
+        /// settings: agent.env is not read). Never throws; anything unexpected counts as untrusted.
+        /// </summary>
+        static (string, AgentSettings) ReadForRevoke()
+        {
+            try
+            {
+                string problem = DataFolder.Problem();
+                return problem != null ? (problem, null) : (null, AgentSettings.Load());
+            }
+            catch (Exception ex)
+            {
+                return (ex.Message, null);
+            }
+        }
+
+        /// <summary>
+        /// Revoke the saved token on the server and mark the line. Returns what to say on the
+        /// final page, or null when there is nothing worth saying (already invalid).
+        /// </summary>
+        async Task<UIElement> RevokeAsync(AgentSettings env, CheckLine line)
+        {
+            var (outcome, problem, answered) = await Server.RevokeAsync(env.Url, env.Token);
+            if (outcome == RevokeOutcome.Revoked)
+            {
+                line.Done("已撤銷");
+                return Banner("這台電腦的 Agent Token 已在伺服器上撤銷，不能再使用。", warn: false);
+            }
+            if (outcome == RevokeOutcome.AlreadyInvalid)
+            {
+                // Revoked on the dashboard earlier, or expired: nothing was left to revoke.
+                line.Done("原本就已失效");
+                return null;
+            }
+            line.Failed("未能撤銷");
+            // The device's name, when the server answers at all (it may e.g. have failed with 500).
+            string name = null;
+            if (answered)
+            {
+                var (device, _, _) = await Server.WhoAmIAsync(env.Url, env.Token);
+                name = device?.Name;
+            }
+            string prefix = env.Token.Length > 10 ? env.Token.Substring(0, 10) : null;
+            string which = (name != null ? $"「{name}」的 Token" : "這台電腦的 Token") +
+                           (prefix != null ? $"（開頭為 {prefix}）" : "");
+            return Banner(
+                $"無法向伺服器撤銷 Token（{problem}）。{which}在伺服器上仍然有效，" +
+                $"請到 Dashboard（{env.Url}）的「設定」頁撤銷它。解除安裝的其他部分不受影響。", warn: true);
         }
     }
 }

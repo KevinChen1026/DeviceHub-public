@@ -47,7 +47,11 @@
 ## 移除
 
 Windows **設定 → 應用程式 → DeviceHub Agent → 解除安裝**。可以選擇保留設定與日誌（之後重新安裝不用再貼 Token）。
-解除安裝不會撤銷 Token：不再使用的話，到 Dashboard「設定」撤銷。
+不保留設定時，解除安裝會在停止 Agent 之後、刪除 `agent.env` 之前，用裡面的網址和 Token 向伺服器撤銷這個 Token（`POST /api/agent/revoke`）。
+伺服器連不到或撤銷失敗時，解除安裝照樣完成，最後一頁會說明沒有撤銷，請到 Dashboard「設定」手動撤銷；
+設定資料夾權限不安全時不會讀取也不會送出裡面的 Token，同樣要手動撤銷。
+勾選保留設定時不會撤銷，Token 仍然有效，重新安裝時沿用；這台電腦不再使用的話，到 Dashboard「設定」撤銷。
+只用 `C:\Program Files\DeviceHub Agent\unins000.exe` 移除時不會經過安裝程式，也不會撤銷 Token。
 
 ## 建置安裝程式（開發用）
 
