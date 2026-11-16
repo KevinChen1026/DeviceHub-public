@@ -21,6 +21,17 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 - 安全性：請求 body 上限 64 KB（`DEVICEHUB_MAX_BODY_BYTES`）；關閉 `/docs`、`/redoc`、`/openapi.json`；加上 CSP 等安全標頭；`DEVICEHUB_HOST` 不是 loopback 一律拒絕啟動；關閉 uvicorn access log。
 - `devicehub-admin add-device`／`set-device` 套用與設定頁相同的驗證；`revoke-token` 至少要 6 個字元的前綴，有歧義時不動作。
 - systemd unit：等待 `time-sync.target`，加上 `MemoryHigh=384M`、`MemoryMax=512M`。更新後要重新複製 unit 檔並 `daemon-reload`。
+- **區網 IP**：不再接受 `0.0.0.0`、`::`、群播位址與 `255.255.255.255`（`devicehub-admin` 套用同一組規則）；WOL 廣播位址的規則不變。
+- **設定 API**：`PUT /api/settings/devices/{id}` 維持整筆取代（省略的欄位會被重設為預設值），現在明確寫在模型說明與 `docs/deployment.md`；Dashboard 與 `devicehub-admin` 本來就送完整欄位。
+- **安裝程式下載**：`build-agent-installer.ps1 -Upload` 先以 `.part` 暫存名稱上傳、傳完再改名，上傳到一半不會被當成最新版；伺服器只認完整的 `DeviceHub-Agent-Setup-<版本>.exe`，版本以數字比較（0.10.0 高於 0.9.0）。
+- **`scripts/bump_version.py`**：先檢查所有檔案，確認都存在且找得到版本號才開始寫入，不會再留下改到一半的目錄；寫入中途失敗時會列出已改的檔案。
+- 文件：`docs/deployment.md` 補上信任邊界（Pi 本機帳號即 Dashboard 使用者）與 `DEVICEHUB_TIMEZONE` 要在第一次使用前設好。
+- 兩個 flush 同時進行時不再可能讓較舊的狀態後寫入；資料庫路徑經符號連結時，伺服器與 `restore` 鎖的是同一個檔案。
+- 備份：NAS 複本寫完後讀回比對 SHA-256；複製進行中的紀錄顯示「複製中」而不是失敗；失敗留下的 `.tmp` 會被清掉。
+- 剛註冊、還沒收到第一次心跳的設備顯示「未知」而不是「部分異常」。
+- 完成的任務紀錄保留 365 天（`DEVICEHUB_TASK_RETENTION_DAYS`）；喚醒會寫進操作紀錄，設備刪除後仍查得到。
+- 網路速率不再計入 loopback 與 Tailscale 等虛擬介面（經通道的流量原本被算兩次）。
+- IPv6 位址的探測目標顯示成 `[fe80::1]:22`。
 
 ### Dashboard
 
@@ -28,6 +39,10 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 - 探測埠、RDP 埠：全形數字自動轉半形，不是 1–65535 的數字會報錯而不是悄悄存成未設定。
 - 輪詢有 10 秒逾時，回到前景立即更新；錯誤橫幅依原因區分連不上、未登入或無權限、伺服器錯誤。
 - 「發行 Token」進行中不能重複點擊。
+- 詳情與清單頁改為就地更新，選取的 IP／MAC 不會每 5 秒被清掉。
+- 圖表：1 小時範圍最新一點不再被裁掉；沒有資料時 Y 軸刻度不再重複。
+- 喚醒按鈕在請求完成前保持停用，錯誤訊息會自動清除；「立即備份」會輪詢到完成，不再卡在「備份中…」。
+- 日期跨年時顯示年份；「N 秒前」以伺服器時間為準；設定頁側欄的伺服器狀態燈改為實際檢查。
 
 ### Windows Agent 與安裝程式
 
@@ -98,6 +113,13 @@ Windows Agent 沒有變更，安裝程式仍是 0.5.0，不需要重新安裝。
 - 新的 `audit_log` 資料表（規劃書 9.10）。紀錄寫在變更的同一個交易裡，設備或 Token 刪除後仍然保留；`devicehub-admin` 的操作也會記錄（操作者為 `cli`）。
 - `DELETE /api/settings/devices/{id}?confirm_name=`、`DELETE /api/settings/tokens/{id}`、`POST /api/settings/tokens/remove-revoked`、`GET /api/settings/audit`。
 - 新設定：`DEVICEHUB_AUDIT_RETENTION_DAYS`（預設 730 天）。
+
+### 補記
+
+`v0.4.1` 標籤實際落在發版提交之後的兩個提交（`4b97d53`），所以標籤的內容比上面多了兩項 Dashboard 變更，當時沒有寫進這份紀錄：
+
+- 設定頁的「操作紀錄」卡片預設收合。
+- 刪除設備的確認視窗多了一句提示，說明想暫停監控時可以改用「停用」開關。
 
 Windows Agent 沒有變更，不需要重新安裝。
 

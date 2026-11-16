@@ -66,6 +66,7 @@ cd ~/devicehub && cp .env.example .env && chmod 600 .env
 - `DEVICEHUB_ALLOWED_USERS`：填入你的 Tailscale 登入帳號（見下方「找出登入帳號」）。
 - `DEVICEHUB_DEV_USER`：**保持空白**。在 Pi 上設定它等於關閉使用者驗證。
 - `DEVICEHUB_HOST`：保持 `127.0.0.1`。
+- `DEVICEHUB_TIMEZONE`：第一次使用前就設好，之後不要再改。每日彙整以這個時區的日期分桶，事後更改會讓新舊日桶重疊最多 24 小時（那段時間的每日數字會重複計算）。
 
 ### 找出登入帳號
 
@@ -393,4 +394,5 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 
 ## 已知限制
 
-- 能登入 Pi 的本機使用者可以直接連 `127.0.0.1:8000` 並自行加上身分 header。Pi 只有單一使用者時不成問題。
+- **信任邊界**：Pi 上任何本機程序都能連 `127.0.0.1:8000`，並自行帶上 `Tailscale-User-Login` header 冒用身分；伺服器無法分辨那是 `tailscale serve` 加的還是別人加的。因此 Pi 上的本機帳號與程序都被視為 Dashboard 的使用者，等同 `DEVICEHUB_ALLOWED_USERS` 裡的人。Pi 只有單一使用者時不成問題；不要在 Pi 上放不信任的帳號或服務。
+- **設定 API 的 `PUT` 是整筆取代**：`PUT /api/settings/devices/{id}` 省略的欄位會被重設為預設值（位址清空、旗標回到預設），不是保留原值。Dashboard 與 `devicehub-admin` 每次都送完整欄位；自己呼叫 API 時也請送完整欄位，只改一項時先 `GET` 再改。

@@ -180,7 +180,7 @@ uv run ruff format .
    .\deploy\windows\build-agent-installer.ps1 -Upload kevin@kevin-pi
    ```
 
-   `-Upload` 的值直接交給 `ssh` 與 `scp`，所以要寫成 `<使用者>@<Pi 的 Tailscale 名稱>`；只寫主機名稱時會用 Windows 帳號名登入而失敗。安裝程式會複製到 Pi 的 `~/devicehub/server/data/downloads/`（即 `DEVICEHUB_DOWNLOADS_DIR`）。
+   `-Upload` 的值直接交給 `ssh` 與 `scp`，所以要寫成 `<使用者>@<Pi 的 Tailscale 名稱>`；只寫主機名稱時會用 Windows 帳號名登入而失敗。安裝程式會複製到 Pi 的 `~/devicehub/server/data/downloads/`（即 `DEVICEHUB_DOWNLOADS_DIR`）：先以 `.part` 結尾的暫存名稱上傳，傳完再改成正式名稱，伺服器只認完整的 `DeviceHub-Agent-Setup-<版本>.exe`，所以上傳到一半不會被當成最新版。
 
 ## 安全設計
 
