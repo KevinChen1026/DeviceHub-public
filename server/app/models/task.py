@@ -29,6 +29,8 @@ class Task(Base):
     __table_args__ = (
         Index("ix_tasks_device_requested", "device_id", "requested_at"),
         Index("ix_tasks_requested", "requested_at"),
+        # Ids are never reused (migration 0011).
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

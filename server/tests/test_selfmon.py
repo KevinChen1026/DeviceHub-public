@@ -342,7 +342,21 @@ def test_no_agent_token_for_the_server_device(client):
 
 def test_the_cli_issues_no_token_for_the_server_device(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("DEVICEHUB_DB_PATH", str(tmp_path / "cli.db"))
-    assert cli.main(["add-device", "PI", "--type", "raspberry_pi", "--location", "home"]) == 0
+    assert (
+        cli.main(
+            [
+                "add-device",
+                "PI",
+                "--type",
+                "raspberry_pi",
+                "--location",
+                "home",
+                "--lan-ip",
+                "192.168.0.2",
+            ]
+        )
+        == 0
+    )
     engine = sa.create_engine(f"sqlite:///{(tmp_path / 'cli.db').as_posix()}")
     with engine.begin() as conn:
         conn.execute(sa.update(Device).values(is_server=True))
@@ -350,4 +364,5 @@ def test_the_cli_issues_no_token_for_the_server_device(tmp_path, monkeypatch, ca
     capsys.readouterr()
 
     assert cli.main(["issue-token", "PI"]) == 1
-    assert "needs no agent token" in capsys.readouterr().err
+    # The same reason the 設定 page gives (api/settings.py `_token_refusal`).
+    assert "DeviceHub 伺服器" in capsys.readouterr().err

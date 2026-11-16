@@ -26,6 +26,7 @@ REASON_PROBE_FAILED = "probe_failed"  # heartbeat arrives, probe port does not a
 REASON_UNREACHABLE = "unreachable"  # probe fails and (if expected) no heartbeat
 REASON_NO_HEARTBEAT = "no_heartbeat"  # no probe configured and the heartbeat stopped
 REASON_NO_DATA = "no_data"
+REASON_DISABLED = "disabled"  # not monitored (devices.enabled is off); status is unknown
 
 # Device types that never run an agent; everything else is expected to report.
 AGENTLESS_TYPES = frozenset({"nas"})

@@ -1,4 +1,5 @@
 import time
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -250,9 +251,10 @@ def test_tasks_are_listed_newest_first_and_filtered_by_device(wake_client):
         probe_port=22,
         wol_enabled=True,
     )
-    ids = [_wake(wake_client, device).json()["id"] for device in (first, second, first)]
-    for task_id in ids:
-        _finished(wake_client, task_id)
+    ids = []
+    for device in (first, second, first):
+        # Each finished before the next, or the third would join the first.
+        ids.append(_finished(wake_client, _wake(wake_client, device).json()["id"])["id"])
 
     everything = wake_client.get("/api/tasks").json()["tasks"]
     assert [task["id"] for task in everything] == ids[::-1]
@@ -315,3 +317,169 @@ def test_magic_packet_is_six_ff_then_the_mac_sixteen_times(monkeypatch):
     assert sent == [(b"\xff" * 6 + mac * 16, ("192.168.0.255", 9))]
     with pytest.raises(ValueError, match="not a MAC address"):
         send_magic_packet("aa:bb", "192.168.0.255")
+
+
+# ---------- results that cannot be recorded (P2-1) ----------
+
+
+def _flaky_writes(service, failures: int | None):
+    """Make recording a result fail `failures` times (None: always)."""
+    from sqlalchemy.exc import OperationalError
+
+    real = service._write_outcome
+    calls = []
+
+    def write(task_id, outcome):
+        calls.append(task_id)
+        if failures is None or len(calls) <= failures:
+            raise OperationalError("UPDATE tasks", {}, Exception("database is locked"))
+        real(task_id, outcome)
+
+    service._write_outcome = write
+    service.finish_retry_delays = (0, 0, 0)
+    return calls
+
+
+def _runners_done(service) -> None:
+    for _ in range(300):
+        if not service._running_ids:
+            return
+        time.sleep(0.01)
+    raise AssertionError("runner never finished")
+
+
+def _add_task(client, device_id, deadline_in_s: float) -> int:
+    now = utcnow()
+    with client.app.state.session_factory.begin() as session:
+        task = Task(
+            device_id=device_id,
+            action=ACTION_WOL,
+            source=SOURCE_WEB,
+            requested_by=DEV_USER,
+            status=TASK_RUNNING,
+            requested_at=now,
+            started_at=now,
+            deadline_at=now + timedelta(seconds=deadline_in_s),
+        )
+        session.add(task)
+        session.flush()
+        return task.id
+
+
+def _task_row(client, task_id) -> Task:
+    with client.app.state.session_factory() as session:
+        return session.get(Task, task_id)
+
+
+def test_result_is_recorded_once_the_database_answers_again(wake_client):
+    device_id = _desktop(wake_client)
+    wake_client.network.up = True
+    calls = _flaky_writes(wake_client.app.state.wake, failures=2)
+
+    task = _finished(wake_client, _wake(wake_client, device_id).json()["id"])
+
+    assert (task["status"], task["success_reason"]) == ("succeeded", "already_online")
+    assert len(calls) == 3
+
+
+def test_wake_whose_result_was_lost_does_not_block_the_device(wake_client):
+    device_id = _desktop(wake_client)
+    wake_client.network.up = True
+    service = wake_client.app.state.wake
+    calls = _flaky_writes(service, failures=None)
+
+    first = _wake(wake_client, device_id).json()["id"]
+    _runners_done(service)
+    # Bounded: the first attempt and one per retry delay, then it gives up.
+    assert len(calls) == 4
+    assert _task_row(wake_client, first).status == TASK_RUNNING
+
+    del service._write_outcome  # the database works again
+    with wake_client.app.state.session_factory.begin() as session:
+        session.get(Task, first).deadline_at = utcnow() - timedelta(seconds=1)
+    second = _wake(wake_client, device_id)
+
+    assert second.status_code == 202
+    assert second.json()["id"] != first
+    closed = _task_row(wake_client, first)
+    assert (closed.status, closed.error_code) == ("failed", "interrupted")
+    assert closed.completed_at is not None
+
+
+def test_task_past_its_deadline_is_kept_while_its_runner_works(wake_client):
+    device_id = _desktop(wake_client)
+    task_id = _add_task(wake_client, device_id, deadline_in_s=-60)
+    wake_client.app.state.wake._running_ids.add(task_id)
+
+    response = _wake(wake_client, device_id)
+
+    assert (response.status_code, response.json()["id"]) == (200, task_id)
+
+
+def test_device_with_an_abandoned_wake_can_be_deleted(wake_client):
+    device_id = _desktop(wake_client)
+    _add_task(wake_client, device_id, deadline_in_s=-60)
+
+    response = wake_client.delete(
+        f"/api/settings/devices/{device_id}", params={"confirm_name": "DESKTOP"}, headers=WRITE
+    )
+
+    assert response.status_code == 204
+
+
+def test_device_with_a_wake_before_its_deadline_cannot_be_deleted(wake_client):
+    device_id = _desktop(wake_client)
+    _add_task(wake_client, device_id, deadline_in_s=60)
+
+    response = wake_client.delete(
+        f"/api/settings/devices/{device_id}", params={"confirm_name": "DESKTOP"}, headers=WRITE
+    )
+
+    assert response.status_code == 409
+
+
+# ---------- devices without a probe port (P2-6) ----------
+
+
+def test_wake_without_probe_port_sends_packets_although_the_agent_reported_recently(
+    wake_client,
+):
+    # The agent's last heartbeat is seconds old, but the machine may have shut
+    # down right after it: only a probe could tell, and there is none.
+    device_id = _desktop(wake_client, probe_port=None)
+    token = Admin(wake_client).issue_token(device_id)
+    wake_client.post("/api/agent/heartbeat", json=heartbeat_body(), headers=bearer(token))
+
+    task = _finished(wake_client, _wake(wake_client, device_id).json()["id"])
+
+    assert len(wake_client.network.packets) == 3
+    assert task["success_reason"] != "already_online"
+
+
+# ---------- the endpoint keeps database work off the event loop ----------
+
+
+def test_wake_endpoint_reads_the_device_name_off_the_event_loop(wake_client, monkeypatch):
+    import asyncio
+
+    import app.api.tasks as tasks_api
+
+    real = tasks_api._device_name
+    on_loop = []
+
+    def device_name(request, device_id):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return real(request, device_id)
+
+    monkeypatch.setattr(tasks_api, "_device_name", device_name)
+    wake_client.network.up = True
+    device_id = _desktop(wake_client)
+
+    response = _wake(wake_client, device_id)
+
+    assert response.json()["device_name"] == "DESKTOP"
+    assert on_loop == [False]

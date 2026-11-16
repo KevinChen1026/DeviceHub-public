@@ -10,15 +10,29 @@ device, and `flush()` writes one `metrics` row per window (plan 4.2, 9.5).
 The store also owns the overall status (plan 5.3). It is re-evaluated when a
 heartbeat arrives and on every monitor tick; each change is queued as a
 transition, which the caller flushes right away.
+
+A deleted device is remembered (`forget`), so that a monitor tick or heartbeat
+already under way when it was deleted cannot bring its entry back.
+
+A `last_seen_at` loaded after a restart is as old as the downtime, and says
+nothing about whether the agent is still running. For one `agent_timeout_s`
+after loading (on the monotonic clock, so a clock set at boot does not end it
+early) such a device keeps its loaded status until a heartbeat arrives: an
+agent that simply resumes leaves no offline/online pair in the history. The
+same holds for a device switched back on after being disabled, which starts
+from unknown. `shown()` reports a device held like this as unknown.
 """
 
 import logging
+import sqlite3
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from statistics import fmean
 
+from sqlalchemy import exc as sa_exc
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,6 +41,12 @@ from app.models import ApiToken, Device, DeviceStatus, Metric, StatusHistory
 from devicehub_shared import DiskUsage, Heartbeat, Metrics
 
 log = logging.getLogger(__name__)
+
+# What may pile up in memory while flushes keep failing. Beyond this the oldest
+# goes first. A window normally holds a minute of heartbeats (4 at 15 s); 240
+# is an hour. Transitions are only a handful per device per day.
+MAX_WINDOW_SAMPLES = 240
+MAX_PENDING_TRANSITIONS = 1000
 
 
 @dataclass
@@ -56,6 +76,14 @@ class LiveDevice:
     last_success_at: datetime | None = None
     last_failure_at: datetime | None = None
 
+    # Not monitored (devices.enabled is off): status unknown, reason disabled.
+    disabled: bool = False
+    # Monitoring (re)started without a heartbeat since: a stale last_seen_at is
+    # not held against the agent until the grace period from `grace_from` (on
+    # the store's monotonic clock) has run out. Cleared by a heartbeat.
+    awaiting_heartbeat: bool = False
+    grace_from: float | None = None
+
     dirty: bool = False
 
 
@@ -72,6 +100,14 @@ class MetricWindow:
         self.samples[:0] = older.samples
         if self.disks is None:
             self.disks = older.disks
+
+    def trim(self) -> int:
+        """Drop the oldest samples beyond the cap. Returns how many were dropped."""
+        excess = len(self.samples) - MAX_WINDOW_SAMPLES
+        if excess <= 0:
+            return 0
+        del self.samples[:excess]
+        return excess
 
     def to_row(self, device_id: int) -> Metric:
         samples = self.samples
@@ -116,12 +152,20 @@ class Transition:
 
 
 class StateStore:
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        # Measures grace periods only; replaceable in tests.
+        self._clock = clock
         self._lock = threading.Lock()
         self._devices: dict[int, LiveDevice] = {}
         self._token_last_used: dict[int, datetime] = {}
         self._transitions: list[Transition] = []
         self._windows: dict[int, MetricWindow] = {}
+        # Devices deleted while the server runs. Ignored from then on, unless
+        # the database hands the id to a new device (checked in flush).
+        self._forgotten: set[int] = set()
+        # Dropped by the caps since the last flush, logged there in one line.
+        self._dropped_samples = 0
+        self._dropped_transitions = 0
 
     def load(self, session_factory: sessionmaker[Session]) -> None:
         """Restore the last persisted state after a restart."""
@@ -134,8 +178,11 @@ class StateStore:
                     )
                 ).all()
             )
+        loaded_at = self._clock()
         with self._lock:
             for row in rows:
+                agent = row.agent_status or st.AGENT_UNKNOWN
+                disabled = row.failure_reason == st.REASON_DISABLED
                 self._devices[row.device_id] = LiveDevice(
                     last_seen_at=row.last_seen_at,
                     agent_version=row.agent_version,
@@ -143,12 +190,16 @@ class StateStore:
                     network_status=row.network_status,
                     consecutive_failures=row.consecutive_failures,
                     last_probe_at=row.last_health_check_at,
-                    agent_status=row.agent_status or st.AGENT_UNKNOWN,
+                    agent_status=agent,
                     overall_status=row.overall_status,
                     status_reason=row.failure_reason or st.REASON_NO_DATA,
                     status_changed_at=_as_utc(changed.get(row.device_id)),
                     last_success_at=row.last_success_at,
                     last_failure_at=row.last_failure_at,
+                    disabled=disabled,
+                    # Only an agent last known to report can be wrongly timed out.
+                    awaiting_heartbeat=agent == st.AGENT_OK and not disabled,
+                    grace_from=loaded_at,
                 )
 
     def record_heartbeat(
@@ -157,6 +208,9 @@ class StateStore:
         """Store a heartbeat. Returns True when it changed the overall status."""
         # received_at is the server clock: agent clocks are not trusted (plan 9.0).
         with self._lock:
+            # A heartbeat authenticated just before its device was deleted.
+            if device_id in self._forgotten or self._is_disabled(device_id):
+                return False
             self._token_last_used[token_id] = received_at
             return self._record(device_id, heartbeat, received_at)
 
@@ -167,6 +221,8 @@ class StateStore:
         Returns True when it changed the overall status.
         """
         with self._lock:
+            if device_id in self._forgotten or self._is_disabled(device_id):
+                return False
             live = self._devices.setdefault(device_id, LiveDevice())
             # Collecting in-process is this device's agent, whatever its type,
             # and it is never probed: the monitor may not have said so yet.
@@ -178,7 +234,7 @@ class StateStore:
             return self._record(device_id, report, collected_at)
 
     def _record(self, device_id: int, heartbeat: Heartbeat, received_at: datetime) -> bool:
-        """Caller holds the lock."""
+        """Caller holds the lock and has checked the device was not forgotten."""
         live = self._devices.setdefault(device_id, LiveDevice())
         live.last_seen_at = received_at
         live.agent_version = heartbeat.agent_version
@@ -191,13 +247,25 @@ class StateStore:
             window = self._windows.setdefault(device_id, MetricWindow(received_at))
             window.last_at = received_at
             window.samples.append(heartbeat.metrics)
+            self._dropped_samples += window.trim()
             if heartbeat.metrics.disks is not None:
                 window.disks = heartbeat.metrics.disks
                 live.disks = heartbeat.metrics.disks
                 live.disks_at = received_at
         live.agent_status = st.AGENT_OK
+        live.awaiting_heartbeat = False
         live.dirty = True
         return self._evaluate(device_id, live, received_at)
+
+    def _is_disabled(self, device_id: int) -> bool:
+        """Caller holds the lock.
+
+        A report authenticated just before its device was disabled must not
+        bring the status back. One for a device switched on again outside the
+        dashboard (CLI) is dropped until the next monitor tick notices.
+        """
+        live = self._devices.get(device_id)
+        return live is not None and live.disabled
 
     def apply_checks(
         self,
@@ -210,7 +278,13 @@ class StateStore:
         changes = 0
         with self._lock:
             for device in devices:
+                # The device list was read before probing, which can take
+                # seconds: the device may have been deleted since.
+                if device.device_id in self._forgotten:
+                    continue
                 live = self._devices.setdefault(device.device_id, LiveDevice())
+                if live.disabled:
+                    self._resume(live)
                 live.expects_agent = device.expects_agent
                 live.probe_enabled = device.reachable is not None
                 if device.reachable is None:
@@ -229,11 +303,109 @@ class StateStore:
                             live.network_status = st.NET_FAIL
                     live.dirty = True
                 agent = st.agent_state(live.last_seen_at, now, agent_timeout_s)
+                if agent != st.AGENT_OK and self._in_grace(live, agent_timeout_s):
+                    # Keep the status as it is until a heartbeat or the end of
+                    # the grace period settles it; the probe result is kept.
+                    continue
                 if agent != live.agent_status:
                     live.agent_status = agent
                     live.dirty = True
                 changes += self._evaluate(device.device_id, live, now)
         return changes
+
+    def _in_grace(self, live: LiveDevice, agent_timeout_s: float) -> bool:
+        """Whether a missing heartbeat is not yet held against the agent.
+
+        Caller holds the lock. Ends the grace period once it has run out.
+        """
+        if not live.awaiting_heartbeat:
+            return False
+        if (
+            live.expects_agent
+            and live.grace_from is not None
+            and self._clock() - live.grace_from < agent_timeout_s
+        ):
+            return True
+        live.awaiting_heartbeat = False
+        return False
+
+    def mark_disabled(self, device_ids: Iterable[int], now: datetime) -> int:
+        """Stop tracking devices that are no longer monitored.
+
+        Each one moves to unknown (reason disabled) with one transition, and
+        what was last measured is dropped. Returns the number of status changes.
+        """
+        changes = 0
+        with self._lock:
+            for device_id in device_ids:
+                if device_id in self._forgotten:
+                    continue
+                live = self._devices.setdefault(device_id, LiveDevice())
+                if live.disabled:
+                    continue
+                live.disabled = True
+                live.awaiting_heartbeat = False
+                live.grace_from = None
+                live.network_status = None
+                live.consecutive_failures = 0
+                live.agent_status = st.AGENT_UNKNOWN
+                live.metrics = None
+                live.status_reason = st.REASON_DISABLED
+                live.dirty = True
+                if live.overall_status != st.UNKNOWN:
+                    self._transitions.append(
+                        Transition(
+                            device_id, live.overall_status, st.UNKNOWN, st.REASON_DISABLED, now
+                        )
+                    )
+                    self._trim_transitions()
+                    live.overall_status = st.UNKNOWN
+                    live.status_changed_at = now
+                    changes += 1
+        return changes
+
+    def mark_enabled(self, device_id: int) -> None:
+        """A disabled device is monitored again: it starts from unknown, with the
+        same grace period for its agent as after a restart. A monitor tick does
+        this too; calling it at once lets the next heartbeat through."""
+        with self._lock:
+            live = self._devices.get(device_id)
+            if live is not None and live.disabled and device_id not in self._forgotten:
+                self._resume(live)
+
+    def _resume(self, live: LiveDevice) -> None:
+        """Caller holds the lock."""
+        live.disabled = False
+        live.status_reason = st.REASON_NO_DATA
+        live.awaiting_heartbeat = True
+        live.grace_from = self._clock()
+        live.dirty = True
+
+    def shown(self, device_id: int, now: datetime, agent_timeout_s: float) -> LiveDevice | None:
+        """A copy of the device as the dashboard should show it.
+
+        While the agent is in its grace period with a stale last heartbeat, the
+        held status is not a verdict: the device is shown as unknown (no data
+        yet) until a heartbeat arrives or the grace period ends.
+        """
+        with self._lock:
+            live = self._devices.get(device_id)
+            if live is None:
+                return None
+            copy = replace(live)
+            held = (
+                live.awaiting_heartbeat
+                and live.expects_agent
+                and live.grace_from is not None
+                and self._clock() - live.grace_from < agent_timeout_s
+                and st.agent_state(live.last_seen_at, now, agent_timeout_s) != st.AGENT_OK
+            )
+        if held:
+            copy.agent_status = st.AGENT_UNKNOWN
+            copy.overall_status, copy.status_reason = st.evaluate(
+                None, st.AGENT_UNKNOWN, expects_agent=True
+            )
+        return copy
 
     def _evaluate(self, device_id: int, live: LiveDevice, now: datetime) -> bool:
         """Recompute the overall status. Caller holds the lock."""
@@ -248,19 +420,36 @@ class StateStore:
         if overall == live.overall_status:
             return False
         self._transitions.append(Transition(device_id, live.overall_status, overall, reason, now))
+        self._trim_transitions()
         live.overall_status = overall
         live.status_changed_at = now
         live.dirty = True
         return True
 
+    def _trim_transitions(self) -> None:
+        """Caller holds the lock."""
+        excess = len(self._transitions) - MAX_PENDING_TRANSITIONS
+        if excess > 0:
+            del self._transitions[:excess]
+            self._dropped_transitions += excess
+
     def forget(self, device_id: int, token_ids: Iterable[int] = ()) -> None:
-        """Drop everything held in memory for a device that was deleted."""
+        """Drop everything held in memory for a device that was deleted.
+
+        Call it after the deletion is committed. Heartbeats and monitor results
+        that arrive for the device afterwards are ignored.
+        """
         with self._lock:
-            self._devices.pop(device_id, None)
-            self._windows.pop(device_id, None)
-            self._transitions = [t for t in self._transitions if t.device_id != device_id]
+            self._forget(device_id)
             for token_id in token_ids:
                 self._token_last_used.pop(token_id, None)
+
+    def _forget(self, device_id: int) -> None:
+        """Caller holds the lock."""
+        self._forgotten.add(device_id)
+        self._devices.pop(device_id, None)
+        self._windows.pop(device_id, None)
+        self._transitions = [t for t in self._transitions if t.device_id != device_id]
 
     def forget_token(self, token_id: int) -> None:
         with self._lock:
@@ -277,87 +466,219 @@ class StateStore:
             return replace(live) if live else None
 
     def flush(self, session_factory: sessionmaker[Session]) -> int:
-        """Persist every dirty device in one transaction. Returns the count written."""
+        """Persist everything pending, normally in one transaction.
+
+        Returns the number of device statuses written. When the database cannot
+        be used right now (locked, disk full, I/O error) everything is kept for
+        the next attempt and the error is raised. Any other failure means some
+        device's rows cannot be written: the batch is retried one device per
+        transaction, and what still fails is dropped, so that one device cannot
+        keep every other device's data out of the database.
+        """
         with self._lock:
-            pending = {i: replace(d) for i, d in self._devices.items() if d.dirty}
-            tokens = dict(self._token_last_used)
-            transitions = list(self._transitions)
-            windows = self._windows
+            batch = _Batch(
+                devices={i: replace(d) for i, d in self._devices.items() if d.dirty},
+                transitions=list(self._transitions),
+                windows=self._windows,
+                tokens=dict(self._token_last_used),
+                forgotten=frozenset(self._forgotten),
+            )
             self._windows = {}
             for device in self._devices.values():
                 device.dirty = False
             self._token_last_used.clear()
             self._transitions.clear()
-
-        if not pending and not tokens and not transitions and not windows:
+            dropped = (self._dropped_samples, self._dropped_transitions)
+            self._dropped_samples = self._dropped_transitions = 0
+        if any(dropped):
+            log.warning(
+                "flushes kept failing: dropped the oldest %d metric sample(s) and "
+                "%d status change(s) held in memory",
+                *dropped,
+            )
+        if batch.empty():
             return 0
 
         try:
-            with session_factory.begin() as session:
-                known = {
-                    i: session.get(Device, i)
-                    for i in {*pending, *windows, *(t.device_id for t in transitions)}
-                }
-                for device_id, live in pending.items():
-                    device = known[device_id]
-                    if device is None:  # deleted since the heartbeat arrived
-                        continue
-                    for field in ("hostname", "os_name", "os_version"):
-                        value = getattr(live, field)
-                        if value is not None and getattr(device, field) != value:
-                            setattr(device, field, value)
-                    status = session.get(DeviceStatus, device_id)
-                    if status is None:
-                        status = DeviceStatus(device_id=device_id)
-                        session.add(status)
-                    status.overall_status = live.overall_status
-                    status.network_status = live.network_status
-                    status.agent_status = live.agent_status
-                    status.last_seen_at = live.last_seen_at
-                    status.last_success_at = live.last_success_at
-                    status.last_failure_at = live.last_failure_at
-                    status.failure_reason = live.status_reason
-                    status.consecutive_failures = live.consecutive_failures
-                    status.last_health_check_at = live.last_probe_at
-                    status.agent_version = live.agent_version
-                    status.protocol_version = live.protocol_version
-                for transition in transitions:
-                    if known[transition.device_id] is None:
-                        continue
-                    session.add(
-                        StatusHistory(
-                            device_id=transition.device_id,
-                            from_status=transition.from_status,
-                            to_status=transition.to_status,
-                            reason=transition.reason,
-                            changed_at=transition.changed_at,
-                        )
-                    )
-                for device_id, window in windows.items():
-                    if known[device_id] is not None:
-                        session.add(window.to_row(device_id))
-                for token_id, used_at in tokens.items():
-                    token = session.get(ApiToken, token_id)
-                    if token is not None:
-                        token.last_used_at = used_at
-        except Exception:
-            # Keep the data for the next attempt instead of dropping it.
-            with self._lock:
-                for device_id in pending:
-                    if device_id in self._devices:
-                        self._devices[device_id].dirty = True
-                for token_id, used_at in tokens.items():
-                    self._token_last_used.setdefault(token_id, used_at)
-                self._transitions[:0] = transitions
-                for device_id, window in windows.items():
-                    newer = self._windows.get(device_id)
-                    if newer is None:
-                        self._windows[device_id] = window
-                    else:
-                        newer.merge_older(window)
-            log.exception("failed to flush device state to the database")
-            raise
-        return len(pending)
+            results = [_write(session_factory, batch)]
+        except Exception as error:
+            if _is_transient(error):
+                self._put_back(batch)
+                log.exception("failed to flush device state; kept for the next attempt")
+                raise
+            log.warning("flushing device state failed (%r); retrying device by device", error)
+            results = []
+            parts = batch.split()
+            for n, part in enumerate(parts):
+                try:
+                    results.append(_write(session_factory, part))
+                except Exception as part_error:
+                    if _is_transient(part_error):
+                        for rest in parts[n:]:
+                            self._put_back(rest)
+                        self._settle(results)
+                        log.exception("failed to flush device state; kept for the next attempt")
+                        raise
+                    # Retrying would fail the same way on every flush.
+                    log.error("dropped %s: it cannot be written", part.describe(), exc_info=True)
+        self._settle(results)
+        return sum(result.written for result in results)
+
+    def _put_back(self, batch: "_Batch") -> None:
+        """Keep what a failed flush took, in front of anything newer."""
+        with self._lock:
+            for device_id in batch.devices:
+                live = self._devices.get(device_id)
+                if live is not None:
+                    live.dirty = True
+            for token_id, used_at in batch.tokens.items():
+                self._token_last_used.setdefault(token_id, used_at)
+            self._transitions[:0] = [
+                t for t in batch.transitions if t.device_id not in self._forgotten
+            ]
+            self._trim_transitions()
+            for device_id, window in batch.windows.items():
+                if device_id in self._forgotten:
+                    continue
+                newer = self._windows.setdefault(device_id, window)
+                if newer is not window:
+                    newer.merge_older(window)
+                self._dropped_samples += newer.trim()
+
+    def _settle(self, results: list["_Written"]) -> None:
+        """Apply what the database said about devices that were or were not found."""
+        with self._lock:
+            for result in results:
+                for device_id in result.gone:
+                    # Deleted without forget() having run yet, or brought back
+                    # into memory before it did.
+                    self._forget(device_id)
+                # The database gave a forgotten id to a new device.
+                self._forgotten -= result.reused
+
+
+@dataclass
+class _Batch:
+    """What one flush takes from the store."""
+
+    devices: dict[int, LiveDevice] = field(default_factory=dict)
+    transitions: list[Transition] = field(default_factory=list)
+    windows: dict[int, MetricWindow] = field(default_factory=dict)
+    tokens: dict[int, datetime] = field(default_factory=dict)
+    forgotten: frozenset[int] = frozenset()
+
+    def device_ids(self) -> set[int]:
+        return {*self.devices, *self.windows, *(t.device_id for t in self.transitions)}
+
+    def empty(self) -> bool:
+        return not (self.device_ids() or self.tokens or self.forgotten)
+
+    def split(self) -> list["_Batch"]:
+        """One batch per device, then one for the rest."""
+        parts = [
+            _Batch(
+                devices={i: self.devices[i]} if i in self.devices else {},
+                transitions=[t for t in self.transitions if t.device_id == i],
+                windows={i: self.windows[i]} if i in self.windows else {},
+            )
+            for i in sorted(self.device_ids())
+        ]
+        if self.tokens or self.forgotten:
+            parts.append(_Batch(tokens=self.tokens, forgotten=self.forgotten))
+        return parts
+
+    def describe(self) -> str:
+        ids = sorted(self.device_ids())
+        if ids:
+            return "pending state of device " + ", ".join(map(str, ids))
+        return "pending token last-used times"
+
+
+@dataclass
+class _Written:
+    written: int = 0
+    # Devices that no longer exist.
+    gone: set[int] = field(default_factory=set)
+    # Forgotten ids that belong to a device again.
+    reused: set[int] = field(default_factory=set)
+
+
+def _write(session_factory: sessionmaker[Session], batch: _Batch) -> _Written:
+    """Write one batch in one transaction. No store lock is held here."""
+    result = _Written()
+    with session_factory.begin() as session:
+        if batch.forgotten:
+            result.reused = set(
+                session.scalars(select(Device.id).where(Device.id.in_(batch.forgotten)))
+            )
+        known = {i: session.get(Device, i) for i in batch.device_ids()}
+        result.gone = {i for i, device in known.items() if device is None}
+        for device_id, live in batch.devices.items():
+            device = known[device_id]
+            if device is None:  # deleted since the heartbeat arrived
+                continue
+            for name in ("hostname", "os_name", "os_version"):
+                value = getattr(live, name)
+                if value is not None and getattr(device, name) != value:
+                    setattr(device, name, value)
+            status = session.get(DeviceStatus, device_id)
+            if status is None:
+                status = DeviceStatus(device_id=device_id)
+                session.add(status)
+            status.overall_status = live.overall_status
+            status.network_status = live.network_status
+            status.agent_status = live.agent_status
+            status.last_seen_at = live.last_seen_at
+            status.last_success_at = live.last_success_at
+            status.last_failure_at = live.last_failure_at
+            status.failure_reason = live.status_reason
+            status.consecutive_failures = live.consecutive_failures
+            status.last_health_check_at = live.last_probe_at
+            status.agent_version = live.agent_version
+            status.protocol_version = live.protocol_version
+            result.written += 1
+        for transition in batch.transitions:
+            if known[transition.device_id] is None:
+                continue
+            session.add(
+                StatusHistory(
+                    device_id=transition.device_id,
+                    from_status=transition.from_status,
+                    to_status=transition.to_status,
+                    reason=transition.reason,
+                    changed_at=transition.changed_at,
+                )
+            )
+        for device_id, window in batch.windows.items():
+            if known[device_id] is not None and window.samples:
+                session.add(window.to_row(device_id))
+        for token_id, used_at in batch.tokens.items():
+            token = session.get(ApiToken, token_id)
+            if token is not None:
+                token.last_used_at = used_at
+    return result
+
+
+def _is_transient(error: Exception) -> bool:
+    """Whether a failed write says the database is unavailable, not the data bad.
+
+    SQLite reports a locked or busy database, a full disk and I/O errors as
+    OperationalError. Constraint violations (a device deleted meanwhile), values
+    SQLite cannot store (OverflowError) and anything else are about the rows.
+    """
+    if isinstance(error, sa_exc.DBAPIError) and error.connection_invalidated:
+        return True
+    return isinstance(
+        error,
+        (
+            sa_exc.OperationalError,
+            sa_exc.TimeoutError,  # no pooled connection free
+            sa_exc.DisconnectionError,
+            sqlite3.OperationalError,
+            OSError,
+            MemoryError,
+        ),
+    )
 
 
 def _as_utc(value: datetime | str | None) -> datetime | None:

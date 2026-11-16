@@ -1,8 +1,10 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.core.history import Sample, bucketize
 from app.core.timeutil import utcnow
@@ -89,9 +91,13 @@ def test_samples_survive_a_failed_flush(client, agent):
 
     class Broken:
         def begin(self):
-            raise RuntimeError("disk full")
+            # What SQLite reports for a full disk: the database is unavailable,
+            # the data is fine, so it is kept for the next attempt.
+            raise OperationalError(
+                "INSERT", {}, sqlite3.OperationalError("database or disk is full")
+            )
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(OperationalError):
         state.store.flush(Broken())
     agent(cpu=70)
     _flush(client)

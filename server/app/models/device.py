@@ -25,6 +25,8 @@ class Device(Base):
             unique=True,
             sqlite_where=text("is_server = 1"),
         ),
+        # An id is never handed out again after its device is deleted.
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

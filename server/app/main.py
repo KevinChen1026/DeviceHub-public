@@ -12,6 +12,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -21,12 +22,20 @@ from app.api import settings as settings_api
 from app.config import Settings
 from app.core import dblock
 from app.core.backup import BackupService, backup_loop
+from app.core.http import BodySizeLimit, SecurityHeaders, validation_error
 from app.core.monitor import monitor_loop
 from app.core.rollup import maintenance_loop
 from app.core.selfmon import SelfMonitor, self_monitor_loop
 from app.core.state import StateStore
 from app.core.wake import WakeService
-from app.database import make_engine, make_session_factory, run_migrations
+from app.database import (
+    RESTORING,
+    interrupted_restore,
+    interrupted_restore_message,
+    make_engine,
+    make_session_factory,
+    run_migrations,
+)
 from app.web import APP_DIR, render_not_found
 from app.web import router as web_router
 
@@ -37,6 +46,11 @@ log = logging.getLogger(__name__)
 # static/fonts/README.md), so browsers may keep them for a year without asking.
 IMMUTABLE_DIRS = ("fonts",)
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+
+# At shutdown, how long to wait for a backup that is writing its local
+# snapshot. Copies to the NAS are not waited for. Well inside the unit's
+# TimeoutStopSec=20.
+BACKUP_STOP_WAIT_S = 10
 
 
 class RevalidatedStaticFiles(StaticFiles):
@@ -75,6 +89,24 @@ async def _flush_loop(app: FastAPI) -> None:
             await asyncio.to_thread(app.state.store.flush, app.state.session_factory)
 
 
+def _check_for_interrupted_restore(db_path: Path) -> None:
+    """Refuse to start on a database that a restore was in the middle of replacing.
+
+    Starting anyway would create a new, empty database and carry on as if
+    nothing had happened.
+    """
+    leftovers = interrupted_restore(db_path)
+    if leftovers:
+        raise RuntimeError(interrupted_restore_message(db_path, leftovers))
+    unfinished = db_path.with_name(db_path.name + RESTORING)
+    if unfinished.exists():
+        # The swap never happened: the database in place is the one from before.
+        log.warning(
+            "%s is left from a restore that did not finish; the database was not replaced",
+            unfinished,
+        )
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     settings: Settings = app.state.settings
@@ -86,25 +118,42 @@ async def _lifespan(app: FastAPI):
         raise RuntimeError(
             f"{settings.db_path} is in use by another DeviceHub server or a restore"
         ) from None
-    run_migrations(settings.database_url)
-    engine = make_engine(settings.database_url)
-    app.state.session_factory = make_session_factory(engine)
-    app.state.store = StateStore()
-    app.state.store.load(app.state.session_factory)
-    app.state.wake = WakeService(app.state)
-    app.state.backups = BackupService(settings, app.state.session_factory)
-    app.state.selfmon = SelfMonitor(app.state)
-    interrupted = app.state.wake.fail_interrupted()
-    if interrupted:
-        log.warning("closed %d task(s) left unfinished by the previous run", interrupted)
+    engine = None
+    loops: list[asyncio.Task] = []
+    try:
+        _check_for_interrupted_restore(settings.db_path)
+        # Atomic per revision, with a copy of the old database first (database.py).
+        run_migrations(settings.database_url)
+        engine = make_engine(settings.database_url)
+        app.state.session_factory = make_session_factory(engine)
+        app.state.store = StateStore()
+        app.state.store.load(app.state.session_factory)
+        app.state.wake = WakeService(app.state)
+        app.state.backups = BackupService(settings, app.state.session_factory)
+        app.state.selfmon = SelfMonitor(app.state)
+        interrupted = app.state.wake.fail_interrupted()
+        if interrupted:
+            log.warning("closed %d task(s) left unfinished by the previous run", interrupted)
 
-    loops = [
-        asyncio.create_task(_flush_loop(app)),
-        asyncio.create_task(monitor_loop(app.state)),
-        asyncio.create_task(maintenance_loop(app.state)),
-        asyncio.create_task(self_monitor_loop(app.state)),
-        asyncio.create_task(backup_loop(app.state)),
-    ]
+        for loop in (
+            _flush_loop(app),
+            monitor_loop(app.state),
+            maintenance_loop(app.state),
+            self_monitor_loop(app.state),
+            backup_loop(app.state),
+        ):
+            loops.append(asyncio.create_task(loop))
+    except BaseException:
+        # Startup failed after the lock was taken: give back what was taken,
+        # so the next attempt (or a restore) is not refused by this process.
+        for loop in loops:
+            loop.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
+        if engine is not None:
+            engine.dispose()
+        dblock.release(db_lock)
+        raise
+
     try:
         yield
     finally:
@@ -112,15 +161,22 @@ async def _lifespan(app: FastAPI):
             loop.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
         await app.state.wake.shutdown()
+        # Persist device state first: what follows waits on other threads, and
+        # systemd kills the process TimeoutStopSec after SIGTERM.
+        with suppress(Exception):
+            app.state.store.flush(app.state.session_factory)
+        # A copy to a hung NAS mount is not waited for (core/backup.py).
+        app.state.backups.begin_shutdown()
         # Work the loops handed to worker threads (asyncio.to_thread) is not
         # cancelled with them. Let all of it finish before the engine goes:
         # a connection returned to, or opened from, a disposed engine stays open
         # until garbage collection and keeps the database file in use, which
         # makes `devicehub-admin restore` fail right after a stop on Windows.
         await asyncio.to_thread(app.state.selfmon.stop)
-        await asyncio.to_thread(app.state.backups.wait)
+        if not await asyncio.to_thread(app.state.backups.wait, BACKUP_STOP_WAIT_S):
+            log.warning("a backup was still running at shutdown")
         await asyncio.get_running_loop().shutdown_default_executor()
-        # Persist whatever arrived since the last tick before shutting down.
+        # Whatever arrived while waiting.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)
         engine.dispose()
@@ -131,9 +187,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     settings.check()
 
-    app = FastAPI(title="DeviceHub", version=__version__, lifespan=_lifespan)
+    # No /docs, /redoc or /openapi.json: they would be served without any
+    # authentication to every node on the tailnet.
+    app = FastAPI(
+        title="DeviceHub",
+        version=__version__,
+        lifespan=_lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.settings = settings
     app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(RequestValidationError, validation_error)
+    # Added last is outermost: the security headers also reach the 413s.
+    app.add_middleware(BodySizeLimit, max_bytes=settings.max_body_bytes)
+    app.add_middleware(SecurityHeaders)
 
     app.include_router(health.router)
     app.include_router(agent.router)
@@ -158,6 +227,9 @@ def run() -> None:
         host=settings.host,
         port=settings.port,
         workers=1,
+        # One line per heartbeat and per 5 s poll would go to journald on the
+        # microSD card. Refused requests are logged by the server itself.
+        access_log=False,
     )
 
 

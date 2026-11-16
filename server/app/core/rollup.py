@@ -11,6 +11,18 @@ Progress is the newest rollup in the table, so a restart picks up where the
 last run stopped. A bucket is rolled up only once its raw rows can no longer
 change: raw rows land at most one flush interval after their heartbeat, so
 5-minute buckets wait `lag` past their end.
+
+A wrong clock must not break that. If the clock ran ahead, rollups dated in the
+future may exist; once the clock is corrected they would stop progress (the
+newest rollup is "after" now) and make retention believe data was rolled up.
+Two rules keep the guarantee in every clock scenario:
+- Retention only trusts rollups that are not in the future (`coverage_end`).
+- Every run first drops future-dated rollups (`drop_premature`). They are
+  derived data: their sources are still there, because sources are only deleted
+  below the trusted coverage, and the buckets are rolled again once they are
+  really final. Rollups whose sources may already be deleted are never dropped.
+A clock that is behind is the same thing seen from the other side: everything
+newer than the (late) clock counts as future and is rebuilt when time gets there.
 """
 
 import asyncio
@@ -57,9 +69,18 @@ def _newest(session: Session, bucket: str) -> datetime | None:
     )
 
 
-def coverage_end(session: Session, bucket: str, tz: ZoneInfo) -> datetime | None:
-    """Where rolled-up data of a bucket ends: sources before it are safe to drop."""
-    newest = _newest(session, bucket)
+def coverage_end(session: Session, bucket: str, tz: ZoneInfo, before: datetime) -> datetime | None:
+    """Where rolled-up data of a bucket ends: sources before it are safe to drop.
+
+    Rollups starting at or after `before` (the current time) are in the future
+    and prove nothing.
+    """
+    newest = session.scalar(
+        select(MetricRollup.bucket_start)
+        .where(MetricRollup.bucket == bucket, MetricRollup.bucket_start < before)
+        .order_by(MetricRollup.bucket_start.desc())
+        .limit(1)
+    )
     if newest is None:
         return None
     if bucket == BUCKET_5M:
@@ -70,6 +91,48 @@ def coverage_end(session: Session, bucket: str, tz: ZoneInfo) -> datetime | None
 def _floor_5m(at: datetime) -> datetime:
     ts = int(at.timestamp())
     return datetime.fromtimestamp(ts - ts % STEP_5M, UTC)
+
+
+def drop_premature(session: Session, final_until: datetime, tz: ZoneInfo) -> int:
+    """Delete rollups of buckets that are not final yet (the clock was ahead).
+
+    Only buckets whose sources still exist are dropped. Sources are deleted
+    from the oldest side only, so a source exists for every bucket from the
+    oldest remaining source on; with no source at all nothing is dropped.
+    Logs one error for the whole run, however many devices are affected.
+    """
+    dropped = 0
+    # Daily first: its sources are the 5-minute rows, which may be dropped below.
+    first_5m = session.scalar(
+        select(MetricRollup.bucket_start)
+        .where(MetricRollup.bucket == BUCKET_5M)
+        .order_by(MetricRollup.bucket_start)
+        .limit(1)
+    )
+    if first_5m is not None:
+        days_end = local_midnight(_last_complete_day(final_until, tz) + timedelta(days=1), tz)
+        floor = local_midnight(first_5m.astimezone(tz).date(), tz)
+        dropped += session.execute(
+            delete(MetricRollup).where(
+                MetricRollup.bucket == BUCKET_1D, MetricRollup.bucket_start >= max(days_end, floor)
+            )
+        ).rowcount
+    first_raw = session.scalar(select(Metric.collected_at).order_by(Metric.collected_at).limit(1))
+    if first_raw is not None:
+        dropped += session.execute(
+            delete(MetricRollup).where(
+                MetricRollup.bucket == BUCKET_5M,
+                MetricRollup.bucket_start >= max(final_until, _floor_5m(first_raw)),
+            )
+        ).rowcount
+    if dropped:
+        log.error(
+            "rollups dated after %s exist (the system clock was ahead?); dropped %d and will "
+            "roll them up again once they are final. Source data is kept until then.",
+            final_until.isoformat(),
+            dropped,
+        )
+    return dropped
 
 
 def _add_rollups(
@@ -174,13 +237,17 @@ def apply_retention(session: Session, now: datetime, settings: Settings) -> int:
             return None
         return min(cutoff, safe_until)
 
-    raw_cutoff = older_than(settings.raw_retention_days, coverage_end(session, BUCKET_5M, tz))
+    # Cutoffs sit on bucket edges, so a bucket is never left with half its sources.
+    raw_cutoff = older_than(settings.raw_retention_days, coverage_end(session, BUCKET_5M, tz, now))
     if raw_cutoff is not None:
-        deleted += session.execute(delete(Metric).where(Metric.collected_at < raw_cutoff)).rowcount
+        deleted += session.execute(
+            delete(Metric).where(Metric.collected_at < _floor_5m(raw_cutoff))
+        ).rowcount
     five_cutoff = older_than(
-        settings.rollup_5m_retention_days, coverage_end(session, BUCKET_1D, tz)
+        settings.rollup_5m_retention_days, coverage_end(session, BUCKET_1D, tz, now)
     )
     if five_cutoff is not None:
+        five_cutoff = local_midnight(five_cutoff.astimezone(tz).date(), tz)
         deleted += session.execute(
             delete(MetricRollup).where(
                 MetricRollup.bucket == BUCKET_5M, MetricRollup.bucket_start < five_cutoff
@@ -229,6 +296,8 @@ class Maintenance:
         with session_factory.begin() as session:
             # Everything before this is final, with or without data in it.
             final_until = _floor_5m(now - lag)
+            drop_premature(session, final_until, tz)
+            session.flush()
             five = rollup_5m(session, final_until)
             # Daily rollups must see this tick's 5-minute rows.
             session.flush()

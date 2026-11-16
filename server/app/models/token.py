@@ -18,6 +18,8 @@ class ApiToken(Base):
     """
 
     __tablename__ = "api_tokens"
+    # Ids are never reused (migration 0011).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(primary_key=True)
     token_type: Mapped[str] = mapped_column(String(16))

@@ -131,3 +131,17 @@ def test_whoami_names_the_device_without_recording_a_heartbeat(client, admin):
 
 def test_whoami_rejects_a_bad_token(client):
     assert client.get("/api/agent/whoami", headers=bearer("dh_nope")).status_code == 401
+
+
+def test_whoami_for_a_device_deleted_after_the_token_check_is_401(client):
+    # The device (and its token) went away between require_agent and the lookup.
+    from app.core.auth import AgentIdentity, require_agent
+
+    client.app.dependency_overrides[require_agent] = lambda: AgentIdentity(
+        token_id=1, device_id=999
+    )
+    try:
+        response = client.get("/api/agent/whoami", headers=bearer("dh_whatever"))
+    finally:
+        client.app.dependency_overrides.clear()
+    assert response.status_code == 401

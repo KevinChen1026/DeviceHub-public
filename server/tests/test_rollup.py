@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -6,7 +7,6 @@ from sqlalchemy import select
 
 from app.core.history import local_midnight
 from app.core.rollup import Maintenance, apply_retention
-from app.core.timeutil import utcnow
 from app.models import BUCKET_1D, BUCKET_5M, Metric, MetricRollup, StatusHistory
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -190,8 +190,16 @@ def test_retention_runs_once_per_local_day(client, device_id, maintenance):
     assert run(client, maintenance, local(2026, 11, 15, 0, 5)).deleted == 1
 
 
-def test_30_day_history_reads_5_minute_rollups(client, device_id):
-    two_days_ago = utcnow() - timedelta(days=2)
+@pytest.fixture
+def fixed_now(monkeypatch):
+    """The history endpoints read the clock themselves; pin it away from bucket edges."""
+    now = local(2026, 11, 14, 12, 3)
+    monkeypatch.setattr("app.api.devices.utcnow", lambda: now)
+    return now
+
+
+def test_30_day_history_reads_5_minute_rollups(client, device_id, fixed_now):
+    two_days_ago = fixed_now - timedelta(days=2)
     add_rollup(client, device_id, BUCKET_5M, two_days_ago, 40)
     add_rollup(client, device_id, BUCKET_5M, two_days_ago + timedelta(minutes=5), 60)
 
@@ -206,8 +214,8 @@ def test_30_day_history_reads_5_minute_rollups(client, device_id):
     assert starts <= {0, 6, 12, 18}
 
 
-def test_90_day_history_has_one_point_per_local_day(client, device_id):
-    today = utcnow().astimezone(TZ).date()
+def test_90_day_history_has_one_point_per_local_day(client, device_id, fixed_now):
+    today = fixed_now.astimezone(TZ).date()
     add_rollup(client, device_id, BUCKET_1D, local_midnight(today - timedelta(days=1), TZ), 33)
 
     body = client.get(f"/api/devices/{device_id}/metrics?metric=cpu&range=90d").json()
@@ -218,3 +226,141 @@ def test_90_day_history_has_one_point_per_local_day(client, device_id):
     # Today is not rolled up until it is over.
     assert points[-1]["avg"] is None
     assert datetime.fromisoformat(points[-1]["t"]) == local_midnight(today, TZ)
+
+
+# A clock that was ahead leaves rollups dated in the future (module docstring).
+
+
+def raw_times(client) -> list[datetime]:
+    with client.app.state.session_factory() as session:
+        return list(session.scalars(select(Metric.collected_at).order_by(Metric.collected_at)))
+
+
+def test_future_5m_rollup_does_not_stall_rollups_or_let_retention_delete_raw_rows(
+    client, device_id, maintenance, caplog
+):
+    now = local(2026, 11, 14, 12, 0)
+    old = now - timedelta(days=10)
+    add_raw(client, device_id, old, 10)
+    add_raw(client, device_id, now - timedelta(hours=1), 20)
+    # The clock was two hours ahead for a while and a rollup got written.
+    add_rollup(client, device_id, BUCKET_5M, now + timedelta(hours=2), 99)
+
+    with caplog.at_level(logging.ERROR, logger="app.core.rollup"):
+        run(client, maintenance, now)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    # Both raw rows were rolled up (the old one before it was deleted).
+    starts = [r.bucket_start for r in rollups(client, BUCKET_5M)]
+    assert starts == [old, now - timedelta(hours=1)]
+    assert raw_times(client) == [now - timedelta(hours=1)]
+
+
+def test_retention_ignores_a_future_5m_rollup(client, device_id):
+    state = client.app.state
+    now = local(2026, 11, 14, 12, 0)
+    add_raw(client, device_id, now - timedelta(days=10), 10)
+    add_rollup(client, device_id, BUCKET_5M, now + timedelta(hours=2), 99)
+
+    with state.session_factory.begin() as session:
+        assert apply_retention(session, now, state.settings) == 0
+
+    assert raw_times(client) == [now - timedelta(days=10)]
+
+
+def test_future_daily_rollup_does_not_let_retention_delete_5m_rollups(
+    client, device_id, maintenance, caplog
+):
+    now = local(2026, 11, 14, 12, 0)
+    old = local(2026, 7, 1, 10, 0)  # more than 90 days ago
+    add_rollup(client, device_id, BUCKET_5M, old, 10)
+    add_rollup(client, device_id, BUCKET_1D, local(2026, 11, 20), 99)
+
+    with caplog.at_level(logging.ERROR, logger="app.core.rollup"):
+        run(client, maintenance, now)
+
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+    # The old 5-minute row was rolled into its day before it was deleted.
+    assert [r.bucket_start for r in rollups(client, BUCKET_1D)] == [local(2026, 7, 1)]
+    assert rollups(client, BUCKET_1D)[0].avg_value == 10
+    assert rollups(client, BUCKET_5M) == []
+
+
+def test_retention_ignores_a_future_daily_rollup(client, device_id):
+    state = client.app.state
+    now = local(2026, 11, 14, 12, 0)
+    add_rollup(client, device_id, BUCKET_5M, now - timedelta(days=100), 10)
+    add_rollup(client, device_id, BUCKET_1D, local(2026, 11, 20), 99)
+
+    with state.session_factory.begin() as session:
+        assert apply_retention(session, now, state.settings) == 0
+
+    assert len(rollups(client, BUCKET_5M)) == 1
+
+
+def test_clock_ahead_then_corrected_loses_nothing_and_counts_nothing_twice(
+    client, device_id, maintenance, caplog
+):
+    real = local(2026, 11, 14, 10, 0)
+    ahead = real + timedelta(hours=2)
+    add_raw(client, device_id, real - timedelta(minutes=20), 10, count=4)
+    # While the clock was ahead, heartbeats were stamped with the wrong time.
+    add_raw(client, device_id, ahead - timedelta(minutes=20), 70, count=2)
+    run(client, maintenance, ahead)
+    assert rollups(client, BUCKET_5M)[-1].bucket_start == ahead - timedelta(minutes=20)
+
+    # Corrected: the premature rollup is dropped, nothing is lost, one error is logged.
+    with caplog.at_level(logging.ERROR, logger="app.core.rollup"):
+        run(client, maintenance, real)
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+    assert [r.bucket_start for r in rollups(client, BUCKET_5M)] == [real - timedelta(minutes=20)]
+    assert len(raw_times(client)) == 2
+
+    # Real heartbeats keep arriving and rollups continue in the real range.
+    add_raw(client, device_id, real + timedelta(minutes=5), 30, count=4)
+    run(client, maintenance, real + timedelta(minutes=20))
+    assert [r.bucket_start for r in rollups(client, BUCKET_5M)] == [
+        real - timedelta(minutes=20),
+        real + timedelta(minutes=5),
+    ]
+
+    # Wall time passes the old future bucket: it is rolled up from raw, exactly once.
+    caplog.clear()
+    run(client, maintenance, ahead + timedelta(minutes=10))
+    rows = rollups(client, BUCKET_5M)
+    assert [r.bucket_start for r in rows] == [
+        real - timedelta(minutes=20),
+        real + timedelta(minutes=5),
+        ahead - timedelta(minutes=20),
+    ]
+    assert [r.sample_count for r in rows] == [4, 4, 2]
+    assert rows[-1].avg_value == 70
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_clock_behind_then_corrected_rebuilds_without_double_counting(
+    client, device_id, maintenance
+):
+    real = local(2026, 11, 14, 10, 0)
+    add_raw(client, device_id, real - timedelta(minutes=30), 10, count=4)
+    run(client, maintenance, real)
+    # The clock fell back an hour: rollups after it look like the future.
+    add_raw(client, device_id, real - timedelta(minutes=50), 50, count=2)
+    run(client, maintenance, real - timedelta(minutes=45))
+    run(client, maintenance, real + timedelta(hours=1))
+
+    rows = rollups(client, BUCKET_5M)
+    assert [(r.bucket_start, r.sample_count) for r in rows] == [
+        (real - timedelta(minutes=50), 2),
+        (real - timedelta(minutes=30), 4),
+    ]
+
+
+def test_normal_operation_is_quiet(client, device_id, maintenance, caplog):
+    now = local(2026, 11, 14, 12, 0)
+    add_raw(client, device_id, now - timedelta(minutes=30), 10)
+    with caplog.at_level(logging.ERROR, logger="app.core.rollup"):
+        run(client, maintenance, now)
+        run(client, maintenance, now + timedelta(hours=1))
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]

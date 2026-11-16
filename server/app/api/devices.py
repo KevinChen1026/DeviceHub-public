@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 
+from app.core import status as st
 from app.core.auth import require_user
 from app.core.history import latest_disks, metric_series
 from app.core.monitor import expects_agent, probe_host
@@ -56,7 +57,12 @@ def _system_disk(disks: list[dict] | None) -> DiskOut | None:
 def _device_fields(state, session, device: Device, now: datetime) -> dict:
     """Fields shared by the list and the detail view."""
     # A device registered since the last monitor tick has no live entry yet.
-    live = state.store.get(device.id) or LiveDevice()
+    live = state.store.shown(device.id, now, state.settings.agent_timeout_s) or LiveDevice()
+    if not device.enabled:
+        # Not monitored: whatever was last measured is no verdict. The monitor
+        # records the change on its next tick; this covers the moments before.
+        live.overall_status, live.status_reason = st.UNKNOWN, st.REASON_DISABLED
+        live.agent_status, live.network_status, live.metrics = st.AGENT_UNKNOWN, None, None
     age = (now - live.last_seen_at).total_seconds() if live.last_seen_at else None
     metrics = live.metrics
     protocol = live.protocol_version

@@ -54,15 +54,21 @@ def expects_agent(device: Device) -> bool:
     return device.is_server or device.device_type not in AGENTLESS_TYPES
 
 
-def _enabled_devices(session_factory) -> list[Device]:
+def _devices(session_factory) -> tuple[list[Device], list[int]]:
+    """Enabled devices, and the ids of disabled ones."""
     with session_factory() as session:
-        return list(session.scalars(select(Device).where(Device.enabled)).all())
+        devices = session.scalars(select(Device)).all()
+        enabled = [device for device in devices if device.enabled]
+        return enabled, [device.id for device in devices if not device.enabled]
 
 
 async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = None) -> int:
-    """Probe every enabled device once and re-evaluate. Returns status changes."""
+    """Probe every enabled device once and re-evaluate. Returns status changes.
+
+    Disabled devices are not probed; their status is moved to unknown once.
+    """
     settings = state.settings
-    devices = await asyncio.to_thread(_enabled_devices, state.session_factory)
+    devices, disabled = await asyncio.to_thread(_devices, state.session_factory)
 
     async def check(device: Device) -> MonitoredDevice:
         host = probe_host(device)
@@ -72,8 +78,10 @@ async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = Non
         return MonitoredDevice(device.id, expects_agent(device), reachable)
 
     results = await asyncio.gather(*(check(device) for device in devices))
-    changes = state.store.apply_checks(
-        results, now or utcnow(), settings.agent_timeout_s, settings.offline_after_failures
+    now = now or utcnow()
+    changes = state.store.mark_disabled(disabled, now)
+    changes += state.store.apply_checks(
+        results, now, settings.agent_timeout_s, settings.offline_after_failures
     )
     if changes:
         # Transitions are written right away instead of waiting for the batch (plan 4.4).

@@ -1,7 +1,7 @@
 [Unit]
 Description=DeviceHub API server
-After=network-online.target tailscaled.service
-Wants=network-online.target
+After=network-online.target time-sync.target tailscaled.service
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple
@@ -14,6 +14,11 @@ KillSignal=SIGTERM
 TimeoutStopSec=20
 Restart=always
 RestartSec=5
+# The server normally uses about 100 MB. Past MemoryHigh the kernel reclaims
+# from it first; at MemoryMax it is OOM-killed and restarted (Restart=always)
+# instead of pushing the rest of the Pi into swap.
+MemoryHigh=384M
+MemoryMax=512M
 NoNewPrivileges=true
 PrivateTmp=true
 

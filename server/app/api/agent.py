@@ -47,6 +47,13 @@ def whoami(
     server URL and token before installing anything; it records no heartbeat."""
     with request.app.state.session_factory() as session:
         device = session.get(Device, agent.device_id)
+        if device is None:
+            # Deleted between the token check and here; the token went with it.
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "invalid agent token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         info = {
             "device_id": device.id,
             "device_name": device.name,

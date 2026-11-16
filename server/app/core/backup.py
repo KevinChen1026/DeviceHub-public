@@ -9,7 +9,10 @@ with that name is always a complete, checked backup.
 With DEVICEHUB_BACKUP_COPY_DIR set, each backup is also copied there. That
 directory is the mount point of a NAS share: when nothing is mounted on it the
 copy fails without writing, so backups never land on the microSD card by
-accident. A failed copy does not fail the local backup.
+accident. A failed copy does not fail the local backup. The local backup is
+recorded first; the copy runs in its own thread and is given
+DEVICEHUB_BACKUP_COPY_TIMEOUT_S, so a hung mount is recorded as a failed copy
+instead of stalling backups or the service stop.
 
 Only one backup runs at a time. The result of each is a row in `backups`.
 """
@@ -21,9 +24,10 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -33,6 +37,7 @@ from app.config import Settings
 from app.core.audit import record
 from app.core.history import local_midnight
 from app.core.timeutil import utcnow
+from app.database import copy_database, fsync_dir, fsync_file
 from app.models import (
     AUDIT_BACKUP_REQUESTED,
     BACKUP_FAILED,
@@ -63,8 +68,27 @@ TICK_S = 60
 AUDIT_SUBJECT = "資料庫備份"
 
 
+# Recorded with a copy while it runs. The record stays like this only when the
+# server stopped before the copy's result could be written.
+COPY_UNFINISHED = "複本：複製沒有完成（伺服器在複製途中停止）"
+
+
 class BackupError(Exception):
     """The message is shown on the 設定 page."""
+
+
+@dataclass(eq=False)
+class _CopyJob:
+    """One copy to the second location. Fields change under BackupService._result_lock."""
+
+    row_id: int
+    thread: threading.Thread | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+    # (copy_status, error_message) once the copy has ended.
+    result: tuple[str, str | None] | None = None
+    finished_at: datetime | None = None
+    # The backup stopped waiting and recorded a failure first.
+    abandoned: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,9 +147,21 @@ def list_backups(directory: Path) -> list[Path]:
     return sorted(found, key=lambda p: _sort_key(p.name), reverse=True)
 
 
-def prune(directory: Path, keep: int) -> int:
-    """Delete all but the newest `keep` backups. Returns how many were deleted."""
-    old = list_backups(directory)[keep:]
+def prune(directory: Path, keep: int, protect: Path | None = None) -> int:
+    """Delete all but the newest `keep` backups. Returns how many were deleted.
+
+    "Newest" is by the local time in the name, the same order the 設定 page
+    lists them in. File times would be no better: they come from the same
+    clock. Either order can be wrong when the clock was behind or the timezone
+    changed, so `protect`, the backup just written, is never deleted and takes
+    one of the `keep` places whatever its name says; the rest go by name.
+    """
+    found = list_backups(directory)
+    others = [p for p in found if protect is None or p.name != protect.name]
+    if len(others) < len(found):
+        keep -= 1
+    found = others
+    old = found[max(keep, 0) :]
     for path in old:
         path.unlink()
     return len(old)
@@ -164,15 +200,10 @@ def snapshot(db_path: Path, directory: Path, stamp: datetime) -> Path:
     tmp = directory / TMP_NAME
     _remove_temp(tmp)
     try:
-        with (
-            closing(sqlite3.connect(db_path)) as source,
-            closing(sqlite3.connect(tmp)) as target,
-        ):
-            _chmod(tmp, 0o600)
-            source.backup(target)
-            # The snapshot inherits WAL mode from the source. Switch it back so
-            # the backup is one self-contained file with no -wal beside it.
-            target.execute("PRAGMA journal_mode=DELETE")
+        with closing(sqlite3.connect(db_path)) as source:
+            # One self-contained file (no -wal beside it), on disk before the
+            # rename: a power cut cannot leave a final name on a partial file.
+            copy_database(source, tmp)
         problem = integrity_problem(tmp)
         if problem is not None:
             raise BackupError(f"備份沒有通過完整性檢查：{problem}")
@@ -181,27 +212,38 @@ def snapshot(db_path: Path, directory: Path, stamp: datetime) -> Path:
     except BaseException:
         _remove_temp(tmp)
         raise
+    with suppress(OSError):
+        fsync_dir(directory)
     return final
 
 
 def copy_backup(
     source: Path, copy_dir: Path, keep: int, is_mount: Callable[[str], bool] = os.path.ismount
 ) -> None:
-    """Copy a finished backup to the second location and prune there."""
+    """Copy a finished backup to the second location and prune there.
+
+    Every step may block for as long as the share does (a hung NFS or SMB
+    mount): BackupService runs this in a thread of its own.
+    """
     if not is_mount(str(copy_dir)):
         raise BackupError(f"{copy_dir} 不是掛載點（NAS 沒有掛載？），沒有寫入複本")
     tmp = copy_dir / (source.name + ".tmp")
+    final = copy_dir / source.name
     try:
         shutil.copyfile(source, tmp)
         if tmp.stat().st_size != source.stat().st_size:
             raise BackupError("複本的大小與本機備份不符")
         _chmod(tmp, 0o600)
-        os.replace(tmp, copy_dir / source.name)
+        fsync_file(tmp)
+        os.replace(tmp, final)
     except BaseException:
         with suppress(OSError):
             tmp.unlink()
         raise
-    prune(copy_dir, keep)
+    # Shares do not all support syncing a directory; the file itself is synced.
+    with suppress(OSError):
+        fsync_dir(copy_dir)
+    prune(copy_dir, keep, protect=final)
 
 
 class BackupService:
@@ -226,15 +268,34 @@ class BackupService:
         self._lock = threading.Lock()
         # Local day known to have a successful backup: saves asking the database every tick.
         self._done_day: date | None = None
+        # The latest copy to the second location; its thread may outlive the
+        # backup that started it when the share hangs.
+        self._copy_job: _CopyJob | None = None
+        # Orders a copy's result against giving up on it and against shutdown.
+        self._result_lock = threading.Lock()
+        self._stopping = threading.Event()
 
     @property
     def running(self) -> bool:
         return self._lock.locked()
 
-    def wait(self) -> None:
-        """Return once no backup is running."""
-        with self._lock:
-            pass
+    def wait(self, timeout: float | None = None) -> bool:
+        """Return once no backup is running; False when `timeout` passed first."""
+        if not self._lock.acquire(timeout=-1 if timeout is None else timeout):
+            return False
+        self._lock.release()
+        return True
+
+    def begin_shutdown(self) -> None:
+        """Stop waiting for copies and stop recording their results.
+
+        A running backup still finishes its local snapshot and record; it then
+        records a copy that has not finished as failed instead of waiting for
+        it. A copy thread stuck on the share is left behind: it is a daemon
+        thread and does not touch the database any more.
+        """
+        with self._result_lock:
+            self._stopping.set()
 
     def latest(self) -> Backup | None:
         with self._session_factory() as session:
@@ -278,22 +339,19 @@ class BackupService:
             log.exception("database backup failed")
             row.error_message = _describe(exc)[:500]
 
+        copy_dir = settings.backup_copy_dir
         if final is not None:
             try:
-                prune(directory, settings.backup_keep)
+                prune(directory, settings.backup_keep, protect=final)
             except OSError:
                 log.warning("could not remove old backups in %s", directory, exc_info=True)
-            if settings.backup_copy_dir is not None:
-                try:
-                    copy_backup(
-                        final, settings.backup_copy_dir, settings.backup_keep, self.is_mount
-                    )
-                    row.copy_status = COPY_SUCCEEDED
-                except Exception as exc:
-                    log.warning("backup copy to %s failed: %s", settings.backup_copy_dir, exc)
-                    row.copy_status = COPY_FAILED
-                    row.error_message = f"複本：{_describe(exc)}"[:500]
+            if copy_dir is not None:
+                # What the record says if this process never learns the outcome.
+                row.copy_status = COPY_FAILED
+                row.error_message = COPY_UNFINISHED
 
+        # The local backup is recorded before the copy starts: a share that
+        # hangs cannot keep it from being written.
         row.finished_at = self.clock()
         with self._session_factory.begin() as session:
             session.add(row)
@@ -301,6 +359,8 @@ class BackupService:
                 # Same transaction as the result, like every other audit entry.
                 detail = row.file_name or f"失敗：{row.error_message}"[:255]
                 record(session, requested_by, AUDIT_BACKUP_REQUESTED, AUDIT_SUBJECT, detail)
+        if final is not None and copy_dir is not None:
+            self._copy(row, final, copy_dir)
         if row.status == BACKUP_SUCCEEDED:
             self._done_day = local.date()
             log.info(
@@ -310,6 +370,94 @@ class BackupService:
                 row.copy_status,
             )
         return row
+
+    # ---------- the second copy ----------
+
+    def _copy(self, row: Backup, final: Path, copy_dir: Path) -> None:
+        """Copy `final` to the share, waiting a bounded time for it.
+
+        The copy runs in a daemon thread of its own: a thread blocked on a hung
+        mount cannot be cancelled, so it is never waited for without a limit.
+        Whatever is known when the wait ends goes into `row` and the database.
+        """
+        previous = self._copy_job
+        if previous is not None and previous.thread.is_alive():
+            log.warning("backup copy to %s skipped: the previous copy has not ended", copy_dir)
+            self._give_up(
+                None,
+                row,
+                f"複本：上一次複製到 {copy_dir} 還沒有結束（NAS 掛載卡住？），這次沒有複製",
+            )
+            return
+        job = _CopyJob(row.id)
+        job.thread = threading.Thread(
+            target=self._copy_worker,
+            args=(job, final, copy_dir),
+            name="devicehub-backup-copy",
+            daemon=True,
+        )
+        self._copy_job = job
+        job.thread.start()
+
+        timeout = self._settings.backup_copy_timeout_s
+        deadline = time.monotonic() + timeout
+        while not job.done.wait(max(0.0, min(0.2, deadline - time.monotonic()))):
+            if self._stopping.is_set():
+                self._give_up(job, row, "複本：服務停止時還沒有複製完")
+                return
+            if time.monotonic() >= deadline:
+                log.warning("backup copy to %s did not end within %g s", copy_dir, timeout)
+                self._give_up(
+                    job,
+                    row,
+                    f"複本：複製到 {copy_dir} 超過 {timeout:g} 秒沒有完成（NAS 掛載卡住？）",
+                )
+                return
+        row.copy_status, row.error_message = job.result
+        row.finished_at = job.finished_at
+
+    def _give_up(self, job: "_CopyJob | None", row: Backup, message: str) -> None:
+        with self._result_lock:
+            if job is not None and job.result is not None:
+                # It ended after all, and has recorded its own result.
+                row.copy_status, row.error_message = job.result
+                row.finished_at = job.finished_at
+                return
+            if job is not None:
+                job.abandoned = True
+            row.copy_status, row.error_message = COPY_FAILED, message[:500]
+            row.finished_at = self.clock()
+            self._record_copy(row.id, row.copy_status, row.error_message, row.finished_at)
+
+    def _copy_worker(self, job: "_CopyJob", final: Path, copy_dir: Path) -> None:
+        try:
+            copy_backup(final, copy_dir, self._settings.backup_keep, self.is_mount)
+            result = (COPY_SUCCEEDED, None)
+        except Exception as exc:
+            log.warning("backup copy to %s failed: %s", copy_dir, exc)
+            result = (COPY_FAILED, f"複本：{_describe(exc)}"[:500])
+        with self._result_lock:
+            job.result = result
+            job.finished_at = self.clock()
+            if job.abandoned:
+                log.warning("backup copy to %s ended late: %s", copy_dir, result[0])
+            # After shutdown the engine is gone: the outcome is only logged.
+            if not self._stopping.is_set():
+                self._record_copy(job.row_id, *result, job.finished_at)
+        job.done.set()
+
+    def _record_copy(
+        self, row_id: int, status: str, message: str | None, finished_at: datetime
+    ) -> None:
+        try:
+            with self._session_factory.begin() as session:
+                saved = session.get(Backup, row_id)
+                if saved is not None:  # removed by retention in the meantime
+                    saved.copy_status = status
+                    saved.error_message = message
+                    saved.finished_at = finished_at
+        except Exception:
+            log.exception("could not record the result of backup copy %d", row_id)
 
     def due(self) -> bool:
         """Whether the daily backup should run now.

@@ -11,6 +11,10 @@ uv run devicehub-admin revoke-token dh_AbCdEfG
 
 Put a backup back (plan 11.5). Stop the server first:
 uv run devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
+
+These commands never upgrade the database schema; the server does that when
+it starts. To upgrade without starting it (server stopped):
+uv run devicehub-admin migrate
 """
 
 import argparse
@@ -24,8 +28,11 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from alembic.script import ScriptDirectory
+from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.api.settings import _token_refusal as token_refusal
 from app.config import Settings
 from app.core import dblock
 from app.core.audit import CLI_ACTOR, record
@@ -33,7 +40,23 @@ from app.core.auth import new_agent_token
 from app.core.backup import integrity_problem
 from app.core.monitor import probe_host
 from app.core.timeutil import utcnow
-from app.database import make_engine, make_session_factory, run_migrations
+from app.database import (
+    BEFORE_RESTORE,
+    BEFORE_UPGRADE,
+    RESTORING,
+    alembic_config,
+    copy_database,
+    current_revision,
+    fsync_dir,
+    fsync_file,
+    has_tables,
+    head_revision,
+    interrupted_restore,
+    interrupted_restore_message,
+    make_engine,
+    make_session_factory,
+    run_migrations,
+)
 from app.models import (
     AUDIT_DEVICE_ADDED,
     AUDIT_DEVICE_UPDATED,
@@ -44,6 +67,7 @@ from app.models import (
     ApiToken,
     Device,
 )
+from app.schemas.settings import DeviceSettingsIn
 
 
 def _fail(message: str) -> int:
@@ -56,19 +80,60 @@ def _local_time(value: datetime) -> str:
     return value.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
 
+def _validated(fields: dict) -> DeviceSettingsIn | None:
+    """The same input model and rules the settings page uses; errors printed."""
+    try:
+        return DeviceSettingsIn(**fields)
+    except ValidationError as exc:
+        print("error: the device settings are not valid, nothing changed:", file=sys.stderr)
+        for problem in exc.errors():
+            field = ".".join(str(part) for part in problem["loc"])
+            message = problem["msg"].removeprefix("Value error, ")
+            print(f"  {field + ': ' if field else ''}{message}", file=sys.stderr)
+        return None
+
+
+def _address_fields(args) -> dict:
+    # Each address goes exactly where the user put it. An empty value or
+    # port 0 clears the field.
+    fields = {}
+    if args.lan_ip is not None:
+        fields["lan_ip"] = args.lan_ip
+    if args.tailscale is not None:
+        fields["tailscale_address"] = args.tailscale
+    if args.probe_port is not None:
+        fields["probe_port"] = args.probe_port or None
+    return fields
+
+
+def _apply(device: Device, data: DeviceSettingsIn) -> None:
+    for field, value in data.model_dump().items():
+        setattr(device, field, value)
+
+
 def add_device(session, args) -> int:
-    if session.scalar(select(Device).where(Device.name == args.name)):
-        return _fail(f"device {args.name!r} already exists")
     if args.location is None:
         # Where the device is decides which address gets probed: never guessed.
         return _fail("pass --location home (same LAN as the Pi) or --location remote")
-    device = Device(name=args.name, device_type=args.type, network_location=args.location)
-    _apply_address_options(device, args)
+    data = _validated(
+        {
+            "name": args.name,
+            "device_type": args.type,
+            "network_location": args.location,
+            **_address_fields(args),
+        }
+    )
+    if data is None:
+        return 1
+    if session.scalar(select(Device).where(Device.name == data.name)):
+        return _fail(f"device {data.name!r} already exists")
+    device = Device()
+    _apply(device, data)
     session.add(device)
-    where = f"{args.type}, {device.network_location}"
-    record(session, CLI_ACTOR, AUDIT_DEVICE_ADDED, args.name, where)
+    where = f"{data.device_type}, {data.network_location}"
+    record(session, CLI_ACTOR, AUDIT_DEVICE_ADDED, data.name, where)
     session.commit()
-    print(f"added device {args.name!r} ({where}), {_probe_summary(device)}")
+    print(f"added device {data.name!r} ({where}), {_probe_summary(device)}")
     return 0
 
 
@@ -79,24 +144,20 @@ def set_device(session, args) -> int:
     options = (args.location, args.lan_ip, args.tailscale, args.probe_port)
     if all(option is None for option in options):
         return _fail("nothing to change; pass --location, --lan-ip, --tailscale or --probe-port")
+    # The merged result is what gets validated: what the device has now plus
+    # the given flags, as the settings page's full-form PUT would send it.
+    fields = {field: getattr(device, field) for field in DeviceSettingsIn.model_fields}
     if args.location is not None:
-        device.network_location = args.location
-    _apply_address_options(device, args)
+        fields["network_location"] = args.location
+    fields.update(_address_fields(args))
+    data = _validated(fields)
+    if data is None:
+        return 1
+    _apply(device, data)
     record(session, CLI_ACTOR, AUDIT_DEVICE_UPDATED, device.name, "位址或探測埠")
     session.commit()
     print(f"updated {device.name!r} ({device.network_location}): {_probe_summary(device)}")
     return 0
-
-
-def _apply_address_options(device: Device, args) -> None:
-    # Each address goes exactly where the user put it. An empty value or
-    # port 0 clears the field.
-    if args.lan_ip is not None:
-        device.lan_ip = args.lan_ip or None
-    if args.tailscale is not None:
-        device.tailscale_address = args.tailscale or None
-    if args.probe_port is not None:
-        device.probe_port = args.probe_port or None
 
 
 def _probe_summary(device: Device) -> str:
@@ -130,9 +191,9 @@ def issue_token(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.device))
     if device is None:
         return _fail(f"device {args.device!r} not found; run add-device first")
-    if device.is_server:
-        # Collected by the server process itself (plan 10.2).
-        return _fail(f"{device.name!r} is the DeviceHub server itself; it needs no agent token")
+    refusal = token_refusal(device)
+    if refusal is not None:
+        return _fail(f"no agent token for {device.name!r}: {refusal}")
     row, token = new_agent_token(device)
     session.add(row)
     record(session, CLI_ACTOR, AUDIT_TOKEN_ISSUED, device.name, f"{row.token_prefix}…")
@@ -142,17 +203,31 @@ def issue_token(session, args) -> int:
     return 0
 
 
+MIN_PREFIX_LENGTH = 6  # "dh_" plus three characters; an empty prefix matches everything
+
+
 def revoke_token(session, args) -> int:
+    # `list` prints prefixes followed by "...": accept them pasted back as they are.
+    prefix = args.prefix.strip().rstrip(".…").strip()
+    if len(prefix) < MIN_PREFIX_LENGTH:
+        return _fail(f"give at least {MIN_PREFIX_LENGTH} characters of the token prefix (see list)")
     matches = session.scalars(
-        select(ApiToken).where(
-            ApiToken.token_prefix.startswith(args.prefix, autoescape=True),
+        select(ApiToken)
+        .where(
+            ApiToken.token_prefix.startswith(prefix, autoescape=True),
             ApiToken.revoked_at.is_(None),
         )
+        .order_by(ApiToken.id)
     ).all()
     if not matches:
-        return _fail(f"no active token starts with {args.prefix!r}")
+        return _fail(f"no active token starts with {prefix!r}")
     if len(matches) > 1:
-        return _fail(f"{len(matches)} tokens start with {args.prefix!r}; use a longer prefix")
+        print(
+            f"error: {len(matches)} tokens start with {prefix!r}, nothing revoked:", file=sys.stderr
+        )
+        for token in matches:
+            print(f"  {token.token_prefix}...  {token.name}", file=sys.stderr)
+        return 1
     matches[0].revoked_at = utcnow()
     device = session.get(Device, matches[0].device_id) if matches[0].device_id else None
     subject = device.name if device else matches[0].name
@@ -218,63 +293,144 @@ def _move(source: Path, target: Path) -> None:
             time.sleep(0.25)
 
 
+def _sibling(db_path: Path, suffix: str) -> Path:
+    return db_path.with_name(db_path.name + suffix)
+
+
+class _Refused(Exception):
+    """Stop with this message; nothing has changed."""
+
+
+def _take_lock(settings: Settings, what: str):
+    """The database lock, for work that must not run beside a server.
+
+    Two checks:
+    1. The lock the server holds on <database>.lock while it runs. It follows
+       the database file itself, whatever address the server listens on, and
+       the system releases it when the server dies, so it is never stale.
+       Holding it here also keeps a server from starting halfway through.
+    2. A connection attempt to DEVICEHUB_HOST:PORT, for a server that does not
+       take the lock: one from before 0.5.0 that was updated on disk but not
+       restarted yet.
+    """
+    try:
+        lock = dblock.acquire(settings.db_path.resolve())
+    except dblock.DatabaseInUse:
+        raise _Refused(f"the DeviceHub server is running on this database; {what}") from None
+    if _server_answers(settings):
+        dblock.release(lock)
+        raise _Refused(
+            f"something is listening on {settings.host}:{settings.port}; "
+            "stop the DeviceHub server first (sudo systemctl stop devicehub-api)"
+        )
+    return lock
+
+
+def _keep_current(db_path: Path) -> list[str]:
+    """Copy the database about to be replaced to <database>.before-restore-<time>.
+
+    Normally one self-contained file: everything in the -wal is checkpointed
+    into the database first and the copy is made with the backup API, so it
+    can be restored on its own later. A database SQLite cannot read (often
+    the reason for a restore) is kept byte for byte instead, with its -wal
+    and -shm under matching names. Either way the database itself stays in
+    place until the restored one replaces it in a single rename.
+    """
+    if not db_path.exists():
+        return []
+    aside = _sibling(db_path, f"{BEFORE_RESTORE}{datetime.now():%Y%m%d-%H%M%S}")
+    tmp = aside.with_name(aside.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        with closing(sqlite3.connect(db_path)) as live:
+            busy = live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            if busy:
+                raise _Refused("another program is using the database; close it and try again")
+            copy_database(live, tmp)
+        _move(tmp, aside)
+        return [aside.name]
+    except sqlite3.OperationalError as exc:
+        # Disk full, I/O error, locked: not a damaged database.
+        raise _Refused(
+            f"could not copy the current database aside, nothing changed: {exc}"
+        ) from exc
+    except sqlite3.DatabaseError as exc:
+        print(f"warning: the current database cannot be read ({exc}); keeping its files as is")
+    finally:
+        tmp.unlink(missing_ok=True)
+    kept = []
+    for suffix in ("", "-wal", "-shm"):
+        old = _sibling(db_path, suffix)
+        if old.exists():
+            target = aside.with_name(aside.name + suffix)
+            shutil.copyfile(old, target)
+            fsync_file(target)
+            kept.append(target.name)
+    return kept
+
+
+def _swap_in(incoming: Path, db_path: Path) -> list[str]:
+    kept = _keep_current(db_path)
+    # Whatever was in the -wal is in the database (and in the copy above) now.
+    # Left beside the restored file, SQLite would replay it into the wrong
+    # database, so it goes before the swap.
+    for suffix in ("-wal", "-shm"):
+        _sibling(db_path, suffix).unlink(missing_ok=True)
+    # The only step that touches the live name: an interruption leaves either
+    # the old database or the restored one there, never neither.
+    _move(incoming, db_path)
+    fsync_dir(db_path.parent)
+    return kept
+
+
 def restore(settings: Settings, args) -> int:
     """Replace the database with a backup. The current one is kept under a new name."""
     backup = Path(args.file).resolve()
     db_path = settings.db_path.resolve()
+    incoming = _sibling(db_path, RESTORING)
     if not backup.is_file():
         return _fail(f"backup file {backup} not found")
     if backup == db_path:
         return _fail("that is the live database, not a backup")
-
-    # Swapping the file under a running server would lose whatever it writes
-    # afterwards and can corrupt the restored database, so two checks:
-    # 1. The lock the server holds on <database>.lock while it runs. It follows
-    #    the database file itself, whatever address the server listens on, and
-    #    the system releases it when the server dies, so it is never stale.
-    #    Holding it here also keeps a server from starting halfway through.
-    # 2. A connection attempt to DEVICEHUB_HOST:PORT, for a server that does not
-    #    take the lock: one from before 0.5.0 that was updated on disk but not
-    #    restarted yet.
-    try:
-        lock = dblock.acquire(db_path)
-    except dblock.DatabaseInUse:
+    if backup == incoming:
         return _fail(
-            "the DeviceHub server is running on this database; stop it first "
-            "(sudo systemctl stop devicehub-api)"
+            f"{incoming.name} is the unfinished copy of an interrupted restore; "
+            "restore the backup file it came from instead"
         )
+
     try:
-        if _server_answers(settings):
-            return _fail(
-                f"something is listening on {settings.host}:{settings.port}; "
-                "stop the DeviceHub server first (sudo systemctl stop devicehub-api)"
-            )
+        lock = _take_lock(settings, "stop it first (sudo systemctl stop devicehub-api)")
+    except _Refused as exc:
+        return _fail(str(exc))
+    leftover = incoming.exists()
+    try:
+        # Read-only. A backup with a -wal still beside it (a before-restore
+        # file from an older version, a copy of a live database) is checked
+        # and copied together with what is in that -wal.
         problem = integrity_problem(backup)
         if problem is not None:
             return _fail(f"{backup.name} failed the integrity check, nothing changed: {problem}")
-        if not _looks_like_devicehub(backup):
-            return _fail(f"{backup.name} is not a DeviceHub database, nothing changed")
-
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Copy first: if the copy fails (disk full), the current database is untouched.
-        incoming = db_path.with_name(db_path.name + ".restoring")
-        shutil.copyfile(backup, incoming)
-        os.chmod(incoming, 0o600)
-
-        aside = f"{db_path.name}.before-restore-{datetime.now():%Y%m%d-%H%M%S}"
-        kept = []
-        # The -wal and -shm files belong to the old database. Left behind, SQLite
-        # would replay them into the restored one; moved along under matching
-        # names, the old database stays complete and can still be opened.
-        for suffix in ("", "-wal", "-shm"):
-            old = db_path.with_name(db_path.name + suffix)
-            if old.exists():
-                _move(old, db_path.with_name(aside + suffix))
-                kept.append(aside + suffix)
-        _move(incoming, db_path)
+        incoming.unlink(missing_ok=True)
+        with closing(sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)) as source:
+            copy_database(source, incoming)
+        # Checked again as it will be used: the copy, not the source.
+        problem = integrity_problem(incoming)
+        if problem is not None:
+            return _fail(f"the copy of {backup.name} failed the integrity check: {problem}")
+        if not _looks_like_devicehub(incoming):
+            return _fail(f"{backup.name} is not a DeviceHub database, nothing changed")
+        kept = _swap_in(incoming, db_path)
+    except _Refused as exc:
+        return _fail(str(exc))
+    except (OSError, sqlite3.Error) as exc:
+        return _fail(f"restore failed: {exc}")
     finally:
+        incoming.unlink(missing_ok=True)
         dblock.release(lock)
 
+    if leftover:
+        print(f"removed {incoming.name}, left by an earlier restore that did not finish")
     print(f"checked {backup.name}: integrity ok")
     if kept:
         print(f"kept the previous database in {db_path.parent} as: {', '.join(kept)}")
@@ -284,6 +440,82 @@ def restore(settings: Settings, args) -> int:
     print("start the server now (sudo systemctl start devicehub-api); it brings an older")
     print("backup up to the current schema on startup.")
     return 0
+
+
+def migrate(settings: Settings, _args) -> int:
+    """Upgrade the schema with the server stopped (the server does it itself on start)."""
+    db_path = settings.db_path
+    try:
+        lock = _take_lock(
+            settings,
+            "it upgrades the schema itself when it starts: sudo systemctl restart devicehub-api",
+        )
+    except _Refused as exc:
+        return _fail(str(exc))
+    try:
+        leftovers = interrupted_restore(db_path)
+        if leftovers:
+            return _fail(interrupted_restore_message(db_path, leftovers))
+        before, head = current_revision(db_path), head_revision()
+        if before == head:
+            print(f"the schema is already at {head}")
+            return 0
+        try:
+            run_migrations(settings.database_url)
+        except Exception as exc:
+            now = current_revision(db_path)
+            return _fail(f"upgrade failed, the schema is still at {now or 'nothing'}: {exc}")
+    finally:
+        dblock.release(lock)
+    if before is None:
+        print(f"created a new database at {head}: {db_path}")
+    else:
+        print(f"upgraded the schema from {before} to {head}")
+        print(f"the database as it was is in {_sibling(db_path, BEFORE_UPGRADE + before)}")
+    return 0
+
+
+def _schema_problem(settings: Settings) -> str | None:
+    """Why the other commands cannot use the database, or None when they can.
+
+    They never upgrade an existing database: run between `git pull` and the
+    restart, that would change the schema under the old server still running.
+    A database that does not exist yet is created, so the first device can be
+    added before the server ever ran.
+    """
+    db_path = settings.db_path
+    leftovers = interrupted_restore(db_path)
+    if leftovers:
+        return interrupted_restore_message(db_path, leftovers)
+    if not has_tables(db_path):
+        try:
+            lock = dblock.acquire(db_path.resolve())
+        except dblock.DatabaseInUse:
+            return "the DeviceHub server is creating the database right now; try again in a moment"
+        try:
+            run_migrations(settings.database_url)
+        finally:
+            dblock.release(lock)
+        return None
+    revision, head = current_revision(db_path), head_revision()
+    if revision == head:
+        return None
+    if revision is None:
+        return f"{db_path} has no schema version; it is not a DeviceHub database"
+    try:
+        known = ScriptDirectory.from_config(alembic_config("sqlite://")).get_revision(revision)
+    except Exception:
+        known = None
+    if known is None:
+        return (
+            f"the database schema is at {revision}, which this version of DeviceHub does not "
+            f"know (it expects {head}); update this checkout (git pull, uv sync)"
+        )
+    return (
+        f"the database schema is at {revision}, this version of DeviceHub needs {head}. "
+        "Restart the server to upgrade it (sudo systemctl restart devicehub-api), "
+        "or stop the server and run `devicehub-admin migrate`."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -314,13 +546,19 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("restore", help="replace the database with a backup (server stopped)")
     p.add_argument("file", help="a devicehub-YYYYMMDD-HHMM.db backup file")
+    p.set_defaults(func=restore)
+
+    p = sub.add_parser("migrate", help="upgrade the database schema (server stopped)")
+    p.set_defaults(func=migrate)
 
     args = parser.parse_args(argv)
     settings = Settings()
-    if args.command == "restore":
-        # Before anything opens the database or migrates it.
-        return restore(settings, args)
-    run_migrations(settings.database_url)
+    if args.command in ("restore", "migrate"):
+        # Before anything else opens the database.
+        return args.func(settings, args)
+    problem = _schema_problem(settings)
+    if problem is not None:
+        return _fail(problem)
     engine = make_engine(settings.database_url)
     try:
         with make_session_factory(engine)() as session:

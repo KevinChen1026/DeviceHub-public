@@ -1,5 +1,6 @@
 """Remote tasks: start a Wake-on-LAN and read what happened (plan 6.1, 7.2)."""
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -46,7 +47,10 @@ async def wake_device(device_id: int, request: Request, response: Response, user
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
     if not created:
         response.status_code = status.HTTP_200_OK
-    return _out(task, _device_name(request, device_id))
+    # Async because request() starts the runner on the event loop; database
+    # work stays off the loop (request() does its own in a thread too).
+    name = await asyncio.to_thread(_device_name, request, device_id)
+    return _out(task, name)
 
 
 @router.get("/tasks", response_model=TaskListOut)

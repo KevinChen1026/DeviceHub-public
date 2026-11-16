@@ -1,5 +1,6 @@
 """Server settings, read from environment variables and the repo-root `.env`."""
 
+import ipaddress
 import re
 from datetime import time
 from pathlib import Path
@@ -11,7 +12,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 SERVER_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SERVER_DIR.parent
 
-LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+def is_loopback(host: str) -> bool:
+    """127.0.0.0/8, ::1 or "localhost". Anything else, 0.0.0.0 included, is not."""
+    host = host.strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 
 # DEVICEHUB_BACKUP_TIME: 24-hour HH:MM, or "off" for no scheduled backups.
 BACKUP_TIME_OFF = "off"
@@ -39,6 +50,11 @@ class Settings(BaseSettings):
 
     agent_timeout_s: int = Field(default=90, gt=0)
     flush_interval_s: int = Field(default=60, gt=0)
+
+    # Largest request body accepted, in bytes (core/http.py). The biggest
+    # legitimate one, a heartbeat with 32 disks, is a few KB; even with every
+    # string at its length limit and \u-escaped it stays under 64 KiB.
+    max_body_bytes: int = Field(default=64 * 1024, ge=1024)
 
     # Reachability checks (plan 5.3). A device counts as unreachable only after
     # `offline_after_failures` probes in a row have failed.
@@ -84,6 +100,11 @@ class Settings(BaseSettings):
     # Second copy: the mount point of a NAS share. A directory that is not a
     # mount point is never written to.
     backup_copy_dir: Path | None = None
+    # A copy that has not finished after this long is recorded as failed; a
+    # hung NAS mount then cannot hold up the backup record, the next backup or
+    # a service stop. The copy thread itself cannot be stopped and is left to
+    # end on its own; no new copy starts while it is still running.
+    backup_copy_timeout_s: float = Field(default=120, gt=0)
     # How long the results of past backups (the `backups` table) are kept.
     backup_history_retention_days: int = Field(default=365, ge=30)
 
@@ -130,8 +151,17 @@ class Settings(BaseSettings):
     def check(self) -> None:
         """Refuse configurations that would silently disable authentication."""
         self.tz  # noqa: B018 - raises ZoneInfoNotFoundError for an unknown name
-        if self.dev_user and self.host not in LOOPBACK_HOSTS:
+        if not is_loopback(self.host):
+            # The Tailscale identity header is trusted only because nothing but
+            # tailscaled (`tailscale serve`) can reach a loopback socket. On any
+            # other address, anyone who can connect can claim to be any user.
+            extra = (
+                " DEVICEHUB_DEV_USER is set too: it bypasses user authentication and is "
+                "for local development only."
+                if self.dev_user
+                else ""
+            )
             raise RuntimeError(
-                "DEVICEHUB_DEV_USER is set while DEVICEHUB_HOST is not a loopback address. "
-                "DEV_USER bypasses user authentication and is for local development only."
+                f"DEVICEHUB_HOST={self.host!r} is not a loopback address. DeviceHub must bind "
+                "to 127.0.0.1 (or ::1) and be reached through `tailscale serve`." + extra
             )

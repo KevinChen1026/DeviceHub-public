@@ -7,6 +7,7 @@ history; deleting it removes the history and tokens too. Every change is
 written to audit_log in the same transaction, which outlives what it names.
 """
 
+from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -182,6 +183,7 @@ def update_device(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
         _check_single_server(session, data, device_id)
         old_name = device.name
+        was_enabled = device.enabled
         changed = [
             _FIELD_LABEL[field]
             for field, value in data.model_dump().items()
@@ -198,7 +200,22 @@ def update_device(
         except IntegrityError as error:
             raise _conflict(error) from None
         session.refresh(device)
-        return _out(device)
+        out = _out(device)
+    _monitoring_switched(request.app.state, device_id, was_enabled, data.enabled)
+    return out
+
+
+def _monitoring_switched(state, device_id: int, was_enabled: bool, enabled: bool) -> None:
+    """Apply a change of `enabled` to the live status now, not on the next tick."""
+    store = state.store
+    if was_enabled and not enabled:
+        if store.mark_disabled([device_id], utcnow()):
+            # A status change is written right away (plan 4.4). If that fails
+            # the store keeps it for the next flush.
+            with suppress(Exception):
+                store.flush(state.session_factory)
+    elif enabled and not was_enabled:
+        store.mark_enabled(device_id)
 
 
 @router.delete(
@@ -222,6 +239,9 @@ def delete_device(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
         if confirm_name != device.name:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "設備名稱不符，沒有刪除")
+        # A wake whose result could not be recorded would otherwise block this forever.
+        if request.app.state.wake.close_abandoned(session, device_id):
+            session.commit()
         running = session.scalar(
             select(func.count())
             .select_from(Task)

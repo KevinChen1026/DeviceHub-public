@@ -9,6 +9,7 @@ from typing import Annotated
 from fastapi import Header, HTTPException, Request, status
 from sqlalchemy import select
 
+from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
 from app.models import TOKEN_TYPE_AGENT, ApiToken, Device
 
@@ -42,6 +43,16 @@ def new_agent_token(device: Device) -> tuple[ApiToken, str]:
         token_prefix=token[:TOKEN_PREFIX_LENGTH],
     )
     return row, token
+
+
+def takes_agent(device: Device) -> bool:
+    """Whether an agent may report for this device.
+
+    Not the server itself (the server process collects about its own machine,
+    plan 10.2) and not agentless types such as a NAS. The same rule decides
+    who is issued a token on the 設定 page (api/settings.py `_token_refusal`).
+    """
+    return not device.is_server and device.device_type not in AGENTLESS_TYPES
 
 
 @dataclass(frozen=True)
@@ -90,7 +101,39 @@ def require_agent(
         if device is None or not device.enabled:
             log.warning("agent token for disabled device from %s", _client(request))
             raise HTTPException(status.HTTP_403_FORBIDDEN, "device is disabled")
+        if not takes_agent(device):
+            # Its token is from before the device was changed to the server or
+            # to an agentless type: accepting it would mix a second source of
+            # readings into this device's history.
+            log.warning(
+                "agent token %s… for device %d (%s), which has no agent, from %s",
+                row.token_prefix,
+                device.id,
+                "DeviceHub server" if device.is_server else device.device_type,
+                _client(request),
+            )
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "this device does not use an agent (it is the DeviceHub server or an "
+                "agentless type); revoke this token",
+            )
         return AgentIdentity(token_id=row.id, device_id=row.device_id)
+
+
+# Headers a reverse proxy adds. `tailscale serve` sets X-Forwarded-For and,
+# for a tagged node, Tailscale-* headers without a user login.
+_PROXY_HEADER_PREFIXES = ("x-forwarded-", "tailscale-")
+_PROXY_HEADERS = ("forwarded", "x-real-ip")
+
+
+def _proxy_headers(request: Request) -> list[str]:
+    return sorted(
+        {
+            name.lower()
+            for name in request.headers
+            if name.lower().startswith(_PROXY_HEADER_PREFIXES) or name.lower() in _PROXY_HEADERS
+        }
+    )
 
 
 def require_user(request: Request) -> str:
@@ -100,6 +143,20 @@ def require_user(request: Request) -> str:
 
     if not login:
         if settings.dev_user:
+            proxied = _proxy_headers(request)
+            if proxied:
+                # Came through `tailscale serve` (or another proxy): DEV_USER was
+                # left set on a machine that is reachable from the tailnet.
+                log.error(
+                    "DEV_USER bypass refused for a proxied request from %s (headers: %s); "
+                    "unset DEVICEHUB_DEV_USER on this machine",
+                    _client(request),
+                    ", ".join(proxied),
+                )
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED,
+                    "Tailscale identity required (DEV_USER does not apply to proxied requests)",
+                )
             return settings.dev_user
         log.warning("user request without Tailscale identity from %s", _client(request))
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Tailscale identity required")

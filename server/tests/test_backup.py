@@ -178,7 +178,143 @@ def test_only_the_newest_backups_are_kept(client):
     ]
 
 
+def test_backup_written_with_a_clock_that_went_back_is_kept(client):
+    clock = Clock(local(2026, 11, 14, 3, 30))
+    service = make_service(client, clock, backup_keep=2)
+    for _ in range(2):
+        service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+        clock.now += timedelta(days=1)
+
+    # The clock is a year behind (no RTC, no NTP yet): the new name sorts oldest.
+    clock.now = local(2025, 11, 14, 3, 30)
+    row, _ = service.run(BACKUP_MANUAL, DEV_USER)
+
+    assert row.status == BACKUP_SUCCEEDED
+    assert (backup_dir(client) / row.file_name).is_file()
+    # It takes one of the two places; the newest of the others keeps the other.
+    assert names(backup_dir(client)) == [
+        "devicehub-20251114-0330.db",
+        "devicehub-20261115-0330.db",
+    ]
+
+
+def test_prune_keeps_the_protected_file_even_with_keep_one(tmp_path):
+    for name in ("devicehub-20261114-0330.db", "devicehub-20261115-0330.db"):
+        (tmp_path / name).write_bytes(b"")
+    new = tmp_path / "devicehub-20200101-0000.db"
+    new.write_bytes(b"")
+
+    assert backup_module.prune(tmp_path, 1, protect=new) == 2
+    assert names(tmp_path) == [new.name]
+
+
+def test_snapshot_is_synced_before_its_rename(client, monkeypatch):
+    synced = []
+    real = backup_module.copy_database
+
+    def copy_database(source, target):
+        real(source, target)
+        synced.append(target.name)
+
+    monkeypatch.setattr(backup_module, "copy_database", copy_database)
+    row, _ = make_service(client, Clock(local(2026, 11, 14, 3, 30))).run(
+        BACKUP_SCHEDULED, BACKUP_SCHEDULER
+    )
+    # database.copy_database fsyncs the file it wrote before returning.
+    assert synced == [backup_module.TMP_NAME]
+    assert row.status == BACKUP_SUCCEEDED
+
+
 # ---------- second copy ----------
+
+
+def _hung_share(tmp_path):
+    """A copy directory whose mount check blocks until `release` is set."""
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    release = threading.Event()
+
+    def is_mount(_path: str) -> bool:
+        release.wait(30)
+        return True
+
+    return nas, release, is_mount
+
+
+def test_hung_copy_is_recorded_as_failed_and_does_not_block(client, tmp_path):
+    nas, release, is_mount = _hung_share(tmp_path)
+    clock = Clock(local(2026, 11, 14, 3, 30))
+    service = make_service(
+        client, clock, is_mount=is_mount, backup_copy_dir=nas, backup_copy_timeout_s=0.3
+    )
+    try:
+        started = time.monotonic()
+        row, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+        assert time.monotonic() - started < 5
+
+        assert (row.status, row.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
+        assert "0.3 秒" in row.error_message
+        (saved,) = rows(client)
+        assert (saved.status, saved.copy_status, saved.file_name) == (
+            BACKUP_SUCCEEDED,
+            COPY_FAILED,
+            row.file_name,
+        )
+        assert not service.running
+
+        # The next day: the local backup still happens; no second copy piles up.
+        clock.now += timedelta(days=1)
+        second, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+        assert (second.status, second.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
+        assert "上一次" in second.error_message
+        assert names(nas) == []
+    finally:
+        release.set()
+
+    # The stuck copy ends after all: its real outcome replaces the timeout note.
+    service._copy_job.done.wait(10)
+    first = rows(client)[0]
+    assert (first.copy_status, first.error_message) == (COPY_SUCCEEDED, None)
+    assert names(nas) == [first.file_name]
+
+
+def test_shutdown_stops_waiting_for_a_copy(client, tmp_path):
+    nas, release, is_mount = _hung_share(tmp_path)
+    service = make_service(
+        client,
+        Clock(local(2026, 11, 14, 3, 30)),
+        is_mount=is_mount,
+        backup_copy_dir=nas,
+        backup_copy_timeout_s=60,
+    )
+    got = []
+    runner = threading.Thread(target=lambda: got.append(service.run(BACKUP_MANUAL, DEV_USER)))
+    try:
+        runner.start()
+        deadline = time.monotonic() + 10
+        while service._copy_job is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        service.begin_shutdown()
+        assert service.wait(timeout=5)
+        runner.join(5)
+        ((row, _),) = got
+        assert (row.status, row.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
+        assert "停止" in rows(client)[0].error_message
+    finally:
+        release.set()
+    # After shutdown the late copy no longer writes to the database.
+    service._copy_job.done.wait(10)
+    assert "停止" in rows(client)[0].error_message
+
+
+def test_wait_gives_up_after_its_timeout(client):
+    service = make_service(client, Clock(local(2026, 11, 14, 3, 30)))
+    service._lock.acquire()
+    try:
+        assert service.wait(timeout=0.05) is False
+    finally:
+        service._lock.release()
+    assert service.wait(timeout=0.05) is True
 
 
 def test_copy_is_refused_when_the_directory_is_not_a_mount_point(client, tmp_path):
@@ -577,7 +713,16 @@ def cli_db(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVICEHUB_DB_PATH", str(db_file))
     monkeypatch.setenv("DEVICEHUB_HOST", "127.0.0.1")
     monkeypatch.setenv("DEVICEHUB_PORT", str(free_port()))
-    add = ("add-device", "DESKTOP", "--type", "desktop", "--location", "home")
+    add = (
+        "add-device",
+        "DESKTOP",
+        "--type",
+        "desktop",
+        "--location",
+        "home",
+        "--lan-ip",
+        "192.168.0.10",
+    )
     assert cli.main(list(add)) == 0
     return db_file
 
@@ -589,7 +734,16 @@ def take_backup(db_file) -> str:
 
 def test_restore_swaps_in_the_backup_and_keeps_the_old_database(cli_db, capsys):
     backup_file = take_backup(cli_db)
-    add = ("add-device", "LAPTOP", "--type", "laptop", "--location", "home")
+    add = (
+        "add-device",
+        "LAPTOP",
+        "--type",
+        "laptop",
+        "--location",
+        "home",
+        "--lan-ip",
+        "192.168.0.11",
+    )
     assert cli.main(list(add)) == 0
     assert device_names(cli_db) == ["DESKTOP", "LAPTOP"]
     # What a server that was killed leaves beside the database.
@@ -602,10 +756,10 @@ def test_restore_swaps_in_the_backup_and_keeps_the_old_database(cli_db, capsys):
     out = capsys.readouterr().out
     assert "integrity ok" in out and "before-restore" in out
     assert device_names(cli_db) == ["DESKTOP"]
+    # One self-contained file: nothing it needs is in a -wal beside it.
     kept = sorted(p.name for p in cli_db.parent.glob("devicehub.db.before-restore-*"))
-    assert len(kept) == 3
-    assert kept[1] == kept[0] + "-shm" and kept[2] == kept[0] + "-wal"
-    # The old files moved as a set: none of them is left to mix with the restored one.
+    assert len(kept) == 1
+    # None of the old -wal / -shm is left to mix with the restored database.
     assert not cli_db.with_name("devicehub.db-wal").exists()
     assert not cli_db.with_name("devicehub.db-shm").exists()
     assert device_names(cli_db.parent / kept[0]) == ["DESKTOP", "LAPTOP"]
@@ -632,7 +786,10 @@ def test_restore_upgrades_an_older_backup_on_next_start(cli_db, tmp_path):
     command.upgrade(config, "0008")
 
     assert cli.main(["restore", str(old)]) == 0
-    assert cli.main(["list"]) == 0  # migrates, as the server does on startup
+    # The admin commands do not upgrade on their own (the server does on start).
+    assert cli.main(["list"]) == 1
+    assert cli.main(["migrate"]) == 0
+    assert cli.main(["list"]) == 0
 
     with closing(sqlite3.connect(cli_db)) as conn:
         assert conn.execute("SELECT count(*) FROM backups").fetchone() == (0,)
