@@ -20,7 +20,7 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 - 備份：剛寫好的備份不會被自己的清理刪掉；NAS 複製有逾時（`DEVICEHUB_BACKUP_COPY_TIMEOUT_S`），掛載卡住不再拖住後續備份與關機。
 - 安全性：請求 body 上限 64 KB（`DEVICEHUB_MAX_BODY_BYTES`）；關閉 `/docs`、`/redoc`、`/openapi.json`；加上 CSP 等安全標頭；`DEVICEHUB_HOST` 不是 loopback 一律拒絕啟動；關閉 uvicorn access log。
 - `devicehub-admin add-device`／`set-device` 套用與設定頁相同的驗證；`revoke-token` 至少要 6 個字元的前綴，有歧義時不動作。
-- systemd unit：等待 `time-sync.target`，加上 `MemoryHigh=384M`、`MemoryMax=512M`。更新後要重新複製 unit 檔並 `daemon-reload`。
+- systemd unit：等待 `time-sync.target`，加上 `MemoryHigh=384M`、`MemoryMax=512M`。更新後要重新複製 unit 檔並 `daemon-reload`。**注意：Pi 的核心預設關閉記憶體 cgroup，要另外開啟，這兩個上限才會生效**（見 `docs/deployment.md` 的已知限制）。
 - **區網 IP**：不再接受 `0.0.0.0`、`::`、群播位址與 `255.255.255.255`（`devicehub-admin` 套用同一組規則）；WOL 廣播位址的規則不變。
 - **設定 API**：`PUT /api/settings/devices/{id}` 維持整筆取代（省略的欄位會被重設為預設值），現在明確寫在模型說明與 `docs/deployment.md`；Dashboard 與 `devicehub-admin` 本來就送完整欄位。
 - **安裝程式下載**：`build-agent-installer.ps1 -Upload` 先以 `.part` 暫存名稱上傳、傳完再改名，上傳到一半不會被當成最新版；伺服器只認完整的 `DeviceHub-Agent-Setup-<版本>.exe`，版本以數字比較（0.10.0 高於 0.9.0）。
@@ -73,9 +73,10 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 
 - **睡眠**：`POST /api/devices/{id}/sleep`，建立任務、經 SSH 送出 `sleep`，等到設備離線（連續兩次探測失敗）才算成功。已離線就不送指令；逾時記為「結果不明」而不是失敗；指令送出但設備仍在回應記為 `blocked_by_app`。
 - **檢查控制通道**：`POST /api/devices/{id}/power/check` 送 `ping`，確認回的是 powerctl 的 `ok`。若 ssh 連得上但回的不是 `ok`，代表 `authorized_keys` 沒有綁 forced command，會明確警告。
+- **已知問題**：桌機端 `powerctl.ps1` 的關機用 `shutdown /s /t 20`，`/t` 大於 0 隱含 `/f`（2026-11-30 實測：未存檔的記事本被直接關掉），所以「被擋住才確認強制」的流程在桌機上不會觸發，關機會丟未存檔資料。伺服器端的流程以假設備驗證過、是對的；修法待決定（規劃書 14.3）。
 - **關機**：`POST /api/devices/{id}/shutdown`。整個過程是同一個任務，`phase` 欄位標示位置：倒數（`countdown`，取消窗口開著）→ 等待（`waiting`）→ 被擋住（`blocked`，任務狀態 `awaiting_confirmation`）→ 強制（`forcing`）。倒數 20 秒與取消窗口 17 秒（畫面顯示 15 秒）移植自 `power_bot`。
 - **取消關機**：`POST /api/devices/{id}/shutdown/abort`，對設備下 `abort` 並判讀為已取消、沒有待處理（太晚）、失敗、逾時、設備無回應。只有真的取消成功才結束執行中的任務；太晚的取消不會讓任務謊稱已取消。不論關機是誰發起的都能取消。
-- **強制關機**：`POST /api/devices/{id}/shutdown/force`，只有「等待確認」中的關機才接受（其他狀態與重複點擊回 409）。以資料庫狀態為準：確認與逾時放棄只會發生其中一個，任務若已不在等待狀態絕不會送出 `shutdown-force`。預設不丟資料：強制關機一定是使用者按了才送出。
+- **強制關機**：`POST /api/devices/{id}/shutdown/force`，只有「等待確認」中的關機才接受（其他狀態與重複點擊回 409）。以資料庫狀態為準：確認與逾時放棄只會發生其中一個，任務若已不在等待狀態絕不會送出 `shutdown-force`。設計意圖是不預設丟資料：伺服器端只有使用者按了確認才會送出強制關機。**但這只在桌機的關機真的可以被程式擋住時才有意義；以目前的 `powerctl.ps1`（`/t 20` 隱含 `/f`）桌機根本不會被擋住，關機本身就已經是強制的（見下一條已知問題）。**
 - 新的任務種類 `shutdown`、錯誤代碼 `aborted`（任務狀態 `cancelled`）與 `confirmation_expired`；新的操作紀錄 `shutdown_requested`、`shutdown_aborted`、`shutdown_forced`。`.env` 新增 `DEVICEHUB_SHUTDOWN_TIMEOUT_S`、`DEVICEHUB_CONFIRM_WINDOW_S`、`DEVICEHUB_FORCE_TIMEOUT_S`。
 - 伺服器重啟時，等待確認中的關機會被標為中斷。測試會比對伺服器的倒數秒數與 `powerctl.ps1` 的 `$ShutdownGraceSeconds`。
 - **一台設備一次一個遠端任務**：睡眠與喚醒互斥（409）；共用的規則放在 `core/taskguard.py`，喚醒也改用它。

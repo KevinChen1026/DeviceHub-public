@@ -224,11 +224,13 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 
 ### 關機的流程
 
+> **已知問題（2026-11-30 實測）：目前的「關機」會強制結束桌機上的程式，未存檔的資料會遺失。** `powerctl.ps1` 用 `shutdown /s /t 20`，而 `/t` 大於 0 時 Windows 會隱含 `/f`，所以下面第 3 點「被程式擋住」在這份腳本下不會發生。Discord 機器人的 `/shutdown` 也是同樣的行為。修正之前，有未存檔資料時不要按關機（睡眠不受影響）。詳見規劃書 14.3 與 `docs/code-review-2026-11.md` 的 P1-7。
+
 按「關機」要先確認。流程與 `power_bot` 的 `/shutdown` 相同，整個過程是**同一個任務**：
 
 1. **倒數（約 15 秒可取消）：** 桌機開始 20 秒倒數。畫面顯示還剩幾秒可以按「取消關機」。實際接受取消的窗口是 17 秒，告訴你的是 15 秒，多出的兩秒留給按下到指令抵達桌機的時間，這個落差是刻意的。
 2. **等待：** 過了取消窗口，等設備離線（最多 `DEVICEHUB_SHUTDOWN_TIMEOUT_S` 秒）。離線就成功。
-3. **被程式擋住：** 還在線代表有程式（例如有未存檔檔案）阻擋了關機。任務進入「等待確認」，畫面出現紅色的「強制關機（未存檔資料會遺失）」。**強制關機一定要你按了才會送出**，預設不會丟掉未存檔的資料。確認時限 `DEVICEHUB_CONFIRM_WINDOW_S`（預設 300 秒），逾時就放棄，設備維持運作，可以重新關機。
+3. **被程式擋住：** 還在線代表有程式（例如有未存檔檔案）阻擋了關機。任務進入「等待確認」，畫面出現紅色的「強制關機（未存檔資料會遺失）」。**伺服器端只有你按了確認才會送出強制關機**。但這一步只在桌機的關機可以被程式擋住時才會發生，以目前的 `powerctl.ps1` 不會（見上面的已知問題），所以現在實際上沒有這道保護。確認時限 `DEVICEHUB_CONFIRM_WINDOW_S`（預設 300 秒），逾時就放棄，設備維持運作，可以重新關機。
 4. **取消：** 倒數中或被擋住時都可以按「取消關機」（它是對設備下的指令，不論關機是誰發起的）。結果只會是四種：已取消、沒有待處理的關機（太晚了，倒數已結束，關機照常進行，任務不會謊稱已取消）、失敗、逾時（結果不明）。
 
 倒數的 20 秒寫在桌機的 `powerctl.ps1`（`$ShutdownGraceSeconds`），伺服器端的常數在 `core/power.py` 的 `SHUTDOWN_GRACE_S`，**兩邊要一致**；有測試會比對這個數字，改了其中一邊測試會失敗。
@@ -463,6 +465,8 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 | `restore` 說伺服器還在執行 | `sudo systemctl stop devicehub-api`；確定已停止卻還是被拒絕，表示有別的程式佔用 `DEVICEHUB_PORT` |
 
 ## 已知限制
+
+- **Pi 的記憶體上限預設沒有作用**：systemd unit 設了 `MemoryHigh=384M` 與 `MemoryMax=512M`，但 Raspberry Pi 的核心預設關閉記憶體 cgroup（開機參數有 `cgroup_disable=memory`），所以這兩個上限不會執行，`systemctl show devicehub-api -p MemoryCurrent` 也會顯示 `[not set]`。伺服器平常約用 110 MB，沒有立即風險，但發生記憶體洩漏時不會被限制在 512 MB。確認方法：`cat /sys/fs/cgroup/cgroup.controllers` 沒有 `memory`。要開啟，在 `/boot/firmware/cmdline.txt` 的**同一行結尾**加上 `cgroup_enable=memory cgroup_memory=1`（先備份；這個檔案只能有一行）並重新開機，之後 `MemoryCurrent` 會有數字。這個做法尚未在這台 Pi 上驗證。查看實際用量：`ps -o rss,vsz,cmd -p $(systemctl show -p MainPID --value devicehub-api)`（`rss` 單位是 KB）。
 
 - **信任邊界**：Pi 上任何本機程序都能連 `127.0.0.1:8000`，並自行帶上 `Tailscale-User-Login` header 冒用身分；伺服器無法分辨那是 `tailscale serve` 加的還是別人加的。因此 Pi 上的本機帳號與程序都被視為 Dashboard 的使用者，等同 `DEVICEHUB_ALLOWED_USERS` 裡的人。Pi 只有單一使用者時不成問題；不要在 Pi 上放不信任的帳號或服務。
 - **設定 API 的 `PUT` 是整筆取代，而且要送完整欄位**：`PUT /api/settings/devices/{id}` 少任何一個欄位都會回 422 並列出缺的欄位，不會默默把它重設。Dashboard 與 `devicehub-admin` 每次都送完整欄位；自己呼叫 API 只改一項時，先 `GET` 再把整筆送回去。

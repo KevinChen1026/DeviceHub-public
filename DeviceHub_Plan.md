@@ -1475,6 +1475,7 @@ Pi：
 -   [ ] 確認 CPU 溫度與系統碟寫入速率讀得到（目前只以模擬 Pi 5 的測試檔驗證）。
 -   [ ] 設定 NAS 掛載，確認複本成功。
 -   [ ] 確認 Pi 5 是否 24 小時常駐，以及電源是否穩定。
+-   [ ] **開啟 Pi 的記憶體 cgroup，讓 `MemoryHigh`／`MemoryMax` 真的生效：** 2026-12-01 在 Pi 上實測：`systemctl show devicehub-api -p MemoryCurrent` 回 `[not set]`，`/proc/cmdline` 有韌體預設的 `cgroup_disable=memory`，`/sys/fs/cgroup/cgroup.controllers` 只有 `cpuset cpu io pids`、沒有 `memory`。所以 unit 裡的 `MemoryHigh=384M` 與 `MemoryMax=512M` 目前**沒有作用**（systemd 接受設定，但核心沒有記帳）。伺服器實際用量約 108 MB（RSS 110832 KB），所以沒有立即風險。做法（未驗證）：備份 `/boot/firmware/cmdline.txt` 後，在**同一行的結尾**加上 `cgroup_enable=memory cgroup_memory=1`（檔案只能有一行，換行會讓 Pi 開不了機），重新開機（會短暫中斷 Dashboard、Tailscale 與 Discord 機器人），再用 `cat /sys/fs/cgroup/cgroup.controllers` 確認出現 `memory`、`systemctl show devicehub-api -p MemoryCurrent` 有數字，才算成功。建議在下面「跑滿一週」開始之前做。
 -   [ ] 跑滿一週：沒有異常重啟、記憶體用量在 `MemoryMax=512M` 之內、讀出 microSD 一週的寫入量（決定是否改用 SSD，見 4.4）。
 -   [ ] 確認 `power_bot` 在 Pi 上的執行方式（systemd 或其他）與 `DISCORD_TOKEN` 的保存位置；`bot.py`、`powerlogic.py` 與桌機的 `powerctl.ps1` 一起更新。
 
@@ -1537,6 +1538,7 @@ Pi：
 測試：
 
 -   [x] 以假的 `ssh` 測試睡眠、控制通道檢查與關機的所有流程與逾時，不連真機；另以假的 `ssh` 執行檔測試子程序的參數、逾時與錯誤輸出。
+-   [ ] **修正關機不是優雅關機（P1-7，2026-11-30 實測確認）：** `powerctl.ps1` 的 `shutdown` 用 `shutdown /s /t 20`，`/t` 大於 0 隱含 `/f`，桌機上未存檔的記事本倒數後被直接關掉，所以「被擋住才確認強制」的流程目前不會觸發，而且 Web 與 Discord 的關機都會丟未存檔資料。選項：（A）腳本自己倒數 20 秒再 `shutdown /s /t 0`，`abort` 改成取消那個倒數，保留整套流程（建議）；（B）直接 `/t 0`，沒有取消窗口；（C）維持現狀並拿掉強制關機。要先實測 `/t 0` 是否真的可被程式擋住。決定與實測前，有未存檔資料時不要按關機。
 -   [ ] 實機驗收：四種操作各一次，並與桌機 `powerctl.log` 對照。
 
 完成標準：

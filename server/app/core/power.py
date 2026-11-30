@@ -737,8 +737,11 @@ class PowerService(TaskRecorder):
                 "設備目前沒有回應，不需要關機，沒有送出指令",
                 REASON_ALREADY_OFFLINE,
             )
-        # Graceful, no /f: a program with unsaved data may block it. Losing that
-        # data is only ever what the user confirmed below, never the default.
+        # The intent is a graceful shutdown that a program with unsaved data can
+        # block, so that losing the data is only ever what the user confirmed
+        # below. Whether it really can be blocked depends on powerctl.ps1: with
+        # `shutdown /s /t 20` Windows implies /f and nothing is ever blocked (plan
+        # 14.3, code review P1-7).
         failed = await self._send(target, CMD_SHUTDOWN, "關機")
         if failed is not None:
             return failed
