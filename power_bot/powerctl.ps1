@@ -9,8 +9,8 @@
     允許的指令：
         ping            - 連通性測試，不動電源（驗證 forced command 有沒有接對）
         sleep           - 進入睡眠
-        shutdown        - 優雅關機：腳本自己倒數 20 秒，再 shutdown /s /t 0，
-                          有未存檔資料的程式可以擋下來
+        shutdown        - 關機：倒數 20 秒，倒數中可以用 abort 取消；倒數結束會直接
+                          關閉程式，未存檔的資料會遺失（見 $ShutdownGraceSeconds 的說明）
         shutdown-force  - 強制關機，未存檔資料會遺失（graceful 被擋時的逃生出口）
         abort           - 取消倒數中的關機
 #>
@@ -27,20 +27,13 @@ $LogFile = 'C:\powerctl\powerctl.log'
 # 否則連線會在回應送出前就被切斷，bot 端會誤判成執行失敗。
 $ActionDelaySeconds = 3
 
-# 優雅關機前的倒數秒數，由本腳本自己倒數（見 Start-ShutdownCountdown）。
-# 不能把這個數字交給 shutdown.exe 的 /t：/t 大於 0 時 Windows 會隱含 /f，
-# 未存檔的程式會被直接結束（2026-11-30 在桌機實測確認）。
+# 關機的倒數秒數（shutdown.exe /t），也就是 abort 來得及取消的時間。
+# 注意：/t 大於 0 時 Windows 會隱含 /f，倒數結束後未存檔的程式會被直接結束，
+# 不會被擋住（2026-11-30 在桌機實測確認）。所以倒數期間按取消是唯一的保護；
+# 這個行為與 Discord 機器人一直以來相同，決定接受（個人使用，2026-12-01）。
 # 必須與 Pi 端 server/app/core/power.py 的 SHUTDOWN_GRACE_S、
 # power_bot/bot.py 的 SHUTDOWN_GRACE 一致；有測試比對。
 $ShutdownGraceSeconds = 20
-
-# 倒數進行中的標記檔。存在代表倒數還沒結束、也還沒被取消。倒數程序（時間到）與
-# abort（使用者取消）都要先把它刪掉才算數；檔案只能被刪一次，所以兩者只有一方
-# 會成功，不會出現「說取消了、卻還是關機」。
-$PendingFile = 'C:\powerctl\shutdown.pending'
-
-# 標記檔超過這個年紀就視為殘留（例如倒數期間主機當機重開），不再當成可取消的倒數。
-$PendingMaxAgeSeconds = $ShutdownGraceSeconds + 40
 
 
 # ------------------------------------------------------------
@@ -98,56 +91,6 @@ function Invoke-Detached {
 
 
 # ------------------------------------------------------------
-# 關機倒數（本腳本自己做）
-# ------------------------------------------------------------
-
-# 把倒數標記檔刪掉。回傳 $true 的只有「真的刪到」的那一個呼叫者。
-function Remove-PendingCountdown {
-    try {
-        Remove-Item -LiteralPath $PendingFile -ErrorAction Stop
-        return $true
-    } catch {
-        return $false
-    }
-}
-
-# 是否有一個還在進行的倒數（標記檔存在，而且不是殘留的舊檔）。
-function Test-PendingCountdown {
-    try {
-        $age = ((Get-Date) - (Get-Item -LiteralPath $PendingFile -ErrorAction Stop).LastWriteTime).TotalSeconds
-        return ($age -le $PendingMaxAgeSeconds)
-    } catch {
-        return $false
-    }
-}
-
-# 開始倒數：寫標記檔，再開一個獨立程序等 $ShutdownGraceSeconds 秒；時間到若標記檔
-# 還在（沒被 abort 取消）就執行 shutdown /s /t 0。/t 0 不隱含 /f，有未存檔資料的
-# 程式可以擋住關機（2026-12-01 在桌機實測確認）。
-# 獨立程序用 Win32_Process.Create 建立，與 Invoke-Detached 一樣不會在 ssh 連線
-# 結束時被一起結束；本函式立刻回傳，讓 exit code 來得及送回 Pi。
-function Start-ShutdownCountdown {
-    Set-Content -LiteralPath $PendingFile -Value (Get-Date -Format 'o') -Encoding ascii
-    # -EncodedCommand：程式碼經 Base64 傳遞，不必處理巢狀引號。
-    $code = @"
-Start-Sleep -Seconds $ShutdownGraceSeconds
-try { Remove-Item -LiteralPath '$PendingFile' -ErrorAction Stop } catch { exit 0 }
-try { Add-Content -LiteralPath '$LogFile' -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  countdown over: shutdown /s /t 0') -Encoding utf8 } catch { }
-cmd.exe /c "shutdown.exe /s /t 0 >nul 2>&1"
-"@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
-    $line = "powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded"
-    $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
-        -Arguments @{ CommandLine = $line }
-    if ($result.ReturnValue -ne 0) {
-        # 沒有倒數程序，標記檔就不該留著，否則 abort 會「取消」一個不存在的倒數。
-        Remove-PendingCountdown | Out-Null
-        throw "Win32_Process.Create failed rc=$($result.ReturnValue)"
-    }
-}
-
-
-# ------------------------------------------------------------
 # 主流程
 # ------------------------------------------------------------
 
@@ -178,17 +121,15 @@ switch -CaseSensitive ($cmd) {
     }
 
     'shutdown' {
-        Write-AuditLog "shutdown (graceful, countdown $ShutdownGraceSeconds s by this script)"
-        # 優雅關機：倒數結束才送 shutdown /s /t 0（不隱含 /f），有未存檔資料的
-        # 程式可以擋下來，避免遠端誤關造成資料遺失。倒數由腳本自己做，原因見
-        # $ShutdownGraceSeconds 的註解。
-        # 被擋住時機器會停在「應用程式阻止關機」畫面，Pi 端輪詢會發現主機
-        # 仍在線並提供「強制關機」升級選項，對應下面的 shutdown-force。
-        try {
-            Start-ShutdownCountdown
-        } catch {
-            Write-AuditLog "shutdown failed: $($_.Exception.Message)"
-            [Console]::Error.WriteLine('shutdown failed')
+        Write-AuditLog 'shutdown (graceful)'
+        # 這裡沒有寫 /f，但 /t 大於 0 時 Windows 會隱含 /f：倒數結束後有未存檔
+        # 資料的程式也會被直接結束，不會跳出「應用程式阻止關機」畫面。所以
+        # 「被擋住 → 提供強制關機」這條路在桌機上不會發生（下面的 shutdown-force
+        # 仍可用於真的被擋住的情況）。要避免丟資料只能在倒數中 abort。
+        Invoke-Quiet "shutdown.exe /s /t $ShutdownGraceSeconds"
+        if ($LASTEXITCODE -ne 0) {
+            Write-AuditLog "shutdown failed rc=$LASTEXITCODE"
+            [Console]::Error.WriteLine("shutdown failed rc=$LASTEXITCODE")
             exit 1
         }
         Write-Output 'ok'
@@ -199,10 +140,8 @@ switch -CaseSensitive ($cmd) {
         Write-AuditLog 'shutdown (FORCED)'
         # 逃生出口：強制結束所有程式，未存檔的資料會遺失。
         # 只在 graceful 被擋下之後、由使用者在 Discord 明確點擊才會送出。
-        # 先取消本腳本還沒結束的倒數，否則倒數結束後會再送一次關機。
-        Remove-PendingCountdown | Out-Null
-        # 再取消可能還掛著的關機（例如卡在「應用程式阻止關機」畫面），否則這次
-        # 會被「已有關機排程」擋掉。沒有待處理關機時 /a 會回 1116，屬正常情況，忽略。
+        # 先取消可能還掛著的優雅關機倒數，否則這次會被「已有關機排程」擋掉。
+        # 沒有待處理關機時 /a 會回 1116，屬正常情況，忽略。
         Invoke-Quiet 'shutdown.exe /a'
         Invoke-Quiet "shutdown.exe /s /f /t $ActionDelaySeconds"
         if ($LASTEXITCODE -ne 0) {
@@ -223,21 +162,6 @@ switch -CaseSensitive ($cmd) {
         #   1 = 其他失敗（stderr 帶原因）
         # 不能把非 0 一律當成「沒有待處理」：倒數在最後一兩秒時取消不了，
         # 呼叫端必須能分辨「取消成功」與「來不及」。
-        #
-        # 倒數期間（本腳本的倒數）：把標記檔刪掉就取消了。倒數程序若搶先一步刪掉
-        # 它，刪不到的這邊就不算取消，往下試 shutdown /a。
-        # 倒數結束後 shutdown /s /t 0 已經送出，標記檔已不在：改試 shutdown /a
-        # （關機卡在「應用程式阻止關機」畫面時有機會取消；沒有待處理的關機回 1116）。
-        if (Test-PendingCountdown) {
-            if (Remove-PendingCountdown) {
-                Write-AuditLog 'abort: countdown cancelled'
-                Write-Output 'ok'
-                exit 0
-            }
-        } else {
-            # 殘留的舊標記檔，清掉。
-            Remove-PendingCountdown | Out-Null
-        }
         Invoke-Quiet 'shutdown.exe /a'
         $abortRc = $LASTEXITCODE
         if ($abortRc -eq 0) {
@@ -297,10 +221,7 @@ switch -CaseSensitive ($cmd) {
 
 5. bot 端對應把 SLEEP_CMD 改成字串 "sleep"（不再是整串 rundll32 指令）。
 
-6. 關機倒數由本腳本自己做：C:\powerctl 要允許這個帳號寫入（記錄檔 powerctl.log
-   已經需要；倒數期間另外會有標記檔 shutdown.pending，倒數結束或取消就刪除）。
-
-7. 若要 /shutdown 之後還能用 WoL 喚醒，記得在桌機處理 S5 喚醒：
+6. 若要 /shutdown 之後還能用 WoL 喚醒，記得在桌機處理 S5 喚醒：
    BIOS 開啟 Wake on Magic Packet、網卡內容的電源管理允許喚醒，
    並關閉快速啟動（powercfg /hibernate off 已順帶處理掉快速啟動）。
 #>

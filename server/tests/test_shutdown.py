@@ -84,20 +84,6 @@ def test_the_countdown_matches_the_one_in_powerctl():
     assert f"$ShutdownGraceSeconds = {SHUTDOWN_GRACE_S}" in script
 
 
-def test_powerctl_never_hands_the_countdown_to_shutdown_exe():
-    # `shutdown /s /t N` with N above 0 implies /f: programs with unsaved data are
-    # killed instead of blocking the shutdown (found on the desktop, 2026-11-30;
-    # code review P1-7). Only `/t 0` lets a program block it (2026-12-01), so the
-    # script counts down itself and then sends /t 0.
-    from pathlib import Path
-
-    script = (Path(__file__).parents[2] / "power_bot" / "powerctl.ps1").read_text(encoding="utf-8")
-    assert "/s /t $ShutdownGraceSeconds" not in script
-    assert "shutdown.exe /s /t 0" in script
-    # The only other shutdown.exe call that shuts down is the forced one.
-    assert script.count("/s /f /t") == 1
-
-
 def test_powerctl_keeps_its_file_format():
     # CLAUDE.md: UTF-8 with a BOM and CRLF line ends. Windows PowerShell 5.1 reads a
     # BOM-less file as ANSI and the Chinese comments and messages break.
