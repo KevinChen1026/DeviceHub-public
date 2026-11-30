@@ -7,6 +7,7 @@ from app.models.base import Base, UTCDateTime
 
 ACTION_WOL = "wol"
 ACTION_SLEEP = "sleep"
+ACTION_SHUTDOWN = "shutdown"
 
 SOURCE_WEB = "web"
 
@@ -50,6 +51,24 @@ class Task(Base):
     # a wake; probe_offline / already_offline for a sleep.
     success_reason: Mapped[str | None] = mapped_column(String(32))
     # Why it did not succeed: timeout / send_failed / ssh_failed / ssh_timeout /
-    # blocked_by_app / interrupted / internal_error.
+    # blocked_by_app / aborted / confirmation_expired / interrupted / internal_error.
     error_code: Mapped[str | None] = mapped_column(String(32))
     result_message: Mapped[str | None] = mapped_column(String(255))
+
+    # Where a multi-step task is (a shutdown: countdown / waiting / blocked /
+    # forcing), kept in params so no column is needed.
+    @property
+    def phase(self) -> str | None:
+        return (self.params or {}).get("phase")
+
+    # When the window shown for that phase ends (the abort window, the time to
+    # confirm a forced shutdown), or None.
+    @property
+    def phase_until(self) -> datetime | None:
+        raw = (self.params or {}).get("phase_until")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            return None

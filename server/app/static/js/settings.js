@@ -497,6 +497,9 @@ const AUDIT_LABEL = {
   wake_requested: "喚醒",
   sleep_requested: "睡眠",
   power_check: "檢查控制通道",
+  shutdown_requested: "關機",
+  shutdown_aborted: "取消關機",
+  shutdown_forced: "強制關機",
 };
 
 const auditRows = document.getElementById("audit-rows");

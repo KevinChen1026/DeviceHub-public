@@ -14,6 +14,11 @@ AUDIT_WAKE_REQUESTED = "wake_requested"
 # Power actions over SSH (plan 6.2): who asked for what, and the control-channel check.
 AUDIT_SLEEP_REQUESTED = "sleep_requested"
 AUDIT_POWER_CHECK = "power_check"
+# Shutdown: asked for, cancelled during its countdown (or after it was blocked),
+# and forced after a program blocked it.
+AUDIT_SHUTDOWN_REQUESTED = "shutdown_requested"
+AUDIT_SHUTDOWN_ABORTED = "shutdown_aborted"
+AUDIT_SHUTDOWN_FORCED = "shutdown_forced"
 
 
 def record(

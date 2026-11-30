@@ -61,10 +61,14 @@
         <div>
           <button type="button" class="button is-primary" id="wake">喚醒</button>
           <button type="button" class="button" id="sleep" hidden>睡眠</button>
+          <button type="button" class="button is-danger" id="shutdown" hidden>關機</button>
+          <button type="button" class="button" id="shutdown-abort" hidden>取消關機</button>
+          <button type="button" class="button is-danger" id="shutdown-force" hidden>強制關機（未存檔資料會遺失）</button>
           <button type="button" class="button" id="power-check" hidden>檢查控制通道</button>
         </div>
         <p class="section-note" id="wake-status" role="status"></p>
         <p class="section-note" id="sleep-status" role="status" hidden></p>
+        <p class="section-note" id="shutdown-status" role="status" hidden></p>
         <p class="section-note" id="check-status" role="status" hidden></p>
       </section>
 

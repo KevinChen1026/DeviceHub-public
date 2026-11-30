@@ -5,137 +5,39 @@ connection opens. The last group runs the real SshRunner against a fake `ssh`
 executable (a small script) to check what is actually passed to the subprocess.
 """
 
-import asyncio
-import functools
 import json
 import os
 import stat
 import sys
-import threading
 import time
 
 import pytest
 from fastapi.testclient import TestClient
+from power_fakes import (
+    SECRET,
+    WRITE,
+    FakeSsh,
+    Network,
+    audit,
+    check,
+    desktop,
+    finished,
+    run_async,
+    sleep,
+)
 from sqlalchemy import select
 
 from app.core.power import ACTIONS, SshRunner, SshTarget
 from app.core.powerlogic import SshResult
 from app.main import create_app
-from app.models import AuditLog, Task
+from app.models import Task
 from conftest import Admin, make_settings
 
-
-def run_async(test):
-    """The suite has no async plugin: run an async test body on its own loop."""
-
-    @functools.wraps(test)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(test(*args, **kwargs))
-
-    return wrapper
-
-
-WRITE = {"X-DeviceHub-Request": "1"}
-MAC = "AA:BB:CC:DD:EE:FF"
-SECRET = "SECRET-FROM-SSH-STDERR 192.168.0.250 /home/kevin/.ssh/id_power"
-
-
-class Network:
-    """Stands in for the LAN: answers probes as scripted."""
-
-    def __init__(self) -> None:
-        self.probes = 0
-        self.up = True
-        # When set, answers are taken from here (then `up`), whatever happens.
-        self.script: list[bool] = []
-
-    async def probe(self, host: str, port: int, timeout: float) -> bool:
-        self.probes += 1
-        if self.script:
-            return self.script.pop(0)
-        return self.up
-
-
-class FakeSsh:
-    """Stands in for SshRunner: records every call, answers as scripted."""
-
-    def __init__(self, network: Network) -> None:
-        self.network = network
-        self.calls: list[tuple[str, str, str]] = []
-        self.result = SshResult(0, "ok")
-        # The device is up until the sleep is sent; then it is offline.
-        self.goes_offline = True
-        self.release = threading.Event()
-        self.release.set()
-
-    async def run(self, target: SshTarget, action: str, timeout: float | None = None):
-        self.calls.append((target.user, target.host, action))
-        while not self.release.is_set():
-            await asyncio.sleep(0.01)
-        if action == "sleep" and self.result.ok and self.goes_offline:
-            self.network.up = False
-        return self.result
-
-
-@pytest.fixture
-def power_client(tmp_path):
-    key = tmp_path / "id_power"
-    key.write_text("not a real key")
-    settings = make_settings(
-        tmp_path,
-        ssh_key_path=key,
-        sleep_timeout_s=30,
-        power_probe_interval_s=0.01,
-        wol_timeout_s=30,
-        wol_probe_interval_s=0.01,
-    )
-    with TestClient(create_app(settings)) as client:
-        network = Network()
-        power = client.app.state.power
-        power.probe = network.probe
-        power.ssh = FakeSsh(network)
-        client.app.state.wake.probe = network.probe
-        client.app.state.wake.send = lambda mac, broadcast: None
-        client.app.state.wake.packet_gap_s = 0
-        client.network = network
-        client.ssh = power.ssh
-        yield client
-
-
-def _desktop(client, **fields) -> int:
-    values = {
-        "network_location": "home",
-        "lan_ip": "192.168.0.123",
-        "mac_address": MAC,
-        "probe_port": 22,
-        "wol_enabled": True,
-        "power_control": "ssh",
-        "ssh_user": "kevin",
-    }
-    values.update(fields)
-    return Admin(client).add_device("DESKTOP", "desktop", **values)
-
-
-def _sleep(client, device_id):
-    return client.post(f"/api/devices/{device_id}/sleep", headers=WRITE)
-
-
-def _check(client, device_id):
-    return client.post(f"/api/devices/{device_id}/power/check", headers=WRITE)
-
-
-def _finished(client, task_id) -> dict:
-    for _ in range(300):
-        task = client.get(f"/api/tasks/{task_id}").json()
-        if task["status"] not in ("pending", "running", "awaiting_confirmation"):
-            return task
-        time.sleep(0.02)
-    raise AssertionError(f"task {task_id} did not finish")
-
-
-def _audit(client, action):
-    with client.app.state.session_factory() as session:
-        return session.scalars(select(AuditLog).where(AuditLog.action == action)).all()
+_desktop = desktop
+_sleep = sleep
+_check = check
+_finished = finished
+_audit = audit
 
 
 # ---------- sleep ----------

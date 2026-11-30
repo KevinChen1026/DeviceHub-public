@@ -119,15 +119,15 @@ function agentCell(d) {
 }
 
 function powerCell(d) {
-  // Waking and sleeping work from here; shutdown (plan 14.3) is not wired in yet.
+  // Waking, sleeping and shutting down all work from here (plan 14.3).
   const viaSsh = d.power_control === "ssh";
   const how = viaSsh
     ? d.sleep_problem
-      ? `睡眠：${d.sleep_problem}`
-      : "睡眠：SSH 控制通道已設定"
+      ? `睡眠與關機：${d.sleep_problem}`
+      : "睡眠與關機：SSH 控制通道已設定"
     : "睡眠與關機：未設定";
   if (d.wol_enabled) return cell("電源通道", "可喚醒", "", "Wake-on-LAN 已啟用", how);
-  if (viaSsh && !d.sleep_problem) return cell("電源通道", "可睡眠", "", how);
+  if (viaSsh && !d.sleep_problem) return cell("電源通道", "可睡眠、關機", "", how);
   return cell("電源通道", "尚未接上", "", how);
 }
 
@@ -599,17 +599,18 @@ function renderWake() {
 
 function scheduleWake() {
   clearTimeout(wakeTimer);
-  if (wakeActive() || sleepActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
+  if (wakeActive() || sleepActive() || shutdownActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
 }
 
 /** Latest wake of this device. */
 async function loadWake() {
-  const wasActive = wakeActive() || sleepActive();
+  const wasActive = wakeActive() || sleepActive() || shutdownActive();
   try {
     const body = await getJson(`/api/tasks?device_id=${deviceId}&limit=20`);
     noteServerTime(body.server_time);
     wakeTask = body.tasks.find((task) => task.action === "wol") ?? null;
     sleepTask = body.tasks.find((task) => task.action === "sleep") ?? null;
+    shutdownTask = body.tasks.find((task) => task.action === "shutdown") ?? null;
     // Someone else's wake is under way: an old failure message no longer applies.
     if (wakeActive()) setWakeError(null);
     if (sleepActive()) setSleepError(null);
@@ -618,9 +619,10 @@ async function loadWake() {
   }
   renderWake();
   renderSleep();
+  renderShutdown();
   scheduleWake();
-  // The device just came up or went to sleep (or did not): the status record has news.
-  if (wasActive && !wakeActive() && !sleepActive()) loadSlow();
+  // The device just came up, went to sleep or off (or did not): the status record has news.
+  if (wasActive && !wakeActive() && !sleepActive() && !shutdownActive()) loadSlow();
 }
 
 wakeButton.addEventListener("click", async () => {
@@ -682,7 +684,7 @@ function renderSleep() {
 
   const active = sleepActive();
   const problem = device.sleep_problem;
-  const busy = active || sleepSending || wakeActive() || wakeSending;
+  const busy = active || sleepSending || wakeActive() || wakeSending || shutdownActive() || shutdownSending;
   sleepButton.disabled = busy || Boolean(problem);
   sleepButton.title = problem ?? "";
   sleepButton.textContent = active || sleepSending ? "睡眠中…" : "睡眠";
@@ -750,10 +752,181 @@ checkButton.addEventListener("click", async () => {
   renderSleep();
 });
 
+// ---------- shutdown (SSH power control, plan 6.2) ----------
+
+const shutdownButton = document.getElementById("shutdown");
+const abortButton = document.getElementById("shutdown-abort");
+const forceButton = document.getElementById("shutdown-force");
+const shutdownStatus = document.getElementById("shutdown-status");
+
+let shutdownTask = null;
+let shutdownError = null;
+let shutdownErrorTimer = null;
+let shutdownSending = false;
+let abortSending = false;
+let forceSending = false;
+// How long a ssh timeout of the shutdown command may leave the cancel button up:
+// the countdown could be running on the device without the task knowing.
+const UNSURE_CANCEL_MS = 30_000;
+
+/** A message that stays for a while (an answer to a click), then goes. */
+function setShutdownNote(message) {
+  clearTimeout(shutdownErrorTimer);
+  shutdownError = message;
+  if (message) {
+    shutdownErrorTimer = setTimeout(() => {
+      shutdownError = null;
+      renderShutdown();
+    }, WAKE_ERROR_MS);
+  }
+}
+
+function shutdownActive() {
+  return shutdownTask !== null && TASK_ACTIVE.has(shutdownTask.status);
+}
+
+/** The shutdown command may have gone out although the task could not tell. */
+function shutdownUnsure() {
+  if (shutdownTask === null || shutdownTask.error_code !== "ssh_timeout" || !shutdownTask.completed_at) return false;
+  return serverNow() - new Date(shutdownTask.completed_at) < UNSURE_CANCEL_MS;
+}
+
+/** Whole seconds until `iso`, by the server's clock; null without one. */
+function secondsUntil(iso) {
+  if (!iso) return null;
+  return Math.max(0, Math.ceil((new Date(iso) - serverNow()) / 1000));
+}
+
+function shutdownText() {
+  const task = shutdownTask;
+  // The answer to a click (e.g. "too late to cancel") stays up for a few seconds
+  // and is not wiped by the next poll, but a shutdown waiting for the user's
+  // decision is always shown: the forced-shutdown button belongs to its warning.
+  if (shutdownError && task?.status !== "awaiting_confirmation") return shutdownError;
+  if (!task) return "經 SSH 送出關機指令，設備有 20 秒倒數，可以在倒數中取消。";
+  if (task.status === "awaiting_confirmation") {
+    const left = secondsUntil(task.phase_until);
+    return [
+      "關機被程式阻擋（可能有未存檔的檔案）。強制關機會直接結束所有程式，未存檔的內容會遺失。",
+      left === null ? null : ` 還有 ${left} 秒可以決定。`,
+    ].filter(Boolean).join("");
+  }
+  if (TASK_ACTIVE.has(task.status)) {
+    if (task.phase === "countdown") {
+      const left = secondsUntil(task.phase_until);
+      return left > 0 ? `關機倒數中，還有 ${left} 秒可以取消。` : "已超過可取消時間，關機執行中…";
+    }
+    if (task.phase === "waiting") return "已超過可取消時間，等待設備關機…";
+    if (task.phase === "forcing") return "正在強制關機…";
+    return "正在送出關機指令…";
+  }
+  return null; // finished: shown as a record below
+}
+
+function renderShutdown() {
+  const viaSsh = device?.power_control === "ssh";
+  shutdownButton.hidden = !viaSsh;
+  shutdownStatus.hidden = !viaSsh;
+  const active = shutdownActive();
+  const awaiting = shutdownTask?.status === "awaiting_confirmation";
+  abortButton.hidden = !viaSsh || !(active || shutdownUnsure());
+  forceButton.hidden = !viaSsh || !awaiting;
+  if (!viaSsh) return;
+
+  const problem = device.sleep_problem;
+  const busy = active || shutdownSending || sleepActive() || wakeActive() || wakeSending;
+  shutdownButton.disabled = busy || Boolean(problem);
+  shutdownButton.title = problem ?? "";
+  shutdownButton.textContent = active || shutdownSending ? "關機中…" : "關機";
+  abortButton.disabled = abortSending || Boolean(device.power_problem);
+  abortButton.textContent = abortSending ? "取消中…" : "取消關機";
+  forceButton.disabled = forceSending;
+
+  const text = shutdownText();
+  if (text !== null) {
+    setText(shutdownStatus, text);
+  } else if (problem) {
+    setText(shutdownStatus, `無法關機：${problem}`);
+  } else {
+    syncChildren(
+      shutdownStatus,
+      el("span", { className: "num" }, dayClock(shutdownTask.completed_at ?? shutdownTask.requested_at)),
+      ` · ${shutdownTask.result_message ?? ""}`,
+    );
+  }
+}
+
+/** POST to a power route; the parsed body, or an Error with the server's reason. */
+async function postPower(path) {
+  const response = await fetch(`${api}${path}`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+  return body;
+}
+
+shutdownButton.addEventListener("click", async () => {
+  if (shutdownSending) return;
+  // The most serious button here: confirmed first, and what is at stake is said.
+  const ok = window.confirm(
+    `關閉「${device.name}」？\n\n設備會先倒數 20 秒，倒數中可以取消。\n有未存檔資料的程式可能會擋住關機，那時會再問你要不要強制關機。`,
+  );
+  if (!ok) return;
+  shutdownSending = true;
+  setShutdownNote(null);
+  renderShutdown();
+  try {
+    shutdownTask = await postPower("/shutdown");
+  } catch (error) {
+    setShutdownNote(`無法關機：${error.message}`);
+  } finally {
+    shutdownSending = false;
+  }
+  renderShutdown();
+  scheduleWake();
+});
+
+abortButton.addEventListener("click", async () => {
+  if (abortSending) return;
+  abortSending = true;
+  renderShutdown();
+  try {
+    const body = await postPower("/shutdown/abort");
+    // Not "cancelled" unless it really was: the server words the answer.
+    setShutdownNote(body.message);
+  } catch (error) {
+    setShutdownNote(`無法取消：${error.message}`);
+  } finally {
+    abortSending = false;
+  }
+  renderShutdown();
+  loadWake();
+});
+
+forceButton.addEventListener("click", async () => {
+  if (forceSending) return;
+  const ok = window.confirm(
+    `強制關閉「${device.name}」？\n\n會直接結束設備上所有的程式，沒有存檔的內容會遺失，無法復原。`,
+  );
+  if (!ok) return;
+  forceSending = true;
+  renderShutdown();
+  try {
+    shutdownTask = await postPower("/shutdown/force");
+    setShutdownNote(null);
+  } catch (error) {
+    setShutdownNote(`無法強制關機：${error.message}`);
+  } finally {
+    forceSending = false;
+  }
+  renderShutdown();
+  scheduleWake();
+});
+
 // Counts the wait up between polls.
 setInterval(() => {
   if (wakeActive()) renderWake();
   if (sleepActive()) renderSleep();
+  if (shutdownActive() || shutdownUnsure()) renderShutdown();
 }, 1000);
 
 // ---------- wiring ----------
@@ -784,6 +957,7 @@ function render(d) {
   renderInfo(d);
   renderWake();
   renderSleep();
+  renderShutdown();
 }
 
 function markRange() {

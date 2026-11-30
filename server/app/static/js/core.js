@@ -59,7 +59,7 @@ export const TYPE_LABEL = {
   raspberry_pi: "Raspberry Pi",
 };
 
-export const ACTION_LABEL = { wol: "喚醒", sleep: "睡眠" };
+export const ACTION_LABEL = { wol: "喚醒", sleep: "睡眠", shutdown: "關機" };
 
 export const TASK_STATUS_LABEL = {
   pending: "等待中",

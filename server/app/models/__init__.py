@@ -36,10 +36,13 @@ from app.models.metric import Metric
 from app.models.rollup import BUCKET_1D, BUCKET_5M, MetricRollup
 from app.models.status import DeviceStatus
 from app.models.task import (
+    ACTION_SHUTDOWN,
     ACTION_SLEEP,
     ACTION_WOL,
     ACTIVE_TASK_STATUSES,
     SOURCE_WEB,
+    TASK_AWAITING_CONFIRMATION,
+    TASK_CANCELLED,
     TASK_FAILED,
     TASK_RUNNING,
     TASK_SUCCEEDED,
@@ -49,6 +52,7 @@ from app.models.task import (
 from app.models.token import TOKEN_TYPE_AGENT, TOKEN_TYPE_SERVICE, ApiToken
 
 __all__ = [
+    "ACTION_SHUTDOWN",
     "ACTION_SLEEP",
     "ACTION_WOL",
     "ACTIVE_TASK_STATUSES",
@@ -78,6 +82,8 @@ __all__ = [
     "POWER_CONTROL_SSH",
     "SOURCE_WEB",
     "SSH_USER",
+    "TASK_AWAITING_CONFIRMATION",
+    "TASK_CANCELLED",
     "TASK_FAILED",
     "TASK_RUNNING",
     "TASK_SUCCEEDED",

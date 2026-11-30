@@ -26,6 +26,11 @@ class TaskOut(BaseModel):
     # interrupted / internal_error
     error_code: str | None
     result_message: str | None
+    # Where a multi-step task is: for a shutdown countdown / waiting / blocked /
+    # forcing; null for the others.
+    phase: str | None
+    # When the window shown for that phase ends (cancel window, time to confirm).
+    phase_until: datetime | None
 
 
 class TaskListOut(BaseModel):
@@ -37,5 +42,15 @@ class PowerCheckOut(BaseModel):
     """The answer to a control-channel check (a ping over SSH)."""
 
     ok: bool
+    # A fixed sentence; what ssh printed stays in the server log.
+    message: str
+
+
+class AbortOut(BaseModel):
+    """The answer to a request to cancel a shutdown."""
+
+    # aborted / nothing_pending / failed / unknown, or offline when the device
+    # did not answer and nothing was sent.
+    outcome: str
     # A fixed sentence; what ssh printed stays in the server log.
     message: str

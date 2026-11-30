@@ -87,6 +87,13 @@ class Settings(BaseSettings):
     # the ConnectTimeout of 10.
     ssh_timeout_s: float = Field(default=20, gt=10)
     sleep_timeout_s: float = Field(default=40, gt=0)
+    # Shutdown (plan 6.2): after the countdown and the cancel window, how long a
+    # device that is still up is waited for; how long the user has to confirm a
+    # forced shutdown; how long a forced one is waited for. The countdown itself
+    # (20 s) and the cancel window (17 s) belong to powerctl.ps1: core/power.py.
+    shutdown_timeout_s: float = Field(default=60, gt=0)
+    confirm_window_s: float = Field(default=300, gt=0)
+    force_timeout_s: float = Field(default=45, gt=0)
     # Seconds between probes while waiting for a device to go offline.
     power_probe_interval_s: float = Field(default=3, gt=0)
 

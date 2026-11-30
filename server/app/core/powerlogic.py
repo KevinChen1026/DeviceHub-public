@@ -57,6 +57,18 @@ def interpret_abort(result: SshResult) -> AbortOutcome:
     return AbortOutcome.FAILED
 
 
+def abort_message(outcome: AbortOutcome) -> str:
+    """What the dashboard says about a cancel request. Only a cancel that really
+    happened may be called one."""
+    if outcome is AbortOutcome.ABORTED:
+        return "已取消關機。"
+    if outcome is AbortOutcome.NOTHING_PENDING:
+        return "沒有待處理的關機：倒數可能已經結束，設備正在關機或已關機。"
+    if outcome is AbortOutcome.UNKNOWN:
+        return "取消指令逾時，無法確認取消是否成功，請看設備目前的狀態。"
+    return "取消失敗，關機可能仍會執行（原因在伺服器記錄）。"
+
+
 def failure_message(label: str, result: SshResult) -> str:
     """Why an action failed, for the task record. A timeout means the result is
     not known, which must not be worded as a failure. Nothing from ssh's own

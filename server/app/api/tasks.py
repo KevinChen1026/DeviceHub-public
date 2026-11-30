@@ -1,4 +1,5 @@
-"""Remote tasks: start a wake or a sleep and read what happened (plan 6.1, 6.2, 7.2)."""
+"""Remote tasks: wake, sleep and shut down a device, and read what happened
+(plan 6.1, 6.2, 7.2)."""
 
 import asyncio
 from typing import Annotated
@@ -11,7 +12,7 @@ from app.core.power import PowerUnavailable
 from app.core.timeutil import utcnow
 from app.core.wake import WakeUnavailable
 from app.models import SOURCE_WEB, Device, Task
-from app.schemas.task import PowerCheckOut, TaskListOut, TaskOut
+from app.schemas.task import AbortOut, PowerCheckOut, TaskListOut, TaskOut
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -75,6 +76,79 @@ async def sleep_device(device_id: int, request: Request, response: Response, use
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
     if not created:
         response.status_code = status.HTTP_200_OK
+    name = await asyncio.to_thread(_device_name, request, device_id)
+    return _out(task, name)
+
+
+@router.post(
+    "/devices/{device_id}/shutdown",
+    response_model=TaskOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_dashboard_write)],
+)
+async def shutdown_device(
+    device_id: int, request: Request, response: Response, user: User
+) -> TaskOut:
+    """Shut a device down over the SSH control channel, gracefully.
+
+    A countdown of 20 seconds starts on the device; until about 17 seconds in,
+    POST .../shutdown/abort cancels it. A program with unsaved data can block
+    the shutdown: the task then waits (status awaiting_confirmation) for
+    POST .../shutdown/force. 202 with the new task; 200 with the unfinished one
+    when a shutdown of this device is already running; 409 when the device is
+    not set up for it or another task of it is running.
+    """
+    try:
+        task, created = await request.app.state.power.request_shutdown(device_id, user, SOURCE_WEB)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found") from None
+    except PowerUnavailable as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    name = await asyncio.to_thread(_device_name, request, device_id)
+    return _out(task, name)
+
+
+@router.post(
+    "/devices/{device_id}/shutdown/abort",
+    response_model=AbortOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+async def abort_shutdown(device_id: int, request: Request, user: User) -> AbortOut:
+    """Cancel a shutdown that is counting down (or blocked), whoever started it.
+
+    Always a 200 with what happened: aborted, nothing_pending (too late: the
+    countdown is over), failed, unknown (timed out) or offline (the device does
+    not answer, so nothing was sent).
+    """
+    try:
+        result = await request.app.state.power.abort(device_id, user)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found") from None
+    except PowerUnavailable as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
+    return AbortOut(outcome=result.outcome, message=result.message)
+
+
+@router.post(
+    "/devices/{device_id}/shutdown/force",
+    response_model=TaskOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_dashboard_write)],
+)
+async def force_shutdown(device_id: int, request: Request, user: User) -> TaskOut:
+    """Confirm a forced shutdown. Unsaved data of the programs on the device is lost.
+
+    Only a shutdown that a program blocked (status awaiting_confirmation) can be
+    forced; 409 otherwise, a second click included.
+    """
+    try:
+        task = await request.app.state.power.confirm_force(device_id, user)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found") from None
+    except PowerUnavailable as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
     name = await asyncio.to_thread(_device_name, request, device_id)
     return _out(task, name)
 

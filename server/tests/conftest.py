@@ -111,3 +111,31 @@ def full_settings(body: dict) -> dict:
 
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def power_client(tmp_path):
+    """A server whose power service has a fake LAN and a fake ssh, and a key file."""
+    from power_fakes import FakeSsh, Network
+
+    key = tmp_path / "id_power"
+    key.write_text("not a real key")
+    settings = make_settings(
+        tmp_path,
+        ssh_key_path=key,
+        sleep_timeout_s=30,
+        power_probe_interval_s=0.01,
+        wol_timeout_s=30,
+        wol_probe_interval_s=0.01,
+    )
+    with TestClient(create_app(settings)) as client:
+        network = Network()
+        power = client.app.state.power
+        power.probe = network.probe
+        power.ssh = FakeSsh(network)
+        client.app.state.wake.probe = network.probe
+        client.app.state.wake.send = lambda mac, broadcast: None
+        client.app.state.wake.packet_gap_s = 0
+        client.network = network
+        client.ssh = power.ssh
+        yield client
