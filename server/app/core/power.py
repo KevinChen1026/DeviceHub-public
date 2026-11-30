@@ -114,6 +114,8 @@ TIMEOUT = "timeout"
 
 # What the task says while a program blocks the shutdown and the user decides.
 BLOCKED_MESSAGE = "關機被程式阻擋（可能有未存檔的檔案），等待確認是否強制關機"
+# What the task says once the time to confirm has run out.
+EXPIRED_MESSAGE = "關機被程式阻擋，且沒有在時限內收到確認，已放棄。設備仍在運作，可以重新關機"
 NOTHING_TO_CANCEL = "設備目前沒有回應，沒有可取消的關機。"
 
 
@@ -719,8 +721,12 @@ class PowerService(TaskRecorder):
             if task.status == TASK_RUNNING:
                 return True
             if task.status == TASK_AWAITING_CONFIRMATION:
+                # All of it in this one transaction: between this and the runner's
+                # final write the task must not read "failed" with the old
+                # "waiting for confirmation" sentence.
                 task.status = TASK_FAILED
                 task.error_code = ERROR_CONFIRMATION_EXPIRED
+                task.result_message = EXPIRED_MESSAGE
                 task.completed_at = utcnow()
             return False
 
@@ -774,7 +780,7 @@ class PowerService(TaskRecorder):
         if not await asyncio.to_thread(self._forced_confirmed, task_id):
             return Outcome(
                 TASK_FAILED,
-                "關機被程式阻擋，且沒有在時限內收到確認，已放棄。設備仍在運作，可以重新關機",
+                EXPIRED_MESSAGE,
                 error_code=ERROR_CONFIRMATION_EXPIRED,
             )
 

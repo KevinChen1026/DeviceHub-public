@@ -24,7 +24,12 @@ from power_fakes import (
 )
 from sqlalchemy import select
 
-from app.core.power import ABORT_WINDOW_DISPLAY_S, ABORT_WINDOW_S, SHUTDOWN_GRACE_S
+from app.core.power import (
+    ABORT_WINDOW_DISPLAY_S,
+    ABORT_WINDOW_S,
+    EXPIRED_MESSAGE,
+    SHUTDOWN_GRACE_S,
+)
 from app.core.powerlogic import SshResult
 from app.models import Task
 
@@ -367,6 +372,23 @@ def test_an_unconfirmed_shutdown_is_given_up_and_the_device_left_alone(power_cli
     # Too late to confirm; the device is free again for another task.
     assert force(power_client, device_id).status_code == 409
     assert sleep(power_client, device_id).status_code == 202
+
+
+def test_an_expired_confirmation_is_closed_in_a_single_step(power_client):
+    # Closing the task and the sentence that says why are one write. Done in two,
+    # the dashboard could show "failed" next to the old "waiting for confirmation"
+    # sentence for a moment (it did, under load: found by a flaky test).
+    device_id = desktop(power_client)
+    awaiting = _awaiting(power_client, device_id)  # the runner is still waiting (30 s)
+    assert power_client.app.state.power._forced_confirmed(awaiting["id"]) is False
+    with power_client.app.state.session_factory() as session:
+        task = session.get(Task, awaiting["id"])
+        assert (task.status, task.error_code, task.result_message) == (
+            "failed",
+            "confirmation_expired",
+            EXPIRED_MESSAGE,
+        )
+        assert task.completed_at is not None
 
 
 # ---------- a forced shutdown never follows anything but a confirmation ----------
