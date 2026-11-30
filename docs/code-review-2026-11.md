@@ -302,7 +302,7 @@
 | 項目 | 在哪裡驗證 |
 |---|---|
 | `shutdown /s /t 20` 是否強制結束有未存檔內容的程式（P1-7） | 桌機。**已確認：會強制結束**（2026-11-30）。手動 `/t 0` 可被擋住，但由腳本送出的 `/t 0` 實測也直接關閉（2026-12-01）；**決定接受，維持 `/t 20`，不再追查** |
-| `C:\powerctl` 的實際 ACL | 桌機：`icacls C:\powerctl` |
+| `C:\powerctl` 的實際 ACL | 桌機：`icacls C:\powerctl`。確認與收緊的步驟已寫在 `docs/deployment.md` 第 9 節「桌機端的檔案權限」，**尚未在桌機確認** |
 | repo 的 `power_bot/` 與 Pi 上 `/home/kevin/power` 實際執行的版本是否一致 | Pi |
 | 服務是否可能先於 NTP 校時啟動 | Pi 開機順序 |
 | tagged 節點經 `tailscale serve` 是否不帶身分 header（影響 P2-15） | tailnet |

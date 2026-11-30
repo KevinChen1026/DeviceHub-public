@@ -187,6 +187,62 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 
 照 `power_bot/powerctl.ps1` 檔尾的「安裝說明」做（`powercfg /hibernate off`、`C:\powerctl\powerctl.ps1`、`authorized_keys` 那一行、`administrators_authorized_keys` 的 ACL）。**公鑰要用下一步在 Pi 上為 DeviceHub 另外產生的那把**，不要與 `power_bot` 共用同一把：之後 Bot 改成呼叫後端時，才能單獨撤掉舊的。
 
+### 桌機端的檔案權限
+
+`powerctl.ps1` 是由 sshd 以 SSH 使用者的身分執行的，而且它能讓電腦關機或睡眠。**誰能修改這個腳本，誰就能用那個使用者的身分執行任意指令**，所以目標是：只有管理員能改 `C:\powerctl`，SSH 使用者只能讀、能寫記錄檔。（審查報告推測 `C:\powerctl` 可能繼承了「Authenticated Users 可修改」，**尚未在桌機確認**，下面第 1 步就是確認它。）以下指令都在**桌機**上執行，第 2 步以後要用系統管理員身分開啟 PowerShell。
+
+1. **先看現況（只讀，不改任何東西）**
+
+   ```powershell
+   icacls C:\powerctl
+   icacls C:\powerctl\powerctl.ps1
+   ```
+
+   正常的結果只有 `NT AUTHORITY\SYSTEM` 和 `BUILTIN\Administrators` 有完全控制（`F`），其他帳號最多唯讀（`R`、`RX`）。如果看到 `BUILTIN\Users`、`Everyone` 或 `NT AUTHORITY\Authenticated Users` 帶有 `W`、`M` 或 `F`，代表一般帳號可以改腳本，要做第 2 步。
+
+2. **收緊權限**
+
+   ```powershell
+   icacls C:\powerctl /inheritance:r
+   icacls C:\powerctl /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+   ```
+
+   第一行移除從上層資料夾繼承來的權限，第二行只給 SYSTEM 與 Administrators 完全控制。**做之前先確認你目前的帳號是管理員**（`net localgroup Administrators` 看得到你的帳號），否則收緊之後你自己也改不了這個資料夾。
+
+3. **看 SSH 使用者是不是管理員，決定要不要多給權限**
+
+   `net localgroup Administrators` 列出的帳號就是管理員。
+
+   - **SSH 使用者是管理員**（`power_bot` 用的 `kevin` 多半是）：第 2 步就夠了，Administrators 已經包含他，可以讀腳本、寫記錄檔。
+   - **SSH 使用者不是管理員**：他必須讀得到腳本、寫得進記錄檔，但不能改腳本。把 `kevin` 換成實際的帳號：
+
+     ```powershell
+     icacls C:\powerctl /grant "kevin:(OI)(CI)RX"
+     icacls C:\powerctl\powerctl.log /grant "kevin:M"
+     ```
+
+     記錄檔寫不進去不會讓腳本失敗（記錄失敗會被吞掉），但事後查不到每次操作的紀錄，所以不要省略第二行。
+
+4. **SSH 使用者是管理員時，`authorized_keys` 的位置與權限**
+
+   管理員帳號的 sshd 不讀 `~\.ssh\authorized_keys`，而是讀 `C:\ProgramData\ssh\administrators_authorized_keys`。**放錯檔案會出現「金鑰明明是對的卻一直要密碼」的症狀。** 這個檔案的權限也要收緊，太寬的話 sshd 會拒絕使用它：
+
+   ```powershell
+   icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r
+   icacls C:\ProgramData\ssh\administrators_authorized_keys /grant "Administrators:F" /grant "SYSTEM:F"
+   ```
+
+5. **驗證**
+
+   - 再跑一次第 1 步的 `icacls C:\powerctl`，確認只剩預期的帳號。
+   - 在 Dashboard 的設備頁按「檢查控制通道」，回「控制通道正常」代表 SSH 使用者讀得到腳本、通道沒被權限弄壞。
+   - 按一次睡眠（或在倒數中取消的關機），然後看 `C:\powerctl\powerctl.log` 有沒有新增一行；沒有的話就是記錄檔的寫入權限不對。
+
+**兩個提醒**
+
+- **腳本要保持 UTF-8 含 BOM、CRLF。** 把檔案複製過去最安全；用記事本另存、或從網頁複製貼上，可能弄丟 BOM，中文註解與訊息會亂碼。
+- **不需要處理執行原則，也不需要 `Unblock-File`。** `authorized_keys` 那一行用的是 `-ExecutionPolicy Bypass`。
+
 ### Pi 端
 
 1. 產生專用金鑰（沒有密碼短語，因為是服務自己用；權限要收緊）：

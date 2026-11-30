@@ -1485,7 +1485,7 @@ Pi：
 -   [ ] 確認桌機實際區網 IP，修正 `power_bot` 中 `.105`／`.106` 不一致的問題（見 2.4）。
 -   [ ] 在路由器為桌機設定 DHCP 保留。
 -   [ ] 確認 `power_bot` 的 SSH 控制通道正常（`/status` 顯示「控制通道正常」）。
--   [ ] 確認有程式阻擋關機時 `shutdown /s /t 20` 的實際行為、`C:\powerctl` 的權限（`icacls`）、`rundll32 SetSuspendState` 是否進入睡眠而非休眠。
+-   [ ] 確認有程式阻擋關機時 `shutdown /s /t 20` 的實際行為（已確認：不會被擋住，會直接關閉程式，見 14.3）、`C:\powerctl` 的權限（`icacls`，步驟見 `docs/deployment.md` 第 9 節「桌機端的檔案權限」，**尚未在桌機確認**）、`rundll32 SetSuspendState` 是否進入睡眠而非休眠。
 -   [ ] 確認桌機的 Tailscale 連線、名稱、IP 與 ACL；開啟「Run unattended」（見 10.1）。
 -   [ ] 確認桌機已啟用並測試 Windows 遠端桌面。
 
