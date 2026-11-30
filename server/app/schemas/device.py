@@ -68,6 +68,10 @@ class DeviceDetailOut(DeviceOut):
     rdp_address: str | None
     wol_enabled: bool
     power_control: str
+    # Why sleep cannot be sent from here (not set up, no key...), or null when it can.
+    sleep_problem: str | None
+    # Why no power action at all can be sent (the control-channel check included).
+    power_problem: str | None
 
 
 class DeviceListOut(BaseModel):

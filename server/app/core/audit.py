@@ -11,6 +11,9 @@ CLI_ACTOR = "cli"
 # deleted with its device; this entry is not. The other actions are in
 # models/audit.py.
 AUDIT_WAKE_REQUESTED = "wake_requested"
+# Power actions over SSH (plan 6.2): who asked for what, and the control-channel check.
+AUDIT_SLEEP_REQUESTED = "sleep_requested"
+AUDIT_POWER_CHECK = "power_check"
 
 
 def record(

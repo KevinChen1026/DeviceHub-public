@@ -72,6 +72,8 @@ _FIELD_LABEL = {
     "wol_enabled": "允許 WOL",
     "enabled": "納入監控",
     "is_server": "DeviceHub 伺服器",
+    "power_control": "電源控制",
+    "ssh_user": "SSH 使用者",
 }
 
 # The partial unique index on devices.is_server (models/device.py).
@@ -95,6 +97,7 @@ def _out(device: Device) -> DeviceSettingsOut:
         is_server=device.is_server,
         takes_agent_token=takes_agent(device),
         power_control=device.power_control,
+        ssh_user=device.ssh_user,
         probe_target=probe_target(device),
         created_at=device.created_at,
         updated_at=device.updated_at,

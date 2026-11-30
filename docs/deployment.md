@@ -177,6 +177,64 @@ Pi 不需要安裝 Agent，由 DeviceHub 伺服器程序自己採集。只要告
 
 溫度或磁碟寫入沒有出現：代表那個檔案讀不到（例如不是在 Linux 上執行，或根目錄不在一般的區塊裝置上）。這時該項目留白，其他項目照常。
 
+## 9. 電源控制（睡眠，經 SSH）
+
+Dashboard 的設備頁可以讓桌機睡眠，做法沿用 `power_bot` 已驗證的 SSH 通道：Pi 以專用金鑰連到桌機，桌機端的 `authorized_keys` 把這把金鑰綁在 `powerctl.ps1` 上，所以這把金鑰只能做白名單裡的幾個動作，拿不到 shell。伺服器只送出固定的動作代號（`ping`、`sleep` 等），**不會**把任何使用者輸入放進 SSH 指令；ssh 印出的錯誤只寫在伺服器的記錄裡，不會回到瀏覽器。
+
+目前（0.7.0 第一步）能做的是**睡眠**與**檢查控制通道**；關機、取消與強制關機在後續步驟。`power_bot` 照常可用，兩者可以並存。
+
+### 桌機端
+
+照 `power_bot/powerctl.ps1` 檔尾的「安裝說明」做（`powercfg /hibernate off`、`C:\powerctl\powerctl.ps1`、`authorized_keys` 那一行、`administrators_authorized_keys` 的 ACL）。**公鑰要用下一步在 Pi 上為 DeviceHub 另外產生的那把**，不要與 `power_bot` 共用同一把：之後 Bot 改成呼叫後端時，才能單獨撤掉舊的。
+
+### Pi 端
+
+1. 產生專用金鑰（沒有密碼短語，因為是服務自己用；權限要收緊）：
+
+   ```bash
+   mkdir -p ~/devicehub/server/data/ssh && chmod 700 ~/devicehub/server/data/ssh
+   ssh-keygen -t ed25519 -N "" -C devicehub@pi5 -f ~/devicehub/server/data/ssh/id_ed25519_power
+   cat ~/devicehub/server/data/ssh/id_ed25519_power.pub
+   ```
+
+   把印出的公鑰貼到桌機的 `authorized_keys` 那一行。
+
+2. 記下桌機的主機金鑰。伺服器對主機金鑰一律嚴格檢查，沒記過的主機會被拒絕。**這一步要確認連到的真的是你的桌機**（在家裡的網路上做；指紋可以在桌機用 `ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub` 對照）：
+
+   ```bash
+   ssh-keyscan -t ed25519 192.168.0.123 >> ~/devicehub/server/data/ssh/known_hosts
+   ```
+
+3. 在 `.env` 加上（路徑換成實際位置）：
+
+   ```
+   DEVICEHUB_SSH_KEY_PATH=/home/kevin/devicehub/server/data/ssh/id_ed25519_power
+   DEVICEHUB_SSH_KNOWN_HOSTS_PATH=/home/kevin/devicehub/server/data/ssh/known_hosts
+   ```
+
+   `.env` 沒有設金鑰時，電源操作一律被拒絕（設備頁會說原因）。金鑰檔與 `server/data/` 都不會進 git。
+
+4. 重啟服務：`sudo systemctl restart devicehub-api`。
+
+### 在 Dashboard 啟用
+
+1. 「設定」頁編輯桌機，把「電源控制」選成「SSH」，填入 SSH 使用者（桌機上的 Windows 帳號）。睡眠需要有探測埠（填 22 即可），因為要靠探測確認設備真的離線。
+2. 開啟桌機的設備頁，按「**檢查控制通道**」：回「控制通道正常」才算接好。回「SSH 連得上，但回應不是 powerctl 的 ok」代表 `authorized_keys` 的 `command=` 沒有綁上，這把金鑰此時等於有 shell，請先修好。
+3. 按「睡眠」。設備離線後任務才算成功；指令送出但設備仍在回應會記成「可能被程式阻擋」；ssh 逾時記成「逾時」（結果不明，不是失敗）。
+
+也可以用指令設定：
+
+```bash
+uv run devicehub-admin set-device KEVIN-DESKTOP --power-control ssh --ssh-user kevin
+```
+
+### 規則
+
+- 同一台設備同時只能有一個遠端任務：睡眠進行中不能喚醒，喚醒進行中也不能睡眠（回 409 並說明）。
+- DeviceHub 伺服器本身（Pi）不能設定電源控制。
+- 每次睡眠與每次「檢查控制通道」都寫進設定頁的操作紀錄。
+- 逾時與秒數：`DEVICEHUB_SSH_TIMEOUT_S`（20）、`DEVICEHUB_SLEEP_TIMEOUT_S`（40），見 `.env.example`。
+
 ## 更新版本
 
 在筆電上 commit 並 push 之後，在 Pi 上執行：

@@ -1,4 +1,4 @@
-"""Remote tasks: start a Wake-on-LAN and read what happened (plan 6.1, 7.2)."""
+"""Remote tasks: start a wake or a sleep and read what happened (plan 6.1, 6.2, 7.2)."""
 
 import asyncio
 from typing import Annotated
@@ -7,10 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from sqlalchemy import select
 
 from app.core.auth import require_dashboard_write, require_user
+from app.core.power import PowerUnavailable
 from app.core.timeutil import utcnow
 from app.core.wake import WakeUnavailable
 from app.models import SOURCE_WEB, Device, Task
-from app.schemas.task import TaskListOut, TaskOut
+from app.schemas.task import PowerCheckOut, TaskListOut, TaskOut
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -51,6 +52,51 @@ async def wake_device(device_id: int, request: Request, response: Response, user
     # work stays off the loop (request() does its own in a thread too).
     name = await asyncio.to_thread(_device_name, request, device_id)
     return _out(task, name)
+
+
+@router.post(
+    "/devices/{device_id}/sleep",
+    response_model=TaskOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_dashboard_write)],
+)
+async def sleep_device(device_id: int, request: Request, response: Response, user: User) -> TaskOut:
+    """Put a device to sleep over the SSH control channel and track whether it goes.
+
+    202 with the new task; 200 with the unfinished one when a sleep of this
+    device is already running; 409 when it is not set up for it or another
+    task of it is running. Poll GET /api/tasks/{id} for the result.
+    """
+    try:
+        task, created = await request.app.state.power.request_sleep(device_id, user, SOURCE_WEB)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found") from None
+    except PowerUnavailable as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    name = await asyncio.to_thread(_device_name, request, device_id)
+    return _out(task, name)
+
+
+@router.post(
+    "/devices/{device_id}/power/check",
+    response_model=PowerCheckOut,
+    dependencies=[Depends(require_dashboard_write)],
+)
+async def check_power_channel(device_id: int, request: Request, user: User) -> PowerCheckOut:
+    """Send `ping` over the SSH control channel and report whether powerctl answered.
+
+    Changes nothing on the device. Takes up to about 15 seconds when the device
+    does not answer; the result is always a 200 with ok true or false.
+    """
+    try:
+        result = await request.app.state.power.check(device_id, user)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found") from None
+    except PowerUnavailable as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
+    return PowerCheckOut(ok=result.ok, message=result.message)
 
 
 @router.get("/tasks", response_model=TaskListOut)

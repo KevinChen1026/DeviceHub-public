@@ -119,9 +119,15 @@ function agentCell(d) {
 }
 
 function powerCell(d) {
-  // Waking works from here; sleep and shutdown (plan 6.2) are not wired in yet.
-  const how = d.power_control === "ssh" ? "睡眠與關機：設定為 SSH 通道，尚未接上" : "睡眠與關機：未設定";
+  // Waking and sleeping work from here; shutdown (plan 14.3) is not wired in yet.
+  const viaSsh = d.power_control === "ssh";
+  const how = viaSsh
+    ? d.sleep_problem
+      ? `睡眠：${d.sleep_problem}`
+      : "睡眠：SSH 控制通道已設定"
+    : "睡眠與關機：未設定";
   if (d.wol_enabled) return cell("電源通道", "可喚醒", "", "Wake-on-LAN 已啟用", how);
+  if (viaSsh && !d.sleep_problem) return cell("電源通道", "可睡眠", "", how);
   return cell("電源通道", "尚未接上", "", how);
 }
 
@@ -560,7 +566,9 @@ function wakeActive() {
 }
 
 function renderWake() {
-  document.getElementById("power-card").hidden = !device?.wol_enabled;
+  document.getElementById("power-card").hidden = !(device?.wol_enabled || device?.power_control === "ssh");
+  wakeButton.hidden = !device?.wol_enabled;
+  wakeStatus.hidden = !device?.wol_enabled;
   const active = wakeActive();
   const busy = active || wakeSending;
   wakeButton.disabled = busy;
@@ -591,25 +599,28 @@ function renderWake() {
 
 function scheduleWake() {
   clearTimeout(wakeTimer);
-  if (wakeActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
+  if (wakeActive() || sleepActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
 }
 
 /** Latest wake of this device. */
 async function loadWake() {
-  const wasActive = wakeActive();
+  const wasActive = wakeActive() || sleepActive();
   try {
     const body = await getJson(`/api/tasks?device_id=${deviceId}&limit=20`);
     noteServerTime(body.server_time);
     wakeTask = body.tasks.find((task) => task.action === "wol") ?? null;
+    sleepTask = body.tasks.find((task) => task.action === "sleep") ?? null;
     // Someone else's wake is under way: an old failure message no longer applies.
     if (wakeActive()) setWakeError(null);
+    if (sleepActive()) setSleepError(null);
   } catch {
     // Keep what is shown; the live poll reports a lost connection.
   }
   renderWake();
+  renderSleep();
   scheduleWake();
-  // The device just came up (or did not): the status record has news.
-  if (wasActive && !wakeActive()) loadSlow();
+  // The device just came up or went to sleep (or did not): the status record has news.
+  if (wasActive && !wakeActive() && !sleepActive()) loadSlow();
 }
 
 wakeButton.addEventListener("click", async () => {
@@ -631,9 +642,118 @@ wakeButton.addEventListener("click", async () => {
   scheduleWake();
 });
 
+// ---------- sleep and control-channel check (SSH power control, plan 6.2) ----------
+
+const sleepButton = document.getElementById("sleep");
+const sleepStatus = document.getElementById("sleep-status");
+const checkButton = document.getElementById("power-check");
+const checkStatus = document.getElementById("check-status");
+
+let sleepTask = null;
+let sleepError = null;
+let sleepErrorTimer = null;
+let sleepSending = false;
+// The last control-channel check: null before one, then {ok, message, at}.
+let checkResult = null;
+let checking = false;
+
+function setSleepError(message) {
+  clearTimeout(sleepErrorTimer);
+  sleepError = message;
+  if (message) {
+    sleepErrorTimer = setTimeout(() => {
+      sleepError = null;
+      renderSleep();
+    }, WAKE_ERROR_MS);
+  }
+}
+
+function sleepActive() {
+  return sleepTask !== null && TASK_ACTIVE.has(sleepTask.status);
+}
+
+function renderSleep() {
+  const viaSsh = device?.power_control === "ssh";
+  sleepButton.hidden = !viaSsh;
+  checkButton.hidden = !viaSsh;
+  sleepStatus.hidden = !viaSsh;
+  checkStatus.hidden = !viaSsh || checkResult === null;
+  if (!viaSsh) return;
+
+  const active = sleepActive();
+  const problem = device.sleep_problem;
+  const busy = active || sleepSending || wakeActive() || wakeSending;
+  sleepButton.disabled = busy || Boolean(problem);
+  sleepButton.title = problem ?? "";
+  sleepButton.textContent = active || sleepSending ? "睡眠中…" : "睡眠";
+  checkButton.disabled = checking || Boolean(device.power_problem);
+  checkButton.title = device.power_problem ?? "";
+  checkButton.textContent = checking ? "檢查中…" : "檢查控制通道";
+
+  if (sleepError) {
+    setText(sleepStatus, sleepError);
+  } else if (problem) {
+    setText(sleepStatus, `無法睡眠：${problem}`);
+  } else if (!sleepTask) {
+    setText(sleepStatus, "經 SSH 送出睡眠指令，並等到設備真的離線才算成功。");
+  } else if (active) {
+    const waited = Math.max(0, Math.round((serverNow() - new Date(sleepTask.started_at)) / 1000));
+    syncChildren(sleepStatus, "睡眠指令處理中，等待設備離線… ", el("span", { className: "num" }, `${waited} 秒`));
+  } else {
+    syncChildren(
+      sleepStatus,
+      el("span", { className: "num" }, dayClock(sleepTask.completed_at ?? sleepTask.requested_at)),
+      ` · ${sleepTask.result_message ?? ""}`,
+    );
+  }
+
+  if (checkResult !== null) {
+    syncChildren(checkStatus, el("span", { className: "num" }, dayClock(checkResult.at)), ` · ${checkResult.message}`);
+  }
+}
+
+sleepButton.addEventListener("click", async () => {
+  if (sleepSending) return;
+  // Sleeping a machine ends what is running on it, and any remote session.
+  if (!window.confirm(`讓「${device.name}」進入睡眠？\n正在使用它的遠端桌面會中斷。`)) return;
+  sleepSending = true;
+  setSleepError(null);
+  renderSleep();
+  try {
+    const response = await fetch(`${api}/sleep`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    sleepTask = body;
+  } catch (error) {
+    setSleepError(`無法睡眠：${error.message}`);
+  } finally {
+    sleepSending = false;
+  }
+  renderSleep();
+  scheduleWake();
+});
+
+checkButton.addEventListener("click", async () => {
+  if (checking) return;
+  checking = true;
+  renderSleep();
+  try {
+    const response = await fetch(`${api}/power/check`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    checkResult = { ok: body.ok, message: body.message, at: new Date().toISOString() };
+  } catch (error) {
+    checkResult = { ok: false, message: `無法檢查：${error.message}`, at: new Date().toISOString() };
+  } finally {
+    checking = false;
+  }
+  renderSleep();
+});
+
 // Counts the wait up between polls.
 setInterval(() => {
   if (wakeActive()) renderWake();
+  if (sleepActive()) renderSleep();
 }, 1000);
 
 // ---------- wiring ----------
@@ -663,6 +783,7 @@ function render(d) {
   renderRdp(d);
   renderInfo(d);
   renderWake();
+  renderSleep();
 }
 
 function markRange() {

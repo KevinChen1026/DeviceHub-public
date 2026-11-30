@@ -9,6 +9,7 @@ from app.core import status as st
 from app.core.auth import require_user
 from app.core.history import latest_disks, metric_series
 from app.core.monitor import expects_agent, host_port, probe_host, probe_target
+from app.core.power import power_problem, sleep_problem
 from app.core.state import LiveDevice
 from app.core.timeutil import utcnow
 from app.models import Device, StatusHistory
@@ -134,6 +135,8 @@ def device_detail(
         rdp_address=host_port(rdp_host, device.rdp_port) if rdp_host and device.rdp_port else None,
         wol_enabled=device.wol_enabled,
         power_control=device.power_control,
+        sleep_problem=sleep_problem(device, state.settings),
+        power_problem=power_problem(device, state.settings),
     )
 
 

@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 
 from sqlalchemy import Index, String, text
@@ -11,6 +12,16 @@ DEVICE_TYPES = ("desktop", "laptop", "nas", "raspberry_pi")
 LOCATION_HOME = "home"
 LOCATION_REMOTE = "remote"
 NETWORK_LOCATIONS = (LOCATION_HOME, LOCATION_REMOTE)
+
+# How the server puts a device to sleep or shuts it down (plan 6.2): not at all,
+# or over SSH to a forced powerctl.ps1.
+POWER_CONTROL_NONE = "none"
+POWER_CONTROL_SSH = "ssh"
+POWER_CONTROLS = (POWER_CONTROL_NONE, POWER_CONTROL_SSH)
+
+# What may be an SSH user: a Windows account name. No leading '-', so it can
+# never be read as an option; nothing a shell or ssh would treat specially.
+SSH_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 
 
 class Device(Base):
@@ -46,7 +57,7 @@ class Device(Base):
     wol_enabled: Mapped[bool] = mapped_column(default=False)
     probe_port: Mapped[int | None]
     rdp_port: Mapped[int | None]
-    power_control: Mapped[str] = mapped_column(String(16), default="none")  # none / ssh
+    power_control: Mapped[str] = mapped_column(String(16), default=POWER_CONTROL_NONE)
     ssh_user: Mapped[str | None] = mapped_column(String(64))
     enabled: Mapped[bool] = mapped_column(default=True)
     # The machine DeviceHub itself runs on: collected in-process, no agent, no

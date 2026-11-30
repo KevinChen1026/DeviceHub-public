@@ -93,6 +93,21 @@
       </label>
     </div>
 
+    <div class="form-grid">
+      <label class="field">
+        <span class="field-label">電源控制（睡眠、關機）</span>
+        <select name="power_control">
+          <option value="none">不使用</option>
+          <option value="ssh">SSH（經設備上的 powerctl）</option>
+        </select>
+      </label>
+      <label class="field" id="ssh-user-field" hidden>
+        <span class="field-label">SSH 使用者 <span class="req">必填</span></span>
+        <input name="ssh_user" class="num" placeholder="設備上的 Windows 帳號" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <p class="section-note">選 SSH 前，要先在設備上設定好 powerctl 與 authorized_keys，並在伺服器的 .env 設好 DEVICEHUB_SSH_KEY_PATH，詳見 docs/deployment.md。設定完到設備頁按「檢查控制通道」確認。</p>
+
     <div class="checks">
       <label class="check" data-show="home"><input type="checkbox" name="wol_enabled"> 允許 Wake-on-LAN</label>
       <label class="check"><input type="checkbox" name="enabled"> 納入監控</label>

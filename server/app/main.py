@@ -24,9 +24,11 @@ from app.core import dblock
 from app.core.backup import BackupService, backup_loop
 from app.core.http import BodySizeLimit, SecurityHeaders, validation_error
 from app.core.monitor import monitor_loop
+from app.core.power import PowerService
 from app.core.rollup import maintenance_loop
 from app.core.selfmon import SelfMonitor, self_monitor_loop
 from app.core.state import StateStore
+from app.core.taskguard import TaskGuard
 from app.core.wake import WakeService
 from app.database import (
     RESTORING,
@@ -131,7 +133,10 @@ async def _lifespan(app: FastAPI):
         app.state.session_factory = make_session_factory(engine)
         app.state.store = StateStore()
         app.state.store.load(app.state.session_factory)
-        app.state.wake = WakeService(app.state)
+        # One guard for all remote tasks: a device runs one of them at a time.
+        app.state.taskguard = TaskGuard()
+        app.state.wake = WakeService(app.state, guard=app.state.taskguard)
+        app.state.power = PowerService(app.state, guard=app.state.taskguard)
         app.state.backups = BackupService(settings, app.state.session_factory)
         app.state.selfmon = SelfMonitor(app.state)
         interrupted = app.state.wake.fail_interrupted()
@@ -167,6 +172,7 @@ async def _lifespan(app: FastAPI):
             loop.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
         await app.state.wake.shutdown()
+        await app.state.power.shutdown()
         # Persist device state first: what follows waits on other threads, and
         # systemd kills the process TimeoutStopSec after SIGTERM. A flush a
         # cancelled loop left running in a worker thread is waited for, not

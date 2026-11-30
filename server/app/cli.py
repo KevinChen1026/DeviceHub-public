@@ -65,6 +65,7 @@ from app.models import (
     AUDIT_TOKEN_REVOKED,
     DEVICE_TYPES,
     NETWORK_LOCATIONS,
+    POWER_CONTROLS,
     ApiToken,
     Device,
 )
@@ -108,6 +109,10 @@ def _address_fields(args) -> dict:
         fields["tailscale_address"] = args.tailscale
     if args.probe_port is not None:
         fields["probe_port"] = args.probe_port or None
+    if args.power_control is not None:
+        fields["power_control"] = args.power_control
+    if args.ssh_user is not None:
+        fields["ssh_user"] = args.ssh_user
     return fields
 
 
@@ -147,9 +152,19 @@ def set_device(session, args) -> int:
     device = session.scalar(select(Device).where(Device.name == args.name))
     if device is None:
         return _fail(f"device {args.name!r} not found")
-    options = (args.location, args.lan_ip, args.tailscale, args.probe_port)
+    options = (
+        args.location,
+        args.lan_ip,
+        args.tailscale,
+        args.probe_port,
+        args.power_control,
+        args.ssh_user,
+    )
     if all(option is None for option in options):
-        return _fail("nothing to change; pass --location, --lan-ip, --tailscale or --probe-port")
+        return _fail(
+            "nothing to change; pass --location, --lan-ip, --tailscale, --probe-port, "
+            "--power-control or --ssh-user"
+        )
     # The merged result is what gets validated: what the device has now plus
     # the given flags, as the settings page's full-form PUT would send it.
     fields = {field: getattr(device, field) for field in DeviceSettingsIn.model_fields}
@@ -190,6 +205,14 @@ def _add_address_options(parser: argparse.ArgumentParser) -> None:
         "--probe-port",
         type=_port,
         help="TCP port to probe, e.g. 22 for sshd or 5000 for DSM (0 to clear)",
+    )
+    parser.add_argument(
+        "--power-control",
+        choices=POWER_CONTROLS,
+        help="ssh: sleep and shut down over SSH to powerctl (needs --ssh-user); none: off",
+    )
+    parser.add_argument(
+        "--ssh-user", help="account on the device for SSH power control (empty to clear)"
     )
 
 

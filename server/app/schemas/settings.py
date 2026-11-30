@@ -8,8 +8,11 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.models import POWER_CONTROL_SSH, SSH_USER
+
 DeviceType = Literal["desktop", "laptop", "nas", "raspberry_pi"]
 NetworkLocation = Literal["home", "remote"]
+PowerControl = Literal["none", "ssh"]
 
 # One DNS label; a host name is one or more of them separated by dots.
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$", re.IGNORECASE)
@@ -84,6 +87,10 @@ class DeviceSettingsIn(BaseModel):
     # The machine DeviceHub runs on (plan 10.2). At most one device; the API
     # checks that, since it depends on the other devices.
     is_server: bool = False
+    # How the server puts the device to sleep or shuts it down: ssh needs a
+    # user, and the server's SSH key (DEVICEHUB_SSH_KEY_PATH) on the device.
+    power_control: PowerControl = "none"
+    ssh_user: str | None = Field(default=None, max_length=64)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -98,7 +105,9 @@ class DeviceSettingsIn(BaseModel):
             raise ValueError(bad)
         return value
 
-    @field_validator("lan_ip", "tailscale_address", "mac_address", "wol_broadcast", mode="before")
+    @field_validator(
+        "lan_ip", "tailscale_address", "mac_address", "wol_broadcast", "ssh_user", mode="before"
+    )
     @classmethod
     def _blank(cls, value):
         return _blank_to_none(value)
@@ -124,6 +133,13 @@ class DeviceSettingsIn(BaseModel):
         if address == ipaddress.IPv4Address("255.255.255.255"):
             raise ValueError("區網 IP 不能是廣播位址 255.255.255.255，請填設備實際的位址")
         return str(address)
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _ssh_user(cls, value: str | None) -> str | None:
+        if value is not None and not SSH_USER.match(value):
+            raise ValueError("SSH 使用者只能用英數字、底線、點與連字號，且不能以連字號開頭")
+        return value
 
     @field_validator("wol_broadcast")
     @classmethod
@@ -175,6 +191,11 @@ class DeviceSettingsIn(BaseModel):
             self.wol_enabled = False
         if self.wol_enabled and self.mac_address is None:
             raise ValueError("啟用 Wake-on-LAN 需要填寫 MAC 位址")
+        if self.power_control == POWER_CONTROL_SSH:
+            if self.is_server:
+                raise ValueError("DeviceHub 伺服器本身不能設定電源控制")
+            if self.ssh_user is None:
+                raise ValueError("SSH 電源控制需要填寫 SSH 使用者")
         return self
 
 
@@ -196,6 +217,8 @@ class DeviceSettingsReplace(DeviceSettingsIn):
     wol_enabled: bool
     enabled: bool
     is_server: bool
+    power_control: PowerControl
+    ssh_user: str | None = Field(max_length=64)
 
 
 class DeviceSettingsOut(BaseModel):
@@ -215,8 +238,8 @@ class DeviceSettingsOut(BaseModel):
     # Whether an agent token can be issued for it: not for devices without an
     # agent, nor for the server itself.
     takes_agent_token: bool
-    # Read-only here until power control moves into the server (Phase 3).
     power_control: str
+    ssh_user: str | None
     # "host:port" the monitor connects to, derived from the location.
     probe_target: str | None
     created_at: datetime

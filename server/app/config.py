@@ -75,6 +75,21 @@ class Settings(BaseSettings):
     # Where magic packets go for devices without their own broadcast address.
     wol_broadcast: str = "255.255.255.255"
 
+    # Power actions over SSH (plan 6.2, 14.3). The key is the one whose
+    # authorized_keys line on the device forces powerctl.ps1; the server runs
+    # `ssh` (an argument list, never a shell) with it. Unset: power control is
+    # off. known_hosts unset: ssh's default file. Host keys are always checked.
+    ssh_path: str = "ssh"
+    ssh_key_path: Path | None = None
+    ssh_known_hosts_path: Path | None = None
+    # One ssh run, and how long a sleeping device is waited for to go offline.
+    # Both are power_bot's, measured on the desktop. Keep ssh_timeout_s above
+    # the ConnectTimeout of 10.
+    ssh_timeout_s: float = Field(default=20, gt=10)
+    sleep_timeout_s: float = Field(default=40, gt=0)
+    # Seconds between probes while waiting for a device to go offline.
+    power_probe_interval_s: float = Field(default=3, gt=0)
+
     # Daily rollups and the 30-day chart buckets follow local days.
     timezone: str = "Asia/Taipei"
 
@@ -111,7 +126,9 @@ class Settings(BaseSettings):
     # How long the results of past backups (the `backups` table) are kept.
     backup_history_retention_days: int = Field(default=365, ge=30)
 
-    @field_validator("backup_dir", "backup_copy_dir", mode="before")
+    @field_validator(
+        "backup_dir", "backup_copy_dir", "ssh_key_path", "ssh_known_hosts_path", mode="before"
+    )
     @classmethod
     def _blank_path(cls, value):
         # `DEVICEHUB_BACKUP_COPY_DIR=` in .env means "not set", not the current directory.

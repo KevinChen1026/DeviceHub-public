@@ -67,6 +67,18 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 
 - 取消關機按太晚時不再謊報「已取消」；`/abort` 與按鈕共用同一套判讀。`powerctl.ps1` 改為帶 BOM 的 UTF-8。Pi 與桌機兩邊要一起更新，Pi 上要多放 `powerlogic.py`。
 
+### 0.7.0 第一步：睡眠與控制通道檢查（開發中）
+
+電源操作移入後端的第一步（規劃書 14.3）。設備頁可以讓設備睡眠，並檢查 SSH 控制通道。關機、取消與強制關機在後續步驟。`power_bot` 沒有改動。**只有單元與整合測試（假的 `ssh`）驗證過，還沒有在桌機上實測。**
+
+- **睡眠**：`POST /api/devices/{id}/sleep`，建立任務、經 SSH 送出 `sleep`，等到設備離線（連續兩次探測失敗）才算成功。已離線就不送指令；逾時記為「結果不明」而不是失敗；指令送出但設備仍在回應記為 `blocked_by_app`。
+- **檢查控制通道**：`POST /api/devices/{id}/power/check` 送 `ping`，確認回的是 powerctl 的 `ok`。若 ssh 連得上但回的不是 `ok`，代表 `authorized_keys` 沒有綁 forced command，會明確警告。
+- **一台設備一次一個遠端任務**：睡眠與喚醒互斥（409）；共用的規則放在 `core/taskguard.py`，喚醒也改用它。
+- **安全**：動作是常數白名單（與 `powerctl.ps1` 一致）；`ssh` 以參數陣列啟動；SSH 使用者名稱有格式限制（不能以 `-` 開頭）；ssh 的錯誤輸出只寫 log，任務、API 與操作紀錄裡只有固定的句子；不能對 DeviceHub 伺服器本身設定電源控制；主機金鑰一律嚴格檢查。
+- **設定**：設定頁與 `devicehub-admin`（`--power-control`、`--ssh-user`）可以設定電源控制與 SSH 使用者。`PUT /api/settings/devices/{id}` 多了兩個必填欄位 `power_control` 與 `ssh_user`。新增 `.env` 設定 `DEVICEHUB_SSH_KEY_PATH` 等（見 `.env.example` 與 `docs/deployment.md` 第 9 節）；沒設金鑰時電源操作一律被拒絕。
+- 不需要新的 migration：`devices.power_control` 與 `ssh_user` 從 0001 就存在。
+- 純邏輯（`powerlogic`）從 `power_bot` 複製到伺服器，連同測試。
+
 ## 0.5.2 — 2026-11-15
 
 ### Dashboard

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base, UTCDateTime
 
 ACTION_WOL = "wol"
+ACTION_SLEEP = "sleep"
 
 SOURCE_WEB = "web"
 
@@ -45,8 +46,10 @@ class Task(Base):
     deadline_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     parent_task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"))
-    # Which check decided success: probe_port / agent_heartbeat / already_online.
+    # Which check decided success: probe_port / agent_heartbeat / already_online for
+    # a wake; probe_offline / already_offline for a sleep.
     success_reason: Mapped[str | None] = mapped_column(String(32))
-    # Why it did not succeed: timeout / send_failed / interrupted / internal_error.
+    # Why it did not succeed: timeout / send_failed / ssh_failed / ssh_timeout /
+    # blocked_by_app / interrupted / internal_error.
     error_code: Mapped[str | None] = mapped_column(String(32))
     result_message: Mapped[str | None] = mapped_column(String(255))

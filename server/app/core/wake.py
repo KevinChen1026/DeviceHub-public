@@ -9,17 +9,16 @@ packet and the waiting are ported from power_bot (`send_magic_packet`,
 import asyncio
 import logging
 import socket
-import threading
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from app.core.audit import AUDIT_WAKE_REQUESTED, record
 from app.core.monitor import expects_agent, tcp_probe
 from app.core.monitor import probe_host as monitor_probe_host
+from app.core.taskguard import Outcome, TaskGuard, TaskRecorder, action_label
 from app.core.timeutil import utcnow
 from app.models import (
     ACTION_WOL,
@@ -39,18 +38,12 @@ WOL_PORT = 9
 # Sent a few times in a row: a single UDP broadcast can get lost (plan 6.1).
 PACKET_COUNT = 3
 PACKET_GAP_S = 0.3
-# Pauses between attempts to record a task's result (e.g. while the database is
-# locked). After the last one the task is left running in the database, and is
-# closed by close_abandoned() once its deadline has passed.
-FINISH_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 5.0)
-
 REASON_ALREADY_ONLINE = "already_online"
 REASON_PROBE_PORT = "probe_port"
 REASON_AGENT_HEARTBEAT = "agent_heartbeat"
 
 ERROR_TIMEOUT = "timeout"
 ERROR_SEND_FAILED = "send_failed"
-ERROR_INTERRUPTED = "interrupted"
 ERROR_INTERNAL = "internal_error"
 
 Probe = Callable[[str, int, float], Awaitable[bool]]
@@ -98,31 +91,24 @@ class WakeTarget:
     started_at: datetime
 
 
-@dataclass(frozen=True)
-class Outcome:
-    status: str
-    message: str
-    success_reason: str | None = None
-    error_code: str | None = None
-
-
-class WakeService:
+class WakeService(TaskRecorder):
     """Creates wake tasks and runs them on the server's event loop."""
 
-    def __init__(self, state, probe: Probe = tcp_probe, send: Send = send_magic_packet) -> None:
-        self._state = state
+    kind = "wake"
+
+    def __init__(
+        self,
+        state,
+        probe: Probe = tcp_probe,
+        send: Send = send_magic_packet,
+        guard: TaskGuard | None = None,
+    ) -> None:
+        super().__init__(state, guard)
         # Replaceable so tests neither send packets nor open connections.
         self.probe = probe
         self.send = send
         self.packet_gap_s = PACKET_GAP_S
-        self.finish_retry_delays: tuple[float, ...] = FINISH_RETRY_DELAYS_S
-        # Makes "look for an unfinished task, else create one" a single step.
-        self._create_lock = threading.Lock()
         self._running: set[asyncio.Task] = set()
-        # Tasks a runner of this process is still working on (until its result
-        # is recorded or given up on). Read from worker threads.
-        self._running_ids: set[int] = set()
-        self._stopping = False
 
     # ---------- requesting ----------
 
@@ -165,6 +151,12 @@ class WakeService:
             )
             if active is not None:
                 return active, None
+            # One remote task per device: not while a power action is running.
+            busy = self.guard.active(session, device_id, other_than=ACTION_WOL)
+            if busy is not None:
+                raise WakeUnavailable(
+                    f"這台設備正在執行{action_label(busy.action)}，等它結束再喚醒"
+                )
 
             now = utcnow()
             target = WakeTarget(
@@ -269,92 +261,7 @@ class WakeService:
             error_code=ERROR_TIMEOUT,
         )
 
-    def _finish(self, task_id: int, outcome: Outcome) -> bool:
-        """Record the outcome, retrying a few times. Never raises.
-
-        Returns False when it could not be recorded: the task then stays
-        running in the database until close_abandoned() closes it.
-        """
-        delays = self.finish_retry_delays
-        attempt = 0
-        while True:
-            try:
-                self._write_outcome(task_id, outcome)
-                return True
-            except Exception:
-                if attempt == len(delays) or self._stopping:
-                    log.exception(
-                        "could not record the result of wake task %s (%s); it is closed "
-                        "as interrupted once its deadline has passed",
-                        task_id,
-                        outcome.status,
-                    )
-                    return False
-                log.warning(
-                    "recording the result of wake task %s failed; retrying in %gs",
-                    task_id,
-                    delays[attempt],
-                    exc_info=True,
-                )
-            time.sleep(delays[attempt])
-            attempt += 1
-            if self._stopping:
-                # The engine is about to be disposed; fail_interrupted() closes
-                # the task on the next start.
-                log.warning("gave up recording the result of wake task %s: stopping", task_id)
-                return False
-
-    def _write_outcome(self, task_id: int, outcome: Outcome) -> None:
-        with self._state.session_factory.begin() as session:
-            task = session.get(Task, task_id)
-            if task is None:  # the device was deleted meanwhile
-                return
-            task.status = outcome.status
-            task.success_reason = outcome.success_reason
-            task.error_code = outcome.error_code
-            task.result_message = outcome.message
-            task.completed_at = utcnow()
-
-    def close_abandoned(self, session, device_id: int) -> int:
-        """Close wake tasks of a device that are past their deadline and that no
-        runner of this process is working on: their result was never recorded
-        (see _finish). Returns how many; the caller commits."""
-        now = utcnow()
-        tasks = session.scalars(
-            select(Task).where(
-                Task.device_id == device_id,
-                Task.action == ACTION_WOL,
-                Task.status.in_(ACTIVE_TASK_STATUSES),
-            )
-        ).all()
-        closed = 0
-        for task in tasks:
-            if task.id in self._running_ids or task.deadline_at is None or task.deadline_at > now:
-                continue
-            log.warning("closing wake task %s: past its deadline with no result", task.id)
-            task.status = TASK_FAILED
-            task.error_code = ERROR_INTERRUPTED
-            task.result_message = "喚醒的結果沒有記錄下來（例如資料庫忙碌），結果不明"
-            task.completed_at = now
-            closed += 1
-        return closed
-
     # ---------- lifecycle ----------
-
-    def fail_interrupted(self) -> int:
-        """Close tasks a previous run of the server left unfinished."""
-        with self._state.session_factory.begin() as session:
-            result = session.execute(
-                update(Task)
-                .where(Task.status.in_(ACTIVE_TASK_STATUSES))
-                .values(
-                    status=TASK_FAILED,
-                    error_code=ERROR_INTERRUPTED,
-                    result_message="伺服器在任務進行中重新啟動，結果不明",
-                    completed_at=utcnow(),
-                )
-            )
-            return result.rowcount
 
     async def shutdown(self) -> None:
         # A result still being retried is given up on: fail_interrupted() closes it.

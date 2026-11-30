@@ -126,6 +126,11 @@ function applyLocation() {
   updatePreview();
 }
 
+/** The SSH user is asked for only when power control goes over SSH. */
+function applyPowerControl() {
+  document.getElementById("ssh-user-field").hidden = field("power_control").value !== "ssh";
+}
+
 function updatePreview() {
   const where = chosenLocation();
   const port = field("probe_port").value.trim();
@@ -170,8 +175,11 @@ function openForm(device = null) {
   field("wol_enabled").checked = device?.wol_enabled ?? false;
   field("enabled").checked = device?.enabled ?? true;
   field("is_server").checked = device?.is_server ?? false;
+  field("power_control").value = device?.power_control ?? "none";
+  field("ssh_user").value = device?.ssh_user ?? "";
 
   formCard.hidden = false;
+  applyPowerControl();
   applyLocation();
   formCard.scrollIntoView({ behavior: "smooth", block: "start" });
   field("name").focus({ preventScroll: true });
@@ -211,6 +219,8 @@ function payload() {
     wol_enabled: home && field("wol_enabled").checked,
     enabled: field("enabled").checked,
     is_server: field("is_server").checked,
+    power_control: field("power_control").value,
+    ssh_user: field("ssh_user").value,
   };
 }
 
@@ -274,6 +284,7 @@ for (const name of ["lan_ip", "tailscale_address", "probe_port"]) {
   field(name).addEventListener("input", updatePreview);
 }
 field("is_server").addEventListener("change", updatePreview);
+field("power_control").addEventListener("change", applyPowerControl);
 document.getElementById("add-device").addEventListener("click", () => openForm());
 document.getElementById("cancel").addEventListener("click", closeForm);
 
@@ -484,6 +495,8 @@ const AUDIT_LABEL = {
   token_removed: "移除 Token",
   backup_requested: "立即備份",
   wake_requested: "喚醒",
+  sleep_requested: "睡眠",
+  power_check: "檢查控制通道",
 };
 
 const auditRows = document.getElementById("audit-rows");
