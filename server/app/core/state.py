@@ -23,7 +23,19 @@ early) such a device keeps its loaded status until a heartbeat arrives: an
 agent that simply resumes leaves no offline/online pair in the history. The
 same holds for a device switched back on after being disabled, and for one
 the monitor sees for the first time (just registered); both start from
-unknown. `shown()` reports a device held like this as unknown.
+unknown. `shown()` reports a device held like this as unknown, and once the
+grace period is over shows the verdict the next monitor tick will reach.
+
+A device this server put to sleep or shut down (`mark_powered_off`) is offline
+(reason powered_off) from the moment the power task saw it go, instead of
+looking half alive while the probe verdict and the agent timeout catch up. It
+stays so until it is back: a probe answers and the agent reports, or either
+one keeps doing so for an agent timeout.
+
+Enabling or disabling a device, or changing its settings, while a monitor tick
+or a self-report is under way makes that tick skip the device
+(`switch_marks`): what it read from the database before the change no longer
+holds.
 
 `flush()` calls are serialised (`_flush_lock`): two at once (the periodic one
 and one a status change triggers) could otherwise commit an older snapshot of
@@ -34,7 +46,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from statistics import fmean
@@ -90,6 +102,14 @@ class LiveDevice:
     # the store's monotonic clock) has run out. Cleared by a heartbeat.
     awaiting_heartbeat: bool = False
     grace_from: float | None = None
+
+    # Put to sleep or shut down by this server and not back yet (see
+    # mark_powered_off). Restored after a restart from the stored reason.
+    powered_off: bool = False
+    # While powered_off: when a probe first answered again (monotonic clock),
+    # and when the first heartbeat after it arrived.
+    probe_back_at: float | None = None
+    heard_since: datetime | None = None
 
     dirty: bool = False
 
@@ -173,6 +193,10 @@ class StateStore:
         # Devices deleted while the server runs. Ignored from then on, unless
         # the database hands the id to a new device (checked in flush).
         self._forgotten: set[int] = set()
+        # Bumped whenever a device is enabled, disabled or its settings change.
+        # A monitor tick or self-report compares them with what it saw before
+        # reading the database (switch_marks), to skip what it read too early.
+        self._switches: dict[int, int] = {}
         # Dropped by the caps since the last flush, logged there in one line.
         self._dropped_samples = 0
         self._dropped_transitions = 0
@@ -195,6 +219,17 @@ class StateStore:
             for row in rows:
                 agent = row.agent_status or st.AGENT_UNKNOWN
                 disabled = row.failure_reason == st.REASON_DISABLED
+                powered_off = row.failure_reason == st.REASON_POWERED_OFF
+                # Only an agent last known to report can be wrongly timed out;
+                # so can one never heard from that had no verdict yet (just
+                # registered, still in its first grace period). A device this
+                # server turned off already has its verdict.
+                never_heard = (
+                    row.last_seen_at is None
+                    and row.overall_status == st.UNKNOWN
+                    and (row.failure_reason or st.REASON_NO_DATA) == st.REASON_NO_DATA
+                )
+                awaiting = (agent == st.AGENT_OK or never_heard) and not (disabled or powered_off)
                 self._devices[row.device_id] = LiveDevice(
                     last_seen_at=row.last_seen_at,
                     agent_version=row.agent_version,
@@ -209,9 +244,9 @@ class StateStore:
                     last_success_at=row.last_success_at,
                     last_failure_at=row.last_failure_at,
                     disabled=disabled,
-                    # Only an agent last known to report can be wrongly timed out.
-                    awaiting_heartbeat=agent == st.AGENT_OK and not disabled,
+                    awaiting_heartbeat=awaiting,
                     grace_from=loaded_at,
+                    powered_off=powered_off,
                 )
 
     def record_heartbeat(
@@ -226,14 +261,24 @@ class StateStore:
             self._token_last_used[token_id] = received_at
             return self._record(device_id, heartbeat, received_at)
 
-    def record_self_report(self, device_id: int, report: Heartbeat, collected_at: datetime) -> bool:
+    def record_self_report(
+        self,
+        device_id: int,
+        report: Heartbeat,
+        collected_at: datetime,
+        switches: Mapping[int, int] | None = None,
+    ) -> bool:
         """Store what the server collected about its own device (plan 10.2).
 
         Handled like a heartbeat, but nothing was sent and no token was used.
-        Returns True when it changed the overall status.
+        Returns True when it changed the overall status. `switches` are the
+        switch_marks() taken before the device was looked up: a report for a
+        device changed since (no longer the server, disabled) is dropped.
         """
         with self._lock:
             if device_id in self._forgotten or self._is_disabled(device_id):
+                return False
+            if self._switched_since(device_id, switches):
                 return False
             live = self._devices.setdefault(device_id, LiveDevice())
             # Collecting in-process is this device's agent, whatever its type,
@@ -267,6 +312,9 @@ class StateStore:
         live.agent_status = st.AGENT_OK
         live.awaiting_heartbeat = False
         live.dirty = True
+        if live.powered_off and live.heard_since is None:
+            live.heard_since = received_at
+        self._settle_power_off(live, None)
         return self._evaluate(device_id, live, received_at)
 
     def _is_disabled(self, device_id: int) -> bool:
@@ -285,14 +333,21 @@ class StateStore:
         now: datetime,
         agent_timeout_s: float,
         offline_after_failures: int,
+        switches: Mapping[int, int] | None = None,
     ) -> int:
-        """Fold one round of probe results in. Returns the number of status changes."""
+        """Fold one round of probe results in. Returns the number of status changes.
+
+        `switches` are the switch_marks() taken before the device list was read.
+        """
         changes = 0
         with self._lock:
             for device in devices:
                 # The device list was read before probing, which can take
-                # seconds: the device may have been deleted since.
+                # seconds: the device may have been deleted, disabled, enabled
+                # or changed since. Its next tick sees it as it is now.
                 if device.device_id in self._forgotten:
+                    continue
+                if self._switched_since(device.device_id, switches):
                     continue
                 live = self._devices.get(device.device_id)
                 if live is None:
@@ -314,6 +369,8 @@ class StateStore:
                     if device.reachable:
                         live.network_status = st.NET_OK
                         live.consecutive_failures = 0
+                        if live.powered_off and live.probe_back_at is None:
+                            live.probe_back_at = self._clock()
                     else:
                         # One lost probe is not an outage (plan 5.3): keep the
                         # previous verdict until enough failures pile up.
@@ -321,7 +378,13 @@ class StateStore:
                         if live.consecutive_failures >= offline_after_failures:
                             live.network_status = st.NET_FAIL
                     live.dirty = True
-                agent = st.agent_state(live.last_seen_at, now, agent_timeout_s)
+                # A device without an agent (a NAS, or one changed to that type)
+                # keeps no agent state from heartbeats it may once have sent.
+                agent = (
+                    st.agent_state(live.last_seen_at, now, agent_timeout_s)
+                    if device.expects_agent
+                    else st.AGENT_UNKNOWN
+                )
                 if agent != st.AGENT_OK and self._in_grace(live, agent_timeout_s):
                     # Keep the status as it is until a heartbeat or the end of
                     # the grace period settles it; the probe result is kept.
@@ -329,8 +392,99 @@ class StateStore:
                 if agent != live.agent_status:
                     live.agent_status = agent
                     live.dirty = True
+                self._settle_power_off(live, agent_timeout_s)
                 changes += self._evaluate(device.device_id, live, now)
         return changes
+
+    def _switched_since(self, device_id: int, switches: Mapping[int, int] | None) -> bool:
+        """Caller holds the lock."""
+        if switches is None:
+            return False
+        return self._switches.get(device_id, 0) != switches.get(device_id, 0)
+
+    def switch_marks(self) -> dict[int, int]:
+        """Take before reading devices from the database; hand to apply_checks,
+        mark_disabled or record_self_report, which then skip a device that was
+        switched on or off or changed in between."""
+        with self._lock:
+            return dict(self._switches)
+
+    def note_switch(self, device_id: int) -> None:
+        """A device's settings were changed (after the commit): a monitor tick
+        or self-report that read it before must not apply what it found."""
+        with self._lock:
+            self._bump(device_id)
+
+    def _bump(self, device_id: int) -> None:
+        """Caller holds the lock."""
+        self._switches[device_id] = self._switches.get(device_id, 0) + 1
+
+    def mark_powered_off(self, device_id: int, now: datetime) -> bool:
+        """A sleep or shutdown of this server saw the device go offline.
+
+        From now on it is offline (reason powered_off), not partial while the
+        monitor's probe verdict and the agent timeout catch up, until it is
+        back (see _settle_power_off). The power task's own probes failed, so
+        the network verdict is set to failed as well. Returns True when the
+        status or its reason changed.
+        """
+        with self._lock:
+            live = self._devices.get(device_id)
+            if live is None or live.disabled or device_id in self._forgotten:
+                return False
+            live.powered_off = True
+            live.probe_back_at = None
+            live.heard_since = None
+            # A monitor tick under way may hold a probe that answered just
+            # before the device went: it must not count as the device back.
+            self._bump(device_id)
+            # The verdict is in; the grace period after a restart no longer applies.
+            live.awaiting_heartbeat = False
+            if live.network_status != st.NET_FAIL:
+                live.network_status = st.NET_FAIL
+            live.dirty = True
+            return self._evaluate(device_id, live, now)
+
+    def _settle_power_off(self, live: LiveDevice, agent_timeout_s: float | None) -> None:
+        """End powered_off once the device is back. Caller holds the lock.
+
+        Back means: a probe answered or a heartbeat arrived after it was turned
+        off, and either both say it runs (online), or the one that came back
+        kept at it for an agent timeout (the other one may be broken: the device
+        is then shown as it is, partial). A heartbeat sent while the device was
+        still shutting down is not enough on its own. Without `agent_timeout_s`
+        (a heartbeat, not a monitor tick) only the first rule is applied.
+        """
+        if not live.powered_off:
+            return
+        if live.probe_back_at is None and live.heard_since is None:
+            return
+        overall, _ = st.evaluate(live.network_status, live.agent_status, live.expects_agent)
+        if overall == st.ONLINE:
+            # Both answer (or the one this device has).
+            self._clear_power_off(live)
+            return
+        if agent_timeout_s is None:
+            return
+        if live.probe_back_at is not None and (
+            self._clock() - live.probe_back_at >= agent_timeout_s
+        ):
+            if live.network_status == st.NET_OK:
+                self._clear_power_off(live)
+                return
+            live.probe_back_at = None  # gone again
+        if live.heard_since is not None:
+            if live.agent_status != st.AGENT_OK:
+                live.heard_since = None  # went silent again
+            elif (live.last_seen_at - live.heard_since).total_seconds() >= agent_timeout_s:
+                self._clear_power_off(live)
+
+    @staticmethod
+    def _clear_power_off(live: LiveDevice) -> None:
+        live.powered_off = False
+        live.probe_back_at = None
+        live.heard_since = None
+        live.dirty = True
 
     def _in_grace(self, live: LiveDevice, agent_timeout_s: float) -> bool:
         """Whether a missing heartbeat is not yet held against the agent.
@@ -348,24 +502,32 @@ class StateStore:
         live.awaiting_heartbeat = False
         return False
 
-    def mark_disabled(self, device_ids: Iterable[int], now: datetime) -> int:
+    def mark_disabled(
+        self,
+        device_ids: Iterable[int],
+        now: datetime,
+        switches: Mapping[int, int] | None = None,
+    ) -> int:
         """Stop tracking devices that are no longer monitored.
 
         Each one moves to unknown (reason disabled) with one transition, and
         what was last measured is dropped. Returns the number of status changes.
+        `switches`: as for apply_checks.
         """
         changes = 0
         with self._lock:
             for device_id in device_ids:
-                if device_id in self._forgotten:
+                if device_id in self._forgotten or self._switched_since(device_id, switches):
                     continue
                 tracked = device_id in self._devices
                 live = self._devices.setdefault(device_id, LiveDevice())
                 if live.disabled:
                     continue
+                self._bump(device_id)
                 live.disabled = True
                 live.awaiting_heartbeat = False
                 live.grace_from = None
+                self._clear_power_off(live)
                 live.network_status = None
                 live.consecutive_failures = 0
                 live.agent_status = st.AGENT_UNKNOWN
@@ -394,13 +556,19 @@ class StateStore:
         same grace period for its agent as after a restart. A monitor tick does
         this too; calling it at once lets the next heartbeat through."""
         with self._lock:
+            if device_id in self._forgotten:
+                return
+            # Even when there is nothing to resume: a monitor tick that read the
+            # device as disabled must not disable it again.
+            self._bump(device_id)
             live = self._devices.get(device_id)
-            if live is not None and live.disabled and device_id not in self._forgotten:
+            if live is not None and live.disabled:
                 self._resume(live)
 
     def _resume(self, live: LiveDevice) -> None:
         """Caller holds the lock."""
         live.disabled = False
+        self._clear_power_off(live)
         live.status_reason = st.REASON_NO_DATA
         live.awaiting_heartbeat = True
         live.grace_from = self._clock()
@@ -411,24 +579,32 @@ class StateStore:
 
         While the agent is in its grace period with a stale last heartbeat, the
         held status is not a verdict: the device is shown as unknown (no data
-        yet) until a heartbeat arrives or the grace period ends.
+        yet) until a heartbeat arrives or the grace period ends. Once it has
+        ended, and until the next monitor tick settles it, the device is shown
+        as that tick will find it, not with the status held from before.
         """
         with self._lock:
             live = self._devices.get(device_id)
             if live is None:
                 return None
             copy = replace(live)
+            agent = st.agent_state(live.last_seen_at, now, agent_timeout_s)
             held = (
                 live.awaiting_heartbeat
                 and live.expects_agent
                 and live.grace_from is not None
-                and self._clock() - live.grace_from < agent_timeout_s
-                and st.agent_state(live.last_seen_at, now, agent_timeout_s) != st.AGENT_OK
+                and agent != st.AGENT_OK
             )
-        if held:
+            in_grace = held and self._clock() - live.grace_from < agent_timeout_s
+        if in_grace:
             copy.agent_status = st.AGENT_UNKNOWN
             copy.overall_status, copy.status_reason = st.evaluate(
                 None, st.AGENT_UNKNOWN, expects_agent=True
+            )
+        elif held:
+            copy.agent_status = agent
+            copy.overall_status, copy.status_reason = st.evaluate(
+                copy.network_status, agent, expects_agent=True, powered_off=copy.powered_off
             )
         return copy
 
@@ -440,7 +616,9 @@ class StateStore:
         so the history never shows a stale reason. `status_changed_at` follows
         the overall status alone.
         """
-        overall, reason = st.evaluate(live.network_status, live.agent_status, live.expects_agent)
+        overall, reason = st.evaluate(
+            live.network_status, live.agent_status, live.expects_agent, live.powered_off
+        )
         if overall == st.ONLINE:
             live.last_success_at = now
         elif overall != st.UNKNOWN:
@@ -553,8 +731,9 @@ class StateStore:
                     results.append(_write(session_factory, part))
                 except Exception as part_error:
                     if _is_transient(part_error):
-                        for rest in parts[n:]:
-                            self._put_back(rest)
+                        # Put back in one go, in the order they were taken:
+                        # part by part, each would land in front of the last.
+                        self._put_back(batch.subset(parts[n:]))
                         self._settle(results)
                         log.exception("failed to flush device state; kept for the next attempt")
                         raise
@@ -625,6 +804,18 @@ class _Batch:
         if self.tokens or self.forgotten:
             parts.append(_Batch(tokens=self.tokens, forgotten=self.forgotten))
         return parts
+
+    def subset(self, parts: list["_Batch"]) -> "_Batch":
+        """What `parts` (from split) hold, with the transitions in this batch's order."""
+        ids = set().union(*(part.device_ids() for part in parts))
+        rest = any(part.tokens or part.forgotten for part in parts)
+        return _Batch(
+            devices={i: d for i, d in self.devices.items() if i in ids},
+            transitions=[t for t in self.transitions if t.device_id in ids],
+            windows={i: w for i, w in self.windows.items() if i in ids},
+            tokens=self.tokens if rest else {},
+            forgotten=self.forgotten if rest else frozenset(),
+        )
 
     def describe(self) -> str:
         ids = sorted(self.device_ids())

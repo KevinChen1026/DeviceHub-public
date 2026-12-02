@@ -16,6 +16,7 @@ export const REASON_TEXT = {
   no_heartbeat: "Agent 停止回報",
   no_data: "還沒有足夠的資料",
   disabled: "已停用監控",
+  powered_off: "已由 DeviceHub 睡眠或關機",
 };
 
 /** Sentence explaining the status, or null when the device is online. */

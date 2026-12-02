@@ -77,8 +77,12 @@ async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = Non
     """Probe every enabled device once and re-evaluate. Returns status changes.
 
     Disabled devices are not probed; their status is moved to unknown once.
+    A device enabled, disabled or changed while this runs is left to the next
+    tick: what was read about it is out of date.
     """
     settings = state.settings
+    # Before reading: a change committed after this point shows up as a new mark.
+    switches = state.store.switch_marks()
     devices, disabled = await asyncio.to_thread(_devices, state.session_factory)
 
     async def check(device: Device) -> MonitoredDevice:
@@ -90,9 +94,9 @@ async def run_checks(state, probe: Probe = tcp_probe, now: datetime | None = Non
 
     results = await asyncio.gather(*(check(device) for device in devices))
     now = now or utcnow()
-    changes = state.store.mark_disabled(disabled, now)
+    changes = state.store.mark_disabled(disabled, now, switches)
     changes += state.store.apply_checks(
-        results, now, settings.agent_timeout_s, settings.offline_after_failures
+        results, now, settings.agent_timeout_s, settings.offline_after_failures, switches
     )
     if changes:
         # Transitions are written right away instead of waiting for the batch (plan 4.4).

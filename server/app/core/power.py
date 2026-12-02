@@ -34,7 +34,6 @@ only under TaskGuard.lock, the same lock the database side of both takes.
 import asyncio
 import contextlib
 import logging
-from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -105,8 +104,6 @@ ABORT_WINDOW_DISPLAY_S = 15
 
 # The control-channel check answers within a few seconds or not at all.
 CHECK_TIMEOUT_S = 15.0
-# Extra time a task is given beyond its own steps before it counts as abandoned.
-DEADLINE_SLACK_S = 10.0
 # How much of what ssh prints is kept (each of stdout and stderr). powerctl.ps1
 # answers a word or two; the rest is read and thrown away, so a device that
 # floods the channel cannot fill the server's memory.
@@ -427,28 +424,11 @@ class PowerService(TaskRecorder):
             confirm_window_s=settings.confirm_window_s,
             force_timeout_s=settings.force_timeout_s,
         )
-        # Runners of the tasks, and the request steps that must not be cut in
-        # half (see _detached). Both are cancelled when the server stops.
+        # Runners of the tasks; cancelled when the server stops, as are the
+        # request steps (TaskRecorder._detached).
         self._running: set[asyncio.Task] = set()
-        self._steps: set[asyncio.Task] = set()
         # The tasks this process runs, by task id. Changed under the guard's lock.
         self._runs: dict[int, _Run] = {}
-
-    def _detached(self, coro: Coroutine):
-        """Run a request's step to its end even if the request is cancelled
-        meanwhile (a client gone, a timeout): its database write and what has to
-        follow it on the loop (starting the runner, the force signal) belong
-        together. Only stopping the service cancels it."""
-        step = asyncio.ensure_future(coro)
-        self._steps.add(step)
-        step.add_done_callback(self._step_done)
-        return asyncio.shield(step)
-
-    def _step_done(self, step: asyncio.Task) -> None:
-        self._steps.discard(step)
-        # When the request is gone nobody else reads its error (a 404 or 409).
-        if not step.cancelled():
-            step.exception()
 
     def _runs_now(self) -> list[_Run]:
         # A copy: worker threads add to the dict while the loop removes from it.
@@ -528,10 +508,6 @@ class PowerService(TaskRecorder):
         more probe and pause can start just before its end."""
         settings = self._state.settings
         return seconds + settings.probe_timeout_s + settings.power_probe_interval_s
-
-    def _slack_s(self) -> float:
-        # Beyond the steps themselves: database steps that wait out a locked database.
-        return DEADLINE_SLACK_S + 2 * sum(self.finish_retry_delays)
 
     def _budget_s(self, action: str) -> float:
         settings = self._state.settings
@@ -777,6 +753,8 @@ class PowerService(TaskRecorder):
                 outcome = Outcome(
                     TASK_FAILED, f"伺服器執行{label}時發生錯誤", error_code=ERROR_INTERNAL
                 )
+            if outcome.success_reason == REASON_PROBE_OFFLINE:
+                await self._note_powered_off(run.device_id)
             try:
                 await asyncio.to_thread(self._finish, run.task_id, outcome)
             except Exception:  # _finish does not raise; nothing may end the runner unlogged
@@ -784,6 +762,18 @@ class PowerService(TaskRecorder):
         finally:
             self._running_ids.discard(run.task_id)
             self._runs.pop(run.task_id, None)
+
+    async def _note_powered_off(self, device_id: int) -> None:
+        """The task saw the device go offline after its command: tell the status
+        it was turned off on purpose, so it reads offline at once instead of
+        partial until the monitor and the agent timeout catch up (P2-9). The
+        change is written right away, like every status change (plan 4.4)."""
+        store = self._state.store
+        try:
+            if store.mark_powered_off(device_id, utcnow()):
+                await asyncio.to_thread(store.flush, self._state.session_factory)
+        except Exception:  # the store keeps it for the next flush
+            log.warning("could not write the status of device %s yet", device_id, exc_info=True)
 
     async def _online(self, target: PowerTarget) -> bool:
         if target.probe_host is None:

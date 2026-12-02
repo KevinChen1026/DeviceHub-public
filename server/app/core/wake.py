@@ -117,15 +117,31 @@ class WakeService(TaskRecorder):
 
         While a wake of the same device is still running, that task is returned
         and nothing new starts. Raises LookupError for an unknown device and
-        WakeUnavailable when the device is not set up for it.
+        WakeUnavailable when the device is not set up for it. A request that is
+        cancelled meanwhile (the client gone) still starts what it created.
         """
+        return await self._detached(self._start(device_id, requested_by, source))
+
+    async def _start(self, device_id: int, requested_by: str, source: str) -> tuple[Task, bool]:
         task, target = await asyncio.to_thread(self._create, device_id, requested_by, source)
         if target is not None:
-            self._running_ids.add(task.id)
             runner = asyncio.create_task(self._run(task.id, target))
             self._running.add(runner)
             runner.add_done_callback(self._running.discard)
         return task, target is not None
+
+    def _budget_s(self) -> float:
+        """How long a wake may take before close_abandoned() may close it: the
+        first probe, the packets, the wait, and one more pause and probe that
+        can start just before the wait ends."""
+        settings = self._state.settings
+        return (
+            2 * settings.probe_timeout_s
+            + (PACKET_COUNT - 1) * self.packet_gap_s
+            + settings.wol_timeout_s
+            + settings.wol_probe_interval_s
+            + self._slack_s()
+        )
 
     def _create(
         self, device_id: int, requested_by: str, source: str
@@ -176,7 +192,7 @@ class WakeService(TaskRecorder):
                 status=TASK_RUNNING,
                 requested_at=now,
                 started_at=now,
-                deadline_at=now + timedelta(seconds=settings.wol_timeout_s),
+                deadline_at=now + timedelta(seconds=self._budget_s()),
             )
             session.add(task)
             session.flush()
@@ -191,6 +207,9 @@ class WakeService(TaskRecorder):
             )
             session.commit()
             session.refresh(task)
+            # Under the lock that close_abandoned() runs under: from here no
+            # other request takes the task for abandoned.
+            self._running_ids.add(task.id)
             return task, target
 
     # ---------- running ----------
@@ -266,6 +285,7 @@ class WakeService(TaskRecorder):
     async def shutdown(self) -> None:
         # A result still being retried is given up on: fail_interrupted() closes it.
         self._stopping = True
-        for runner in list(self._running):
-            runner.cancel()
-        await asyncio.gather(*self._running, return_exceptions=True)
+        pending = [*self._steps, *self._running]
+        for step in pending:
+            step.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)

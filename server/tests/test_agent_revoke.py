@@ -40,7 +40,7 @@ def test_revoke_turns_off_exactly_the_calling_token(client, admin):
         assert (
             client.post(HEARTBEAT, json=heartbeat_body(), headers=bearer(mine)).status_code == 200
         )
-    assert mine_id in client.app.state.store.token_last_used()
+    used = client.app.state.store.token_last_used()[mine_id]
 
     response = client.post(REVOKE, headers=bearer(mine))
 
@@ -49,8 +49,9 @@ def test_revoke_turns_off_exactly_the_calling_token(client, admin):
     assert _token_row(client, mine_id).revoked_at is not None
     assert _token_row(client, other_id).revoked_at is None
     assert _token_row(client, elsewhere_id).revoked_at is None
-    # The store forgot its pending last-used time.
+    # The store forgot its pending last-used time, which went into the row.
     assert mine_id not in client.app.state.store.token_last_used()
+    assert _token_row(client, mine_id).last_used_at == used
     # The same token is refused everywhere now, this endpoint included.
     assert client.post(HEARTBEAT, json=heartbeat_body(), headers=bearer(mine)).status_code == 401
     assert client.get(WHOAMI, headers=bearer(mine)).status_code == 401

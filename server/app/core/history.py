@@ -6,6 +6,7 @@ normally holds data. A bucket without data is returned with null values: the
 chart leaves a gap there instead of drawing a line down to zero (plan 4.2).
 """
 
+import math
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -137,8 +138,10 @@ def fixed_edges(now: datetime, span_s: int, step_s: int, tz: ZoneInfo) -> list[d
     buckets, and puts 6-hour buckets on local 00:00/06:00/12:00/18:00.
     """
     offset = int(now.astimezone(tz).utcoffset().total_seconds())
-    end_ts = int(now.timestamp())
-    first = (end_ts - span_s + offset) // step_s * step_s + step_s - offset
+    end_ts = math.floor(now.timestamp())
+    # The first local multiple of step_s at or after the range's start: always
+    # span_s // step_s buckets, also when the start falls exactly on one.
+    first = math.ceil((now.timestamp() - span_s + offset) / step_s) * step_s - offset
     edges = [datetime.fromtimestamp(ts, UTC) for ts in range(first, end_ts + 1, step_s)]
     if not edges or edges[-1] < now:
         edges.append(now)
@@ -150,8 +153,14 @@ def local_midnight(day: date, tz: ZoneInfo) -> datetime:
 
 
 def day_edges(now: datetime, days: int, tz: ZoneInfo) -> list[datetime]:
-    """Local calendar days, the last one being today (still in progress)."""
+    """Local calendar days, the last one being today (still in progress).
+
+    Exactly at midnight today has not started: the last day is yesterday, which
+    ends now, rather than an empty day at the end.
+    """
     today = now.astimezone(tz).date()
+    if local_midnight(today, tz) >= now:
+        today -= timedelta(days=1)
     edges = [local_midnight(today - timedelta(days=n), tz) for n in range(days - 1, -1, -1)]
     edges.append(now)
     return edges

@@ -1,5 +1,5 @@
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -28,6 +28,10 @@ from app.schemas.ids import RowId
 from devicehub_shared import PROTOCOL_VERSION
 
 router = APIRouter(prefix="/api", tags=["devices"])
+
+# Changes a status-history request with `since` returns at most. A laptop that
+# sleeps and wakes ten times a day has about 7,300 in a year.
+SINCE_MAX_CHANGES = 10_000
 
 
 def _require_device(session, device_id: int) -> Device:
@@ -147,20 +151,41 @@ def status_history(
     request: Request,
     _user: Annotated[str, Depends(require_user)],
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    since: Annotated[
+        datetime | None,
+        Query(description="every change after this time, and the last one before it"),
+    ] = None,
 ) -> StatusHistoryOut:
     """Status transitions of one device, newest first.
 
     A change where only the reason changed has from_status == to_status.
+
+    Without `since`: the newest `limit` changes. With it (a chart's start):
+    every change after it, up to SINCE_MAX_CHANGES, plus the last change at or
+    before it, whose to_status is the status the device had at `since`. A
+    chart can then shade its whole range correctly, however many changes there
+    were; `limit` does not apply.
     """
+    order = (StatusHistory.changed_at.desc(), StatusHistory.id.desc())
     with request.app.state.session_factory() as session:
         if session.get(Device, device_id) is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
-        rows = session.scalars(
-            select(StatusHistory)
-            .where(StatusHistory.device_id == device_id)
-            .order_by(StatusHistory.changed_at.desc(), StatusHistory.id.desc())
-            .limit(limit)
-        ).all()
+        mine = select(StatusHistory).where(StatusHistory.device_id == device_id)
+        if since is None:
+            rows = session.scalars(mine.order_by(*order).limit(limit)).all()
+        else:
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=UTC)
+            rows = session.scalars(
+                mine.where(StatusHistory.changed_at > since)
+                .order_by(*order)
+                .limit(SINCE_MAX_CHANGES)
+            ).all()
+            before = session.scalars(
+                mine.where(StatusHistory.changed_at <= since).order_by(*order).limit(1)
+            ).first()
+            if before is not None:
+                rows = [*rows, before]
     return StatusHistoryOut(
         device_id=device_id,
         changes=[StatusChangeOut.model_validate(row, from_attributes=True) for row in rows],

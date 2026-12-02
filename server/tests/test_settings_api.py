@@ -1,7 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
+from app.api import settings as settings_api
 from app.main import create_app
+from app.models import ApiToken, AuditLog
 from conftest import full_settings, heartbeat_body, make_settings
 
 URL = "/api/settings/devices"
@@ -200,6 +203,53 @@ def test_revoked_token_stops_working_at_once(client):
     # Revoking again keeps the first time.
     again = client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE).json()
     assert again["revoked_at"] == first
+
+
+def test_revoking_writes_the_last_use_held_in_memory(client):
+    # P3-37: a use since the last flush is in the answer and in the database,
+    # and the store holds nothing more for the token.
+    device_id = _device(client)
+    issued = client.post(f"{URL}/{device_id}/tokens", headers=WRITE).json()
+    token_id = issued["info"]["id"]
+    # The first one changes the status and is flushed at once; the second stays in memory.
+    assert _heartbeat(client, issued["token"]) == 200
+    assert _heartbeat(client, issued["token"]) == 200
+    store = client.app.state.store
+    used = store.token_last_used()[token_id]
+
+    revoked = client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE).json()
+
+    assert revoked["last_used_at"] is not None
+    assert token_id not in store.token_last_used()
+    with client.app.state.session_factory() as session:
+        assert session.get(ApiToken, token_id).last_used_at == used
+    (listed,) = client.get(TOKENS).json()["tokens"]
+    assert listed["last_used_at"] == revoked["last_used_at"]
+
+
+def test_two_revokes_at_once_are_audited_once(client, monkeypatch):
+    # P3-37: the second request reads the token before the first has revoked it.
+    device_id = _device(client)
+    token_id = client.post(f"{URL}/{device_id}/tokens", headers=WRITE).json()["info"]["id"]
+    real = settings_api._device_names
+    answers = []
+    started = []
+
+    def other_request_first(session):
+        if not started:
+            started.append(True)
+            answers.append(client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE))
+        return real(session)
+
+    monkeypatch.setattr(settings_api, "_device_names", other_request_first)
+    first = client.post(f"{TOKENS}/{token_id}/revoke", headers=WRITE)
+
+    (other,) = answers
+    assert (first.status_code, other.status_code) == (200, 200)
+    assert first.json()["revoked_at"] == other.json()["revoked_at"]
+    with client.app.state.session_factory() as session:
+        entries = session.scalars(select(AuditLog).where(AuditLog.action == "token_revoked")).all()
+    assert len(entries) == 1
 
 
 def test_a_new_token_leaves_the_old_one_working(client):

@@ -4,10 +4,11 @@ import hashlib
 import logging
 import secrets
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import Header, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from app.core.status import AGENTLESS_TYPES
 from app.core.timeutil import utcnow
@@ -65,6 +66,31 @@ def agent_refusal(device: Device) -> str | None:
 def takes_agent(device: Device) -> bool:
     """Whether an agent may report for this device (see agent_refusal)."""
     return agent_refusal(device) is None
+
+
+def revoke_token_row(session, token_id: int, last_used: datetime | None) -> bool:
+    """Revoke a token unless it already is. Returns whether this call did.
+
+    Conditional, so of two requests at once only one revokes it (and records
+    that in the audit trail). `last_used` is its use still held in memory
+    (StateStore.token_last_used), which goes into the row with it, so the store
+    can forget the token afterwards. The caller commits.
+    """
+    revoked = session.execute(
+        update(ApiToken)
+        .where(ApiToken.id == token_id, ApiToken.revoked_at.is_(None))
+        .values(revoked_at=utcnow())
+    ).rowcount
+    if revoked and last_used is not None:
+        session.execute(
+            update(ApiToken)
+            .where(
+                ApiToken.id == token_id,
+                or_(ApiToken.last_used_at.is_(None), ApiToken.last_used_at < last_used),
+            )
+            .values(last_used_at=last_used)
+        )
+    return bool(revoked)
 
 
 @dataclass(frozen=True)

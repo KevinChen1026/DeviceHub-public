@@ -56,6 +56,10 @@ class SelfMonitor:
             return self._tick(now)
 
     def _tick(self, now: datetime | None) -> int | None:
+        store = self._state.store
+        # Before reading: should the box be unticked (or the device disabled)
+        # while this collects, the report is dropped instead of stored.
+        switches = store.switch_marks()
         device_id = self._server_device_id()
         if device_id is None:
             self._primed_for = None
@@ -68,8 +72,7 @@ class SelfMonitor:
             self._collector.prime()
             self._primed_for = device_id
         report = self._collector.build_heartbeat(with_metrics=not first)
-        store = self._state.store
-        if store.record_self_report(device_id, report, now or utcnow()):
+        if store.record_self_report(device_id, report, now or utcnow(), switches):
             # A status change is written right away (plan 4.4). If that fails the
             # store keeps it for the next flush.
             try:

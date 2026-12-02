@@ -14,10 +14,11 @@ A task that is already closed (by close_abandoned(), fail_interrupted(), or the
 runner itself in an earlier step) is never written over: the first ending stands.
 """
 
+import asyncio
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 
 from sqlalchemy import select, update
@@ -32,6 +33,8 @@ log = logging.getLogger(__name__)
 # locked). After the last one the task is left running in the database, and is
 # closed by the next close_abandoned() of its device.
 FINISH_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 5.0)
+# Extra time a task is given beyond its own steps before it counts as abandoned.
+DEADLINE_SLACK_S = 10.0
 
 ERROR_INTERRUPTED = "interrupted"
 
@@ -124,9 +127,33 @@ class TaskRecorder:
         self._create_lock = self.guard.lock
         self._running_ids = self.guard.running_ids
         self._stopping = False
+        # Request steps that must not be cut in half (see _detached); cancelled
+        # when the server stops.
+        self._steps: set[asyncio.Task] = set()
 
     def close_abandoned(self, session, device_id: int) -> int:
         return self.guard.close_abandoned(session, device_id)
+
+    def _detached(self, coro: Coroutine):
+        """Run a request's step to its end even if the request is cancelled
+        meanwhile (a client gone, a timeout): its database write and what has to
+        follow it on the loop (starting the runner, a signal) belong together.
+        Only stopping the service cancels it."""
+        step = asyncio.ensure_future(coro)
+        self._steps.add(step)
+        step.add_done_callback(self._step_done)
+        return asyncio.shield(step)
+
+    def _step_done(self, step: asyncio.Task) -> None:
+        self._steps.discard(step)
+        # When the request is gone nobody else reads its error (a 404 or 409).
+        if not step.cancelled():
+            step.exception()
+
+    def _slack_s(self) -> float:
+        """Added to a task's deadline beyond its own steps: database steps that
+        wait out a locked database, and recording the result."""
+        return DEADLINE_SLACK_S + 2 * sum(self.finish_retry_delays)
 
     def _finish(self, task_id: int, outcome: Outcome) -> bool:
         """Record the outcome, retrying a few times. Never raises.

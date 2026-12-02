@@ -1,12 +1,13 @@
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from app.core.history import Sample, bucketize
+from app.core.history import RANGES, Sample, bucketize, day_edges, fixed_edges
 from app.core.state import StateStore
 from app.core.timeutil import utcnow
 from app.main import create_app
@@ -284,3 +285,43 @@ def test_bucketize_skips_out_of_range_samples_and_weights_averages():
         # A sample exactly at the end belongs to the last bucket.
         (at(60), 70, 70, 70),
     ]
+
+
+# ---------- bucket edges (P3-21) ----------
+
+TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+@pytest.mark.parametrize("name", ["1h", "24h", "7d", "30d"])
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 11, 14, 4, 0, tzinfo=UTC),  # local noon: on every boundary
+        datetime(2026, 11, 14, 4, 0, 0, 500_000, tzinfo=UTC),
+        datetime(2026, 11, 14, 4, 0, 30, tzinfo=UTC),
+        datetime(2026, 11, 14, 4, 1, 59, tzinfo=UTC),
+    ],
+)
+def test_fixed_ranges_always_have_the_same_number_of_buckets(name, now):
+    spec = RANGES[name]
+    edges = fixed_edges(now, spec.span_s, spec.step_s, TAIPEI)
+    assert len(edges) - 1 == spec.span_s // spec.step_s
+    assert edges[-1] == now
+    assert edges[0] >= now - timedelta(seconds=spec.span_s)
+    assert edges == sorted(set(edges))
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 11, 14, 16, 0, tzinfo=UTC),  # local midnight exactly
+        datetime(2026, 11, 14, 16, 0, 0, 1, tzinfo=UTC),
+        datetime(2026, 11, 14, 15, 59, 59, tzinfo=UTC),
+    ],
+)
+def test_day_ranges_have_no_empty_day_at_midnight(now):
+    edges = day_edges(now, 90, TAIPEI)
+    assert len(edges) - 1 == 90
+    assert edges[-1] == now
+    # Strictly increasing: no bucket of zero length.
+    assert all(a < b for a, b in zip(edges, edges[1:], strict=False))

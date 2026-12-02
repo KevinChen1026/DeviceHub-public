@@ -2,10 +2,9 @@ from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import update
 
 from app.core.audit import record
-from app.core.auth import AgentIdentity, require_agent, require_agent_token
+from app.core.auth import AgentIdentity, require_agent, require_agent_token, revoke_token_row
 from app.core.timeutil import utcnow
 from app.models import AUDIT_TOKEN_REVOKED, ApiToken, Device
 from devicehub_shared import (
@@ -53,13 +52,10 @@ def revoke_own_token(
     """
     state = request.app.state
     with state.session_factory() as session:
-        # Conditional, so two calls at once revoke (and record) it only once.
-        # Revoked or deleted since the check above: nothing left to do.
-        revoked = session.execute(
-            update(ApiToken)
-            .where(ApiToken.id == agent.token_id, ApiToken.revoked_at.is_(None))
-            .values(revoked_at=utcnow())
-        ).rowcount
+        # Only once for two calls at once. Revoked or deleted since the check
+        # above: nothing left to do.
+        used = state.store.token_last_used().get(agent.token_id)
+        revoked = revoke_token_row(session, agent.token_id, used)
         if revoked:
             token = session.get(ApiToken, agent.token_id)
             device = session.get(Device, agent.device_id)

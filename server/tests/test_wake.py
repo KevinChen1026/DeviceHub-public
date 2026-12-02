@@ -1,14 +1,17 @@
+import asyncio
+import contextlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.core.timeutil import utcnow
-from app.core.wake import send_magic_packet
+from app.core.wake import PACKET_GAP_S, WakeService, send_magic_packet
 from app.main import create_app
 from app.models import ACTION_WOL, SOURCE_WEB, TASK_RUNNING, AuditLog, Task
 from conftest import DEV_USER, Admin, bearer, heartbeat_body, make_settings
@@ -552,3 +555,75 @@ def test_a_wake_is_in_the_audit_trail_and_stays_after_the_device_is_deleted(tmp_
     assert [(e["actor"], e["subject"]) for e in wakes] == [(DEV_USER, "DESKTOP")]
     assert f"#{first['id']}" in wakes[0]["detail"]
     assert "web" in wakes[0]["detail"]
+
+
+# ---------- a request cut off half way, and the deadline (G-M2, G-L3) ----------
+
+
+def test_a_wake_whose_request_is_cancelled_still_runs(wake_client):
+    device_id = _desktop(wake_client)
+    wake_client.network.boots_after = 2
+    service = wake_client.app.state.wake
+    gate = threading.Event()
+    real = service._create
+
+    def slow_create(*args):
+        gate.wait(10)
+        return real(*args)
+
+    service._create = slow_create
+
+    async def request_then_cancel():
+        request = asyncio.ensure_future(service.request(device_id, DEV_USER, SOURCE_WEB))
+        await asyncio.sleep(0.1)  # in the database step by now
+        request.cancel()
+        gate.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await request
+
+    wake_client.portal.call(request_then_cancel)
+    deadline = time.monotonic() + 10
+    while not wake_client.get("/api/tasks").json()["tasks"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    (task,) = wake_client.get("/api/tasks").json()["tasks"]
+    # Created means run: not left "running" with no runner to hold the device.
+    assert _finished(wake_client, task["id"])["status"] == "succeeded"
+    assert len(wake_client.network.packets) == 3
+
+
+def test_a_new_wake_is_its_runners_before_the_lock_is_let_go(wake_client):
+    # Registered under TaskGuard.lock, in the same step that creates it: a
+    # close_abandoned() in between must not take it for abandoned.
+    device_id = _desktop(wake_client)
+    service = wake_client.app.state.wake
+    running = _LockWatch(service._create_lock)
+    service.guard.running_ids = service._running_ids = running
+    wake_client.network.up = True
+
+    _finished(wake_client, _wake(wake_client, device_id).json()["id"])
+
+    assert running.locked_on_add == [True]
+
+
+class _LockWatch(set):
+    """A running-ids set that notes whether the lock was held at each add."""
+
+    def __init__(self, lock) -> None:
+        super().__init__()
+        self._lock = lock
+        self.locked_on_add: list[bool] = []
+
+    def add(self, item) -> None:
+        self.locked_on_add.append(self._lock.locked())
+        super().add(item)
+
+
+@pytest.mark.parametrize("interval", [0.5, 10])
+def test_a_wake_is_given_time_for_its_last_probe_before_its_deadline(tmp_path, interval):
+    settings = make_settings(tmp_path, wol_timeout_s=90, wol_probe_interval_s=interval)
+    service = WakeService(SimpleNamespace(settings=settings))
+    probe = settings.probe_timeout_s
+    # The first probe, the packets, the wait, and one more pause and probe
+    # that can start just before the wait ends.
+    steps = probe + 2 * PACKET_GAP_S + settings.wol_timeout_s + interval + probe
+    assert service._budget_s() > steps

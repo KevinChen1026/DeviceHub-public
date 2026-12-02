@@ -8,12 +8,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core import state as state_module
 from app.core.monitor import run_checks
 from app.core.state import MonitoredDevice, StateStore
-from app.models import Device, DeviceStatus, Metric, StatusHistory
+from app.models import ApiToken, Device, DeviceStatus, Metric, StatusHistory
 from conftest import bearer, heartbeat_body
 from devicehub_shared import Heartbeat, Metrics
 
@@ -189,6 +189,65 @@ def test_transient_failure_while_retrying_device_by_device_keeps_the_rest(factor
     assert store.flush(factory) == 1
     assert [r.cpu_percent for r in _rows(factory, Metric, b)] == [20]
     assert _rows(factory, Metric, a) == []
+
+
+def test_a_failed_retry_puts_the_rest_back_in_its_order(factory, two):
+    # P3-55: the batch fails on its data, then the database is locked on the
+    # first device's turn. Everything goes back in the order it happened, not
+    # device by device in reverse.
+    a, b = two
+    store = StateStore()
+    store.record_heartbeat(a, 1, _heartbeat(), T0)  # A: unknown -> online
+    store.record_heartbeat(b, 1, _heartbeat(), T0)  # B: unknown -> online
+    store.mark_disabled([a], T0 + timedelta(seconds=1))  # A: online -> unknown
+    bad = IntegrityError("INSERT", {}, sqlite3.IntegrityError("constraint failed"))
+
+    with pytest.raises(OperationalError):
+        store.flush(Flaky(factory, bad, _locked()))
+    assert [(t.device_id, t.to_status) for t in store._transitions] == [
+        (a, "online"),
+        (b, "online"),
+        (a, "unknown"),
+    ]
+
+    store.flush(factory)
+    with factory() as session:
+        rows = session.scalars(select(StatusHistory).order_by(StatusHistory.id)).all()
+    assert [(r.device_id, r.to_status) for r in rows] == [
+        (a, "online"),
+        (b, "online"),
+        (a, "unknown"),
+    ]
+
+
+def test_a_failed_flush_keeps_a_tokens_last_use_unless_a_newer_one_came(factory, admin):
+    # P3-55: the put-back of token uses had no test.
+    device_id = admin.add_device("LAPTOP")
+    admin.issue_token(device_id)
+    with factory() as session:
+        token_id = session.scalar(select(ApiToken.id))
+    store = StateStore()
+    store.record_heartbeat(device_id, token_id, _heartbeat(), T0)
+
+    with pytest.raises(OperationalError):
+        store.flush(Flaky(factory, _locked()))
+    assert store.token_last_used() == {token_id: T0}
+
+    newer = T0 + timedelta(seconds=15)
+
+    def locked_while_used_again():
+        store.record_heartbeat(device_id, token_id, _heartbeat(), newer)
+        return _locked()
+
+    with pytest.raises(OperationalError):
+        store.flush(Flaky(factory, locked_while_used_again))
+    # The older use put back does not overwrite the newer one.
+    assert store.token_last_used() == {token_id: newer}
+
+    store.flush(factory)
+    with factory() as session:
+        assert session.get(ApiToken, token_id).last_used_at == newer
+    assert store.token_last_used() == {}
 
 
 # ---------- caps on what piles up while flushes fail ----------

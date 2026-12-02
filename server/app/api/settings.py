@@ -20,6 +20,7 @@ from app.core.auth import (
     new_agent_token,
     require_dashboard_write,
     require_user,
+    revoke_token_row,
     takes_agent,
 )
 from app.core.monitor import probe_target
@@ -245,6 +246,10 @@ def update_device(
             raise _conflict(error) from None
         session.refresh(device)
         out = _out(device)
+    if changed:
+        # A monitor tick or self-report that read the old settings skips the
+        # device once (e.g. no longer the server: no self-report lands after this).
+        request.app.state.store.note_switch(device_id)
     _monitoring_switched(request.app.state, device_id, was_enabled, data.enabled)
     return out
 
@@ -401,20 +406,26 @@ def issue_agent_token(device_id: RowId, request: Request, user: User) -> IssuedT
     dependencies=[Depends(require_dashboard_write)],
 )
 def revoke_token(token_id: RowId, request: Request, user: User) -> TokenOut:
-    """Stop accepting a token at once. Revoking twice keeps the first time."""
+    """Stop accepting a token at once. Revoking twice keeps the first time, and
+    only the request that revoked it is in the audit trail."""
+    store = request.app.state.store
     with request.app.state.session_factory() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "token not found")
         names = _device_names(session)
-        if token.revoked_at is None:
-            token.revoked_at = utcnow()
+        revoked = revoke_token_row(session, token_id, store.token_last_used().get(token_id))
+        if revoked:
             record(
                 session, user, AUDIT_TOKEN_REVOKED, _subject(token, names), f"{token.token_prefix}…"
             )
-            session.commit()
-            session.refresh(token)
-        return _token_out(token, names, {})
+        session.commit()
+        session.refresh(token)
+        out = _token_out(token, names, store.token_last_used())
+    if revoked:
+        # Its last use is in the database now; no later flush needs it.
+        store.forget_token(token_id)
+    return out
 
 
 def _removal_detail(token: ApiToken) -> str:
