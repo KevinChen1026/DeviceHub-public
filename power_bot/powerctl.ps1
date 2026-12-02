@@ -11,7 +11,7 @@
         sleep           - 進入睡眠
         shutdown        - 關機：倒數 20 秒，倒數中可以用 abort 取消；倒數結束會直接
                           關閉程式，未存檔的資料會遺失（見 $ShutdownGraceSeconds 的說明）
-        shutdown-force  - 強制關機，未存檔資料會遺失（graceful 被擋時的逃生出口）
+        shutdown-force  - 強制關機，未存檔資料會遺失（倒數結束後主機仍在線時的逃生出口）
         abort           - 取消倒數中的關機
 #>
 
@@ -139,7 +139,7 @@ switch -CaseSensitive ($cmd) {
     'shutdown-force' {
         Write-AuditLog 'shutdown (FORCED)'
         # 逃生出口：強制結束所有程式，未存檔的資料會遺失。
-        # 只在 graceful 被擋下之後、由使用者在 Discord 明確點擊才會送出。
+        # 只在倒數結束後主機仍在線（例如關機被 abort 或很慢）、由使用者明確確認後才會送出。
         # 先取消可能還掛著的優雅關機倒數，否則這次會被「已有關機排程」擋掉。
         # 沒有待處理關機時 /a 會回 1116，屬正常情況，忽略。
         Invoke-Quiet 'shutdown.exe /a'

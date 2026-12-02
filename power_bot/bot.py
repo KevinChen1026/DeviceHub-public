@@ -3,7 +3,7 @@ r"""Discord 遠端電源控制 Bot
 指令：
     /wake     - 送出 Wake-on-LAN 封包喚醒主機
     /sleep    - 讓主機進入睡眠
-    /shutdown - 讓主機關機（可取消；被程式擋住時可升級為強制關機）
+    /shutdown - 讓主機關機（可取消；倒數結束後仍在線時可升級為強制關機）
     /abort    - 取消倒數中的關機
     /status   - 查詢主機電源狀態與控制通道是否正常
 
@@ -48,7 +48,7 @@ PROBE_PORT = 22
 PROBE_INTERVAL = 3                   # 每隔幾秒探測一次
 WAKE_TIMEOUT = 90                    # 喚醒後最多等待幾秒
 SLEEP_TIMEOUT = 40                   # 送出睡眠後等主機離線的上限
-SHUTDOWN_TIMEOUT = 60                # 取消窗口關閉後，還等多久才判定關機被擋住
+SHUTDOWN_TIMEOUT = 60                # 取消窗口關閉後，還等多久才判定倒數結束後仍在線
 FORCE_TIMEOUT = 45                   # 強制關機後等主機離線的上限
 BUTTON_TIMEOUT = 300                 # 按鈕閒置多久後失效
 
@@ -393,7 +393,7 @@ async def sleep(interaction: discord.Interaction) -> None:
 #
 # 沒有這條連線的話，/shutdown 只看得到「主機還在線」：你用 /abort 取消之後，
 # 它會照樣走完流程，先說「已超過可取消時間，關機執行中」，再判定成「關機被
-# 程式阻擋」，然後遞出一顆強制關機按鈕——而你剛剛才明確表示不要關機。
+# 仍在線」，然後遞出一顆強制關機按鈕——而你剛剛才明確表示不要關機。
 #
 # 只有一台主機、一個使用者，所以單一槽位就夠了。
 active_shutdown: "asyncio.Event | None" = None
@@ -411,9 +411,10 @@ async def shutdown(interaction: discord.Interaction) -> None:
         await interaction.edit_original_response(content="主機目前未運作。")
         return
 
-    # 送出的是不加 /f 的優雅關機：有未存檔資料的程式可以擋下來。
-    # 被擋住的話下面會偵測到並提供強制關機，這樣「丟掉未存檔資料」
-    # 永遠是你明確按下去的結果，而不是預設行為。
+    # 送出的是 shutdown /s /t 20：/t 大於 0 時 Windows 隱含 /f，倒數結束後程式
+    # 會被直接關閉，擋不住（見規劃書 14.3），倒數中取消是唯一的保護。
+    # 倒數結束後主機若仍在線（例如被 shutdown /a 取消或關機很慢），下面會偵測到
+    # 並提供強制關機。
     shutdown_result = await send_action(CMD_SHUTDOWN)
     if not shutdown_result.ok:
         await interaction.edit_original_response(
@@ -464,7 +465,7 @@ async def run_shutdown(
         outcome = await do_abort()
         if outcome is AbortOutcome.NOTHING_PENDING:
             # 按鈕按得太晚：倒數已跑完，關機正在進行。不能說「已取消」，
-            # 也不能就此結束，接下來照常等主機關機（或被程式擋下）。
+            # 也不能就此結束，接下來照常等主機關機（或倒數後仍在線）。
             countdown_over = True
             await interaction.edit_original_response(
                 content=f"來不及取消：{abort_message(outcome)}\n等待關機結果...",
@@ -489,8 +490,8 @@ async def run_shutdown(
             view=None,
         )
 
-    # 第二階段：單純等關機完成。仍然要聽 abort_signal——關機卡在「應用程式
-    # 阻止關機」畫面時，shutdown /a 有機會還吃得下去。
+    # 第二階段：單純等關機完成。仍然要聽 abort_signal——關機很慢、尚未真的
+    # 開始時，shutdown /a 有機會還吃得下去。
     result = await wait_until_offline(SHUTDOWN_TIMEOUT, abort_event=abort_signal)
 
     if result == "aborted":
@@ -501,7 +502,7 @@ async def run_shutdown(
         await interaction.edit_original_response(content="主機已關機。")
         return
 
-    # 仍在線 = 卡在「應用程式阻止關機」畫面，提供升級選項
+    # 倒數結束後仍在線（不是程式阻擋；例如被 shutdown /a 取消或關機很慢），提供升級選項
     log.warning("優雅關機在 %s 秒後仍未生效，等待使用者決定是否強制", SHUTDOWN_TIMEOUT)
     force_view = ForceView()
     await interaction.edit_original_response(
