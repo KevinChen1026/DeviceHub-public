@@ -8,6 +8,41 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 
 **預計以 0.6.0 發版。** 下面「0.7.0：睡眠、關機與控制通道檢查」一段的程式也包含在 0.6.0 裡，但**不啟用**：Pi 不設 `DEVICEHUB_SSH_KEY_PATH`（沒有金鑰時電源操作一律被拒絕），設備的電源控制維持「無」。0.7.0 在桌機實機驗收後才啟用（規劃書第 14 節開頭的分界說明）。API 的變更不受「不啟用」影響，0.6.0 起就生效，例如 `PUT /api/settings/devices/{id}` 多了必填的 `power_control` 與 `ssh_user`。
 
+### 2026-12 程式碼審查的修復（`docs/code-review-2026-12.md`）
+
+以下都只有單元與整合測試，**還沒有在 Pi 或 Windows 實機上執行過**。
+
+伺服器：
+
+- 停止服務有時間上限：進行中的請求最多等 3 秒、背景執行緒最多等 5 秒，確保在 systemd 的 20 秒強制結束前寫回記憶體中的狀態並釋放資料庫鎖（P2-10）。
+- migration 一直失敗時，升級前快照不再每次重啟都整檔重寫；剛寫好的快照不會被清掉；資料庫路徑是符號連結時，快照放在真正的檔案旁邊（P2-11、P3-23）。
+- 系統時鐘在執行中大幅往前跳時，保留期清理改用實際經過的時間，不會刪掉每日彙整、狀態歷程、操作紀錄與任務，並在 log 記錄錯誤（P3-22）。
+- 備份紀錄寫不進資料庫時，不再每分鐘重做一次備份、擠掉舊的每日備份（P3-24）。
+- `restore` 拒絕比目前程式新的版本做出來的備份；同一秒還原兩次時，第二份 `before-restore` 加上 `-2` 而不是覆寫；資料庫損壞時保留的複本權限為 600，並清掉暫存檔的 `-journal`／`-wal`／`-shm`（P3-25）。
+- `devicehub-admin`：`revoke-token` 可以直接貼完整 Token（以雜湊比對），任何訊息都不印出 Token；`set-device`、`issue-token` 的設備名稱不分大小寫；`set-device` 的操作紀錄記下實際改了哪些欄位，沒有改變時不記（P3-35）。測試不再讀取開發機上真的 `.env`。
+- 刪除設備會先取得任務鎖：與喚醒、睡眠、關機同時發生時不再回 500，也不會在刪除後仍送出喚醒或 SSH（有進行中的任務回 409）（P3-5）。
+- 位址驗證：IPv6 zone ID 只接受英數字、`_`、`.`、`-`（最長 15 字元）；`lan_ip`、MAC、廣播位址有長度上限；`::ffff:255.255.255.255` 這類 IPv4 對映位址也會被當成廣播、群播或未指定位址拒絕；WOL 廣播位址不接受 `0.0.0.0` 與群播位址；SSH 使用者、主機名稱與 MAC 的格式檢查改用 `\Z` 並限定 ASCII（P3-6）。
+- 超出 64 位元範圍或小於 1 的 id 回 422，不再回 500 或 404；含單獨 surrogate 字元或巢狀數千層的請求內容，422 回應不再變成 500（P3-31～P3-33）。
+- 設備名稱比較時忽略看不見的組合字元，外觀相同的名稱不能並存；名稱不能以組合字元開頭；表情符號用的 U+FE0F 仍可使用（P3-34）。
+
+Windows 安裝程式：
+
+- 檢查 `C:\ProgramData\DeviceHub` 時不跟隨連結，指向不存在位置的 junction 也會被拒絕；資料夾或 `logs` 允許一般帳號寫入，或 `agent.env` 允許一般帳號讀取時，同樣拒絕使用（P2-19）。
+- 更新與解除安裝時先停用排程工作再停止 Agent，看門狗不會在複製檔案時重新啟動 Agent 而鎖住檔案；更新失敗時重新啟用（P3-41）。
+- 直接執行 `unins000.exe` 或靜默解除安裝時，也會刪除排程工作並停止 Agent；`agent.env` 與記錄檔比照「保留設定」保留，不撤銷 Token（P3-42）。
+- 只有伺服器回 401 `invalid agent token` 才當成 Token 失效；設備停用（403）時保留原本的 Token 並說明原因（P3-43）。
+- `schtasks.exe`、`explorer.exe` 以完整路徑啟動，原生 DLL 只從 System32 載入；`agent.env` 改為一次原子取代（P3-44、P3-45）。
+- 引擎、排程 XML 與解除安裝用的複本改放在只有系統管理員能修改的 `C:\Windows\Temp\DeviceHubSetup-<隨機>`；重複開啟解除安裝不再留下看不見的程序；引擎記錄改存到 `C:\ProgramData\DeviceHub\logs\setup-engine.log`（P3-46）。
+- 「顯示／隱藏」Token 不再清掉已確認的結果；「再試一次」出錯時不會鎖住關閉按鈕；頁面內容過長時可以捲動（P3-47～P3-49）。
+- 舊的 PowerShell 安裝腳本（`install-agent.ps1`／`.cmd`、`uninstall-agent.ps1`）標為已停用：在多帳號電腦上不安全，請改用安裝程式（P2-13）。
+
+其他：
+
+- CI 的 Windows job 多一步編譯 WPF 安裝程式（只檢查能編譯，不含 Inno Setup）（P3-50）。
+- `.gitignore` 改為忽略整個 `server/data/`，包含升級前快照與 `known_hosts`（P2-12）。
+- 換行規則統一以 `.gitattributes` 為準：`*.ps1`、`*.cmd` 在工作目錄是 CRLF，其餘一律 LF（P3-52）。
+- `docs/deployment.md`：更正 `DEVICEHUB_HOST` 不是 loopback 時的處理方式；補上 `set-device` 的電源旗標、取消關機的第五種結果、`ssh-keyscan` 位址要與設備設定一致、桌機 ACL 指令的順序（P2-14、P3-61）。
+
 ### 伺服器
 
 - **還原**：`restore` 改用 SQLite 備份 API，`-wal` 裡的資料不再遺失；換檔只剩一次改名，中途被打斷不會留下空資料庫；`before-restore` 檔是單一完整的檔案。
@@ -24,7 +59,6 @@ MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先�
 - `devicehub-admin add-device`／`set-device` 套用與設定頁相同的驗證；`revoke-token` 至少要 6 個字元的前綴，有歧義時不動作。
 - systemd unit：等待 `time-sync.target`，加上 `MemoryHigh=384M`、`MemoryMax=512M`。更新後要重新複製 unit 檔並 `daemon-reload`。**注意：Pi 的核心預設關閉記憶體 cgroup，要另外開啟，這兩個上限才會生效**（見 `docs/deployment.md` 的已知限制）。
 - **區網 IP**：不再接受 `0.0.0.0`、`::`、群播位址與 `255.255.255.255`（`devicehub-admin` 套用同一組規則）；WOL 廣播位址的規則不變。
-- **設定 API**：`PUT /api/settings/devices/{id}` 維持整筆取代（省略的欄位會被重設為預設值），現在明確寫在模型說明與 `docs/deployment.md`；Dashboard 與 `devicehub-admin` 本來就送完整欄位。
 - **安裝程式下載**：`build-agent-installer.ps1 -Upload` 先以 `.part` 暫存名稱上傳、傳完再改名，上傳到一半不會被當成最新版；伺服器只認完整的 `DeviceHub-Agent-Setup-<版本>.exe`，版本以數字比較（0.10.0 高於 0.9.0）。
 - **`scripts/bump_version.py`**：先檢查所有檔案，確認都存在且找得到版本號才開始寫入，不會再留下改到一半的目錄；寫入中途失敗時會列出已改的檔案。
 - 文件：`docs/deployment.md` 補上信任邊界（Pi 本機帳號即 Dashboard 使用者）與 `DEVICEHUB_TIMEZONE` 要在第一次使用前設好。
