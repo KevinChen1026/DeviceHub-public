@@ -1,12 +1,24 @@
 # DeviceHub
 
-個人跨設備管理平台：以 Raspberry Pi 5 為中央伺服器，透過 Tailscale 監控與操作家中及外出的設備。
+個人跨設備管理平台。Raspberry Pi 5 上的 FastAPI + SQLite 伺服器，搭配 Windows Agent 與 Web Dashboard，以 Tailscale 將家中與外出的設備組成私人網路，不對外公開；可監控設備狀態、查看歷史圖表、遠端喚醒，並每日自動備份。
 
 完整規劃見 [DeviceHub_Plan.md](DeviceHub_Plan.md)。
 
 ## 目前進度
 
-Phase 1（MVP）的功能都已做完（0.5.0 起），目前版本見 `VERSION`。規劃書第 14 節的 Phase 1 還有 6 項驗證與補充沒有勾：`device_config` 資料模型、網路可達性加入 Tailscale 節點狀態、在 Pi 上實測桌機 Web 喚醒、在 Pi 上確認 CPU 溫度與系統碟寫入速率、實測一週的 microSD 寫入量、在 Pi 上完成一次還原測試。資料流程：
+MVP 的功能都已做完（0.5.0 起），目前版本見 `VERSION`。0.5.2 之後做過一次完整的程式碼審查並修復（[docs/code-review-2026-11.md](docs/code-review-2026-11.md)），這些修改列在 `CHANGELOG.md` 的「未發版」，要等 0.6.0 才會部署到 Pi。0.7.0 的電源操作程式也已在 `main`，會隨 0.6.0 一起部署但不啟用，實機驗收後才在 0.7.0 開啟。
+
+接下來的順序（規劃書第 14 節）：
+
+| 版本 | 主題 |
+| --- | --- |
+| 0.6.0 | 穩定化發版：2026-12 審查的修復、安裝程式手動測試、Pi 升級與還原測試、實機確認（電源操作的程式隨附但不啟用） |
+| 0.7.0 | 實機驗收後啟用睡眠、關機、取消、強制關機，可從 Web 執行 |
+| 0.8.0 | 事件、通知與外部存活監控 |
+| 0.8.x | Discord Bot 改為呼叫後端 API 的薄殼 |
+| 0.9.0 | 筆電（休眠辨識）與 NAS |
+
+資料流程：
 
 ```
 Windows Agent ──心跳（HTTPS + Token）──▶ FastAPI ──▶ 記憶體狀態 ──每 60 秒──▶ SQLite
@@ -46,7 +58,7 @@ Pi 自己也是一台受監控的設備，但不裝 Agent：在設定頁編輯 P
 - `GET /api/settings/backups`：最近一次備份、本機保留的備份檔、是否該注意（`stale`）。
 - `POST /api/settings/backups`：立即備份，完成後回傳結果；寫入操作紀錄。
 
-到 0.5.0 為止，Phase 1（MVP）的功能都已做完，剩下的是上述 6 項（見規劃書第 14 節）。尚未包含：休眠判斷（需要 Agent 的休眠通知）、睡眠與關機等電源操作（Phase 3）、事件通知（Phase 4）。各階段的進度見規劃書第 14 節。
+尚未包含：睡眠與關機等電源操作（0.7.0，目前由 `power_bot` 提供）、事件通知（0.8.0）、休眠判斷與 NAS 監控（0.9.0）。
 
 ## 專案結構
 
@@ -54,11 +66,12 @@ Pi 自己也是一台受監控的設備，但不裝 Agent：在設定頁編輯 P
 | --- | --- |
 | `shared/` | 伺服器與 Agent 共用的協定（心跳格式、協定版本）與採集程式（psutil） |
 | `server/` | FastAPI 後端、Alembic migration、Dashboard、管理指令 |
-| `agents/windows/` | Windows Agent：蒐集 CPU／RAM 並定期回報 |
-| `power_bot/` | 目前使用中的 Discord 電源控制 Bot（Phase 3 才整合） |
-| `deploy/` | 部署用檔案（systemd 服務檔、Windows Agent 安裝／移除腳本） |
-| `scripts/` | 在 Pi 上執行的腳本：環境檢查、更新版本 |
-| `docs/` | 文件：[部署到 Raspberry Pi](docs/deployment.md)、[安裝 Windows Agent](docs/agent-windows.md) |
+| `agents/windows/` | Windows Agent：蒐集 CPU、RAM、網路速率、磁碟用量並定期回報 |
+| `power_bot/` | 目前使用中的 Discord 電源控制 Bot（保留但較少使用，0.8.x 改為呼叫後端 API） |
+| `deploy/` | 部署用檔案：systemd 服務檔、Windows Agent 安裝程式（WPF 加 Inno Setup）與建置腳本 |
+| `scripts/` | 在 Pi 上執行的環境檢查與更新腳本、改版本號的 `bump_version.py` |
+| `docs/` | 文件：[部署到 Raspberry Pi](docs/deployment.md)、[安裝 Windows Agent](docs/agent-windows.md)、[2026-11 程式碼審查](docs/code-review-2026-11.md) |
+| `CLAUDE.md` | 給協作 agent 的規則：不能違反的安全、資料庫與檔案格式慣例 |
 
 三個 Python 套件由 [uv](https://docs.astral.sh/uv/) workspace 管理，共用一份 `uv.lock`。
 
@@ -67,7 +80,7 @@ Pi 自己也是一台受監控的設備，但不裝 Agent：在設定頁編輯 P
 需求：[uv](https://docs.astral.sh/uv/)。Python 3.13 由 uv 自動安裝。
 
 ```bash
-uv sync
+uv sync --all-packages
 ```
 
 ### 在本機執行
@@ -148,6 +161,14 @@ uv run ruff check .
 uv run ruff format .
 ```
 
+Dashboard 的純邏輯（`server/app/static/js/pure.js`）用 Node 內建的測試執行器，需要 Node 18 以上，不必安裝套件：
+
+```bash
+node --test server/tests_js/*.test.mjs
+```
+
+每次 push 到 `main`，GitHub Actions 會在 Ubuntu 與 Windows 上跑測試，Ubuntu 另跑 ruff 與 JS 測試（`.github/workflows/ci.yml`）。
+
 ## 發版
 
 整個專案只有一個版本號，寫在根目錄的 `VERSION`；網站側欄、Agent 和安裝程式都顯示它，`CHANGELOG.md` 記錄每一版改了什麼。
@@ -185,10 +206,15 @@ uv run ruff format .
 ## 安全設計
 
 - **使用者驗證**：正式環境中 FastAPI 只綁定 `127.0.0.1`，對外由 `tailscale serve` 提供 HTTPS，並以它附加的 `Tailscale-User-Login` header 比對 `DEVICEHUB_ALLOWED_USERS`。允許清單為空時拒絕所有人。
-- **`DEVICEHUB_DEV_USER` 絕對不可在 Pi 上設定**：設定後，沒有 Tailscale 身分的請求會被視為該使用者。綁定位址不是 loopback 時，伺服器會拒絕啟動。
+- **`DEVICEHUB_DEV_USER` 絕對不可在 Pi 上設定**：設定後，沒有 Tailscale 身分的請求會被視為該使用者。作為防線，帶有代理標頭的請求（也就是經過 `tailscale serve` 的請求）不套用它；綁定位址不是 loopback 時，伺服器會拒絕啟動。
+- **CSRF 防護**：Dashboard 的所有變更請求都要帶 `X-DeviceHub-Request: 1` 標頭，且 `Sec-Fetch-Site` 只能是 `same-origin` 或 `none`，其他網站觸發的請求會被拒絕。
+- **縮小暴露面**：請求內容上限 64 KB；每個回應都帶 Content-Security-Policy（只允許同源，沒有 inline script 或 style）與 `X-Frame-Options: DENY`；`/docs` 與 `/openapi.json` 關閉。
 - **Agent 驗證**：每個 Agent 一組 Token，資料庫只存 SHA-256 雜湊。伺服器以 Token 決定設備身分，不採信 payload 內容，Agent 無法冒用其他設備。
 - **Agent 不開放任何監聽埠**，只主動連線到伺服器。
+- **Windows 端**：設定與記錄檔所在的 `C:\ProgramData\DeviceHub` 只有 SYSTEM 與 Administrators 能存取；解除安裝時會向伺服器撤銷這台的 Token（選擇保留設定時除外）。
 - `.env`、資料庫檔案與 `scripts/pi_check.txt` 不進版本控制。
+
+完整的設計理由見規劃書第 11 節。
 
 ## 儲存寫入策略
 
