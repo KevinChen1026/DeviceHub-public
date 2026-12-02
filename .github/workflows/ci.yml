@@ -56,3 +56,10 @@ jobs:
       - name: JS unit tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: node --test server/tests_js/*.test.mjs
+
+      # Compile check of the WPF setup app only (no Inno Setup, no engine, no
+      # fonts: the csproj skips what is not there). The runner's own .NET SDK
+      # is used; net48 reference assemblies come from NuGet.
+      - name: Build Windows setup app
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: dotnet build deploy/windows/setup/DeviceHubSetup.csproj -c Release

@@ -1,4 +1,6 @@
-* text=auto
+# Every text file is LF in the working tree too, whatever core.autocrlf says
+# (CLAUDE.md, 檔案格式). Only the Windows scripts below are CRLF.
+* text=auto eol=lf
 
 # Runs on the Raspberry Pi: must stay LF
 *.sh   text eol=lf

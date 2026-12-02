@@ -39,8 +39,8 @@ pi_check.txt
 Thumbs.db
 .DS_Store
 
-# Agent installers uploaded to the Pi (built by deploy/windows/build-agent-installer.ps1)
-server/data/downloads/
+# Real database, pre-upgrade snapshots, known_hosts, downloads: nothing in here is source
+server/data/
 
 # .NET build output (deploy/windows/setup)
 bin/

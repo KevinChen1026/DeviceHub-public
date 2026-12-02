@@ -116,9 +116,11 @@ CI（`.github/workflows/ci.yml`）在 Ubuntu 與 Windows 都跑測試；ruff 與
 
 ## 檔案格式
 
-- `power_bot/powerctl.ps1`：UTF-8 含 BOM、CRLF。
-- `deploy/windows/install-agent.cmd`：CRLF。
-- 其餘文字檔 LF、UTF-8 不含 BOM。
+換行規則以 `.gitattributes` 為準：
+
+- Windows 腳本（`*.ps1`、`*.cmd`）在工作目錄是 CRLF；`power_bot/powerctl.ps1` 另外要 UTF-8 含 BOM。
+- 其餘文字檔一律 LF、UTF-8 不含 BOM。
+- git 索引（repo 內）一律存 LF，CRLF 是 checkout 時才轉的；不要為了換行把整個檔案重寫成另一種。
 
 ## 文件與語言
 
