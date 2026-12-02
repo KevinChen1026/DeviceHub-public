@@ -12,6 +12,7 @@ from app.core.power import PowerUnavailable
 from app.core.timeutil import utcnow
 from app.core.wake import WakeUnavailable
 from app.models import SOURCE_WEB, Device, Task
+from app.schemas.ids import RowId, RowIdFilter
 from app.schemas.task import AbortOut, PowerCheckOut, TaskListOut, TaskOut
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -35,7 +36,9 @@ def _device_name(request: Request, device_id: int) -> str | None:
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_dashboard_write)],
 )
-async def wake_device(device_id: int, request: Request, response: Response, user: User) -> TaskOut:
+async def wake_device(
+    device_id: RowId, request: Request, response: Response, user: User
+) -> TaskOut:
     """Wake a device and track whether it really comes up.
 
     202 with the new task; 200 with the unfinished one when a wake of this
@@ -61,7 +64,9 @@ async def wake_device(device_id: int, request: Request, response: Response, user
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_dashboard_write)],
 )
-async def sleep_device(device_id: int, request: Request, response: Response, user: User) -> TaskOut:
+async def sleep_device(
+    device_id: RowId, request: Request, response: Response, user: User
+) -> TaskOut:
     """Put a device to sleep over the SSH control channel and track whether it goes.
 
     202 with the new task; 200 with the unfinished one when a sleep of this
@@ -87,7 +92,7 @@ async def sleep_device(device_id: int, request: Request, response: Response, use
     dependencies=[Depends(require_dashboard_write)],
 )
 async def shutdown_device(
-    device_id: int, request: Request, response: Response, user: User
+    device_id: RowId, request: Request, response: Response, user: User
 ) -> TaskOut:
     """Shut a device down over the SSH control channel, gracefully.
 
@@ -115,7 +120,7 @@ async def shutdown_device(
     response_model=AbortOut,
     dependencies=[Depends(require_dashboard_write)],
 )
-async def abort_shutdown(device_id: int, request: Request, user: User) -> AbortOut:
+async def abort_shutdown(device_id: RowId, request: Request, user: User) -> AbortOut:
     """Cancel a shutdown that is counting down (or blocked), whoever started it.
 
     Always a 200 with what happened: aborted, nothing_pending (too late: the
@@ -137,7 +142,7 @@ async def abort_shutdown(device_id: int, request: Request, user: User) -> AbortO
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_dashboard_write)],
 )
-async def force_shutdown(device_id: int, request: Request, user: User) -> TaskOut:
+async def force_shutdown(device_id: RowId, request: Request, user: User) -> TaskOut:
     """Confirm a forced shutdown. Unsaved data of the programs on the device is lost.
 
     Only a shutdown that a program blocked (status awaiting_confirmation) can be
@@ -158,7 +163,7 @@ async def force_shutdown(device_id: int, request: Request, user: User) -> TaskOu
     response_model=PowerCheckOut,
     dependencies=[Depends(require_dashboard_write)],
 )
-async def check_power_channel(device_id: int, request: Request, user: User) -> PowerCheckOut:
+async def check_power_channel(device_id: RowId, request: Request, user: User) -> PowerCheckOut:
     """Send `ping` over the SSH control channel and report whether powerctl answered.
 
     Changes nothing on the device. Takes up to about 15 seconds when the device
@@ -177,7 +182,7 @@ async def check_power_channel(device_id: int, request: Request, user: User) -> P
 def list_tasks(
     request: Request,
     _user: User,
-    device_id: int | None = None,
+    device_id: RowIdFilter = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> TaskListOut:
     """Tasks, newest first; optionally those of one device."""
@@ -190,7 +195,7 @@ def list_tasks(
 
 
 @router.get("/tasks/{task_id}", response_model=TaskOut)
-def get_task(task_id: int, request: Request, _user: User) -> TaskOut:
+def get_task(task_id: RowId, request: Request, _user: User) -> TaskOut:
     with request.app.state.session_factory() as session:
         task = session.get(Task, task_id)
         if task is None:

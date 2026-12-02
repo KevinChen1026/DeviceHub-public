@@ -21,7 +21,8 @@ POWER_CONTROLS = (POWER_CONTROL_NONE, POWER_CONTROL_SSH)
 
 # What may be an SSH user: a Windows account name. No leading '-', so it can
 # never be read as an option; nothing a shell or ssh would treat specially.
-SSH_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+# \Z, not $: "$" also matches before a trailing newline.
+SSH_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}\Z")
 
 
 class Device(Base):

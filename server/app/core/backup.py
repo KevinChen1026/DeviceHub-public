@@ -314,6 +314,9 @@ class BackupService:
         self._lock = threading.Lock()
         # Local day known to have a successful backup: saves asking the database every tick.
         self._done_day: date | None = None
+        # A failed backup whose record could not be written either: retried
+        # after RETRY_AFTER like a recorded one.
+        self._unrecorded_failure_at: datetime | None = None
         # The latest copy to the second location; its thread may outlive the
         # backup that started it when the share hangs.
         self._copy_job: _CopyJob | None = None
@@ -412,12 +415,24 @@ class BackupService:
         # The local backup is recorded before the copy starts: a share that
         # hangs cannot keep it from being written.
         row.finished_at = self.clock()
-        with self._session_factory.begin() as session:
-            session.add(row)
-            if trigger == BACKUP_MANUAL:
-                # Same transaction as the result, like every other audit entry.
-                detail = row.file_name or f"失敗：{row.error_message}"[:255]
-                record(session, requested_by, AUDIT_BACKUP_REQUESTED, AUDIT_SUBJECT, detail)
+        try:
+            with self._session_factory.begin() as session:
+                session.add(row)
+                if trigger == BACKUP_MANUAL:
+                    # Same transaction as the result, like every other audit entry.
+                    detail = row.file_name or f"失敗：{row.error_message}"[:255]
+                    record(session, requested_by, AUDIT_BACKUP_REQUESTED, AUDIT_SUBJECT, detail)
+        except Exception:
+            # due() looks in the database for today's backup and for a recent
+            # failure. Without a record it would see neither and run again on
+            # every tick, and every successful run pushes one more older daily
+            # backup out (prune above). Remember the outcome here instead.
+            if row.status == BACKUP_SUCCEEDED:
+                self._done_day = local.date()
+            else:
+                self._unrecorded_failure_at = row.finished_at
+            log.error("could not record backup %s in the database", row.file_name or "(failed)")
+            raise
         if final is not None and copy_dir is not None:
             self._copy(row, final, copy_dir)
         if row.status == BACKUP_SUCCEEDED:
@@ -533,6 +548,9 @@ class BackupService:
         local = now.astimezone(settings.tz)
         today = local.date()
         if self._done_day == today or local.time() < at:
+            return False
+        failed_at = self._unrecorded_failure_at
+        if failed_at is not None and timedelta(0) <= now - failed_at < RETRY_AFTER:
             return False
         with self._session_factory() as session:
             done = session.scalar(

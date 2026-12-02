@@ -247,3 +247,164 @@ def test_revoke_token_lists_an_ambiguous_prefix_and_revokes_nothing(tmp_path, mo
     assert err.count("dh_SAMEPRE...") == 2
     with make_session_factory(make_engine(settings.database_url))() as session:
         assert all(t.revoked_at is None for t in session.scalars(select(ApiToken)))
+
+
+def _audit(tmp_path) -> list[tuple[str, str, str | None]]:
+    engine = make_engine(f"sqlite:///{(tmp_path / 'cli.db').as_posix()}")
+    try:
+        with make_session_factory(engine)() as session:
+            rows = session.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+            return [(r.action, r.subject, r.detail) for r in rows]
+    finally:
+        engine.dispose()
+
+
+def _tokens(tmp_path) -> list[ApiToken]:
+    engine = make_engine(f"sqlite:///{(tmp_path / 'cli.db').as_posix()}")
+    try:
+        with make_session_factory(engine)() as session:
+            return list(session.scalars(select(ApiToken).order_by(ApiToken.id)))
+    finally:
+        engine.dispose()
+
+
+# ---------- P3-35: revoke-token with the whole token ----------
+
+
+def test_revoke_token_accepts_the_whole_token_and_never_prints_it(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "A", "--location", "home", "--lan-ip", "10.0.0.2")
+    first, second = _two_tokens(tmp_path, monkeypatch, capsys)
+
+    assert run_cli(tmp_path, monkeypatch, "revoke-token", second) == 0
+
+    out, err = capsys.readouterr()
+    assert second not in out + err
+    assert second[:10] in out
+    assert [t.revoked_at is not None for t in _tokens(tmp_path)] == [False, True]
+    assert first.startswith(_tokens(tmp_path)[0].token_prefix)
+
+
+def test_a_wrong_or_revoked_whole_token_is_refused_without_printing_it(
+    tmp_path, monkeypatch, capsys
+):
+    _add(tmp_path, monkeypatch, "A", "--location", "home", "--lan-ip", "10.0.0.2")
+    run_cli(tmp_path, monkeypatch, "issue-token", "A")
+    token = capsys.readouterr().out.strip().splitlines()[-1]
+    # Same stored prefix, different secret: the prefix alone must not revoke it.
+    wrong = token[:-1] + ("A" if token[-1] != "A" else "B")
+
+    for given in (wrong, token[:20]):
+        assert run_cli(tmp_path, monkeypatch, "revoke-token", given) == 1
+        out, err = capsys.readouterr()
+        assert given not in out + err
+    assert _tokens(tmp_path)[0].revoked_at is None
+
+    assert run_cli(tmp_path, monkeypatch, "revoke-token", token) == 0
+    capsys.readouterr()
+    assert run_cli(tmp_path, monkeypatch, "revoke-token", token) == 1
+    out, err = capsys.readouterr()
+    assert token not in out + err and "no active token" in err
+    assert [action for action, _, _ in _audit(tmp_path)].count("token_revoked") == 1
+
+
+# ---------- P3-35: set-device ----------
+
+
+def test_set_device_records_which_fields_changed(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "PC", "--location", "home", "--lan-ip", "10.0.0.2")
+    args = ("set-device", "PC", "--power-control", "ssh", "--ssh-user", "kevin")
+    assert run_cli(tmp_path, monkeypatch, *args) == 0
+    assert run_cli(tmp_path, monkeypatch, "set-device", "PC", "--probe-port", "22") == 0
+
+    device = _device(tmp_path, "PC")
+    assert (device.power_control, device.ssh_user, device.probe_port) == ("ssh", "kevin", 22)
+    # Field names, as the settings page writes them; never the values.
+    assert _audit(tmp_path)[1:] == [
+        ("device_updated", "PC", "電源控制、SSH 使用者"),
+        ("device_updated", "PC", "探測埠"),
+    ]
+
+
+def test_set_device_that_changes_nothing_records_nothing(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "PC", "--location", "home", "--lan-ip", "10.0.0.2")
+    capsys.readouterr()
+
+    assert run_cli(tmp_path, monkeypatch, "set-device", "PC", "--lan-ip", "10.0.0.2") == 0
+
+    assert "nothing to change" in capsys.readouterr().out
+    assert len(_audit(tmp_path)) == 1  # only the add
+
+
+def test_power_control_flags_are_validated_like_the_api(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "PC", "--location", "home", "--lan-ip", "10.0.0.2")
+    capsys.readouterr()
+    # SSH power control needs an account.
+    assert run_cli(tmp_path, monkeypatch, "set-device", "PC", "--power-control", "ssh") == 1
+    assert "SSH 使用者" in capsys.readouterr().err
+    args = ("set-device", "PC", "--power-control", "ssh", "--ssh-user=-oProxyCommand=x")
+    assert run_cli(tmp_path, monkeypatch, *args) == 1
+    assert "連字號" in capsys.readouterr().err
+    assert _device(tmp_path, "PC").power_control == "none"
+
+    args = ("set-device", "PC", "--power-control", "ssh", "--ssh-user", "kevin")
+    assert run_cli(tmp_path, monkeypatch, *args) == 0
+    # Switched off again; the account can then be cleared too.
+    assert run_cli(tmp_path, monkeypatch, "set-device", "PC", "--power-control", "none") == 0
+    assert run_cli(tmp_path, monkeypatch, "set-device", "PC", "--ssh-user", "") == 0
+    device = _device(tmp_path, "PC")
+    assert (device.power_control, device.ssh_user) == ("none", None)
+
+
+def test_add_device_takes_the_power_control_flags(tmp_path, monkeypatch):
+    args = ("--location", "home", "--lan-ip", "10.0.0.2", "--power-control", "ssh")
+    assert _add(tmp_path, monkeypatch, "PC", *args, "--ssh-user", "kevin") == 0
+    device = _device(tmp_path, "PC")
+    assert (device.power_control, device.ssh_user) == ("ssh", "kevin")
+
+
+# ---------- P3-35: names ignore case, as everywhere else ----------
+
+
+def test_set_device_and_issue_token_find_a_name_in_any_case(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "DeskTop", "--location", "home", "--lan-ip", "10.0.0.2")
+
+    assert run_cli(tmp_path, monkeypatch, "set-device", "desktop", "--probe-port", "22") == 0
+    assert run_cli(tmp_path, monkeypatch, "issue-token", "DESKTOP") == 0
+
+    assert _device(tmp_path, "DeskTop").probe_port == 22
+    assert [subject for _, subject, _ in _audit(tmp_path)] == ["DeskTop"] * 3
+
+
+def test_names_that_clash_from_before_the_rule_are_not_guessed(tmp_path, monkeypatch, capsys):
+    _add(tmp_path, monkeypatch, "PC", "--location", "home", "--lan-ip", "10.0.0.2")
+    engine = make_engine(f"sqlite:///{(tmp_path / 'cli.db').as_posix()}")
+    try:
+        with make_session_factory(engine)() as session:
+            session.add(
+                Device(name="pc", device_type="desktop", network_location="home", lan_ip="10.0.0.3")
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+    capsys.readouterr()
+
+    # The exact name still works.
+    assert run_cli(tmp_path, monkeypatch, "set-device", "pc", "--probe-port", "22") == 0
+    assert _device(tmp_path, "pc").probe_port == 22
+    assert run_cli(tmp_path, monkeypatch, "set-device", "Pc", "--probe-port", "22") == 1
+    err = capsys.readouterr().err
+    assert "2 devices" in err and "exact name" in err
+
+
+# ---------- P3-35: tests never read the real .env ----------
+
+
+def test_settings_built_by_the_cli_ignore_the_env_file(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEVICEHUB_PORT=1234\n", encoding="utf-8")
+    monkeypatch.delenv("DEVICEHUB_PORT", raising=False)
+    # The mechanism the autouse fixture in conftest.py switches off.
+    monkeypatch.setitem(Settings.model_config, "env_file", env_file)
+    assert Settings().port == 1234
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    assert Settings().port != 1234

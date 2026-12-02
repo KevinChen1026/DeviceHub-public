@@ -14,6 +14,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.core.auth import require_user
 from app.models import Device
+from app.schemas.ids import RowId
 
 APP_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=APP_DIR / "templates")
@@ -74,7 +75,7 @@ _DEVICES = next(page for page in PAGES if page.key == "devices")
 
 @router.get("/devices/{device_id}", response_class=HTMLResponse, name="device")
 def device_page(
-    device_id: int, request: Request, user: Annotated[str, Depends(require_user)]
+    device_id: RowId, request: Request, user: Annotated[str, Depends(require_user)]
 ) -> HTMLResponse:
     """One device. Lives under 設備 in the sidebar; the title is the device name."""
     with request.app.state.session_factory() as session:

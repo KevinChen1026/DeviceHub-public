@@ -445,6 +445,63 @@ def test_failed_scheduled_backup_is_retried_hourly(client, tmp_path):
     assert broken.due()
 
 
+class _RecordsFail:
+    """A session factory whose write transactions fail (disk full, read-only)
+    while `broken` is set; reads still work."""
+
+    def __init__(self, real) -> None:
+        self._real = real
+        self.broken = True
+
+    def __call__(self, *args, **kwargs):
+        return self._real(*args, **kwargs)
+
+    def begin(self, *args, **kwargs):
+        if self.broken:
+            raise sa.exc.OperationalError("INSERT", {}, Exception("database or disk is full"))
+        return self._real.begin(*args, **kwargs)
+
+
+@pytest.mark.parametrize("snapshot_works", [True, False])
+def test_a_backup_whose_record_cannot_be_written_is_not_redone_every_minute(
+    client, tmp_path, snapshot_works
+):
+    # P3-24: due() saw no backup today and ran again on every tick; each run
+    # pushed one more older daily backup out.
+    clock = Clock(local(2026, 11, 10, 3, 30))
+    service = make_service(client, clock, backup_keep=3)
+    for _ in range(3):
+        service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+        clock.now += timedelta(days=1)
+    older = names(backup_dir(client))
+    assert len(older) == 3
+
+    records = _RecordsFail(client.app.state.session_factory)
+    overrides = {} if snapshot_works else {"db_path": tmp_path / "nowhere.db"}
+    broken = make_service(client, clock, backup_keep=3, **overrides)
+    broken._session_factory = records
+    with pytest.raises(sa.exc.OperationalError):
+        broken.run_if_due()
+    for minutes in range(1, 60):
+        clock.now = local(2026, 11, 13, 3, 30) + timedelta(minutes=minutes)
+        assert not broken.due()
+
+    found = names(backup_dir(client))
+    if snapshot_works:
+        # Today's file is there, and two of the older ones still are.
+        assert len(found) == 3 and "devicehub-20261113-0330.db" in found
+        assert older[1:] == [n for n in found if n != "devicehub-20261113-0330.db"]
+        # Tomorrow is another day.
+        records.broken = False
+        clock.now = local(2026, 11, 14, 3, 30)
+        assert broken.due()
+    else:
+        assert found == older
+        # Retried hourly, like a recorded failure.
+        clock.now = local(2026, 11, 13, 4, 30)
+        assert broken.due()
+
+
 def test_schedule_can_be_switched_off(client):
     service = make_service(client, Clock(local(2026, 11, 14, 12, 0)), backup_time="off")
 

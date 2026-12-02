@@ -6,6 +6,7 @@ StateStore and the flush loop live in this process (plan 8.2).
 
 import asyncio
 import logging
+import warnings
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -49,10 +50,21 @@ log = logging.getLogger(__name__)
 IMMUTABLE_DIRS = ("fonts",)
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 
-# At shutdown, how long to wait for a backup that is writing its local
-# snapshot. Copies to the NAS are not waited for. Well inside the unit's
-# TimeoutStopSec=20.
+# Stopping must finish inside the unit's TimeoutStopSec=20
+# (deploy/systemd/devicehub-api.service), or systemd kills the process before
+# the last flush. The three waits below add up to 18 s at the very worst;
+# tests/test_stop_budget.py keeps them under that limit.
+#
+# Requests still running when the server is told to stop (a manual backup to
+# a hung NAS can take minutes) get this long, then are cancelled.
+GRACEFUL_SHUTDOWN_S = 3
+# How long to wait for a backup that is writing its local snapshot. Copies to
+# the NAS are not waited for.
 BACKUP_STOP_WAIT_S = 10
+# How long to wait for the rest of the work handed to worker threads. One that
+# is stuck (a backup past the wait above, a hung probe) is left running: the
+# state is flushed and the lock released without it.
+EXECUTOR_STOP_WAIT_S = 5
 
 
 class RevalidatedStaticFiles(StaticFiles):
@@ -189,7 +201,14 @@ async def _lifespan(app: FastAPI):
         await asyncio.to_thread(app.state.selfmon.stop)
         if not await asyncio.to_thread(app.state.backups.wait, BACKUP_STOP_WAIT_S):
             log.warning("a backup was still running at shutdown")
-        await asyncio.get_running_loop().shutdown_default_executor()
+        with warnings.catch_warnings(record=True) as late:
+            warnings.simplefilter("always", RuntimeWarning)
+            await asyncio.get_running_loop().shutdown_default_executor(EXECUTOR_STOP_WAIT_S)
+        if any(issubclass(w.category, RuntimeWarning) for w in late):
+            log.warning(
+                "work in a worker thread had not ended %g s into the shutdown; stopping without it",
+                EXECUTOR_STOP_WAIT_S,
+            )
         # Whatever arrived while waiting.
         with suppress(Exception):
             app.state.store.flush(app.state.session_factory)
@@ -241,6 +260,7 @@ def run() -> None:
         host=settings.host,
         port=settings.port,
         workers=1,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
         # One line per heartbeat and per 5 s poll would go to journald on the
         # microSD card. Refused requests are logged by the server itself.
         access_log=False,

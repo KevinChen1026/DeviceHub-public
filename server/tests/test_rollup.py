@@ -386,3 +386,93 @@ def test_finished_tasks_are_kept_a_year_and_unfinished_ones_always(client, devic
     with state.session_factory() as session:
         left = sorted(session.scalars(select(Task.status)).all())
     assert left == ["running", "timeout"]
+
+
+# ---------- P3-22: a clock that jumps far ahead ----------
+
+
+class Monotonic:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _add_final_tier(client, device_id, at) -> None:
+    """One row of each kind that has no coarser copy to fall back on."""
+    with client.app.state.session_factory.begin() as session:
+        session.add(
+            StatusHistory(
+                device_id=device_id, from_status="online", to_status="offline", changed_at=at
+            )
+        )
+        session.add(
+            Task(
+                device_id=device_id,
+                action="wol",
+                source="web",
+                requested_by="dev@example.com",
+                status="succeeded",
+                requested_at=at,
+            )
+        )
+    add_rollup(client, device_id, BUCKET_1D, at, 1)
+
+
+def _final_tier_counts(client) -> tuple[int, int, int]:
+    with client.app.state.session_factory() as session:
+        return (
+            len(session.scalars(select(StatusHistory)).all()),
+            len(session.scalars(select(Task)).all()),
+            len(
+                session.scalars(select(MetricRollup).where(MetricRollup.bucket == BUCKET_1D)).all()
+            ),
+        )
+
+
+def test_a_clock_that_jumps_far_ahead_does_not_expire_final_data(client, device_id, caplog):
+    real = local(2026, 11, 14, 12, 0)
+    # 300 days old: inside every retention period (tasks: 365 days).
+    _add_final_tier(client, device_id, real - timedelta(days=300))
+    monotonic = Monotonic()
+    maintenance = Maintenance(
+        client.app.state.settings.model_copy(update={"flush_interval_s": 60}), monotonic=monotonic
+    )
+    run(client, maintenance, real)
+    assert _final_tier_counts(client) == (1, 1, 1)
+
+    # The wall clock jumps 400 days in five minutes.
+    monotonic.now += 300
+    with caplog.at_level(logging.ERROR, logger="app.core.rollup"):
+        run(client, maintenance, real + timedelta(days=400, minutes=5))
+
+    assert _final_tier_counts(client) == (1, 1, 1)
+    assert [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_time_that_really_passes_still_expires_data(client, device_id):
+    real = local(2026, 11, 14, 12, 0)
+    _add_final_tier(client, device_id, real - timedelta(days=300))
+    monotonic = Monotonic()
+    maintenance = Maintenance(
+        client.app.state.settings.model_copy(update={"flush_interval_s": 60}), monotonic=monotonic
+    )
+    run(client, maintenance, real)
+
+    # 100 days of uptime later, measured by both clocks: the task (365 days) goes.
+    monotonic.now += 100 * 86400
+    run(client, maintenance, real + timedelta(days=100))
+    assert _final_tier_counts(client) == (1, 0, 1)
+
+
+def test_a_restart_trusts_the_clock_it_starts_with(client, device_id):
+    # Down for 100 days: a new process has nothing to compare with.
+    real = local(2026, 11, 14, 12, 0)
+    _add_final_tier(client, device_id, real - timedelta(days=300))
+    restarted = Maintenance(
+        client.app.state.settings.model_copy(update={"flush_interval_s": 60}),
+        monotonic=Monotonic(),
+    )
+    run(client, restarted, real + timedelta(days=100))
+    assert _final_tier_counts(client) == (1, 0, 1)

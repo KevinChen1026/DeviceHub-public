@@ -7,7 +7,7 @@ uv run devicehub-admin set-device KEVIN-LAPTOP --tailscale kevin-laptop.tail1234
 The dashboard's 設定 page does the same; this is for scripts and recovery.
 uv run devicehub-admin issue-token KEVIN-LAPTOP
 uv run devicehub-admin list
-uv run devicehub-admin revoke-token dh_AbCdEfG
+uv run devicehub-admin revoke-token dh_AbCdEfG   (a prefix from `list`, or the whole token)
 
 Put a backup back (plan 11.5). Stop the server first:
 uv run devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
@@ -33,10 +33,11 @@ from alembic.script import ScriptDirectory
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.api.settings import _FIELD_LABEL as FIELD_LABELS
 from app.config import Settings
 from app.core import dblock
 from app.core.audit import CLI_ACTOR, record
-from app.core.auth import agent_refusal, new_agent_token
+from app.core.auth import TOKEN_PREFIX_LENGTH, agent_refusal, hash_token, new_agent_token
 from app.core.backup import integrity_problem
 from app.core.monitor import probe_target
 from app.core.names import clashing_name
@@ -56,6 +57,7 @@ from app.database import (
     interrupted_restore_message,
     make_engine,
     make_session_factory,
+    remove_database_file,
     run_migrations,
 )
 from app.models import (
@@ -69,7 +71,7 @@ from app.models import (
     ApiToken,
     Device,
 )
-from app.schemas.settings import DeviceSettingsIn
+from app.schemas.settings import DeviceSettingsIn, name_key
 
 # Sets of <database>.before-restore-<time> files kept; older ones are deleted
 # after a restore, like before-upgrade copies (database.BEFORE_UPGRADE_KEEP).
@@ -148,10 +150,43 @@ def add_device(session, args) -> int:
     return 0
 
 
+class _NoSuchDevice(Exception):
+    """The message says why no single device was found."""
+
+    def __init__(self, message: str, missing: bool) -> None:
+        super().__init__(message)
+        self.missing = missing  # False: more than one matched
+
+
+def _find_device(session, name: str) -> Device:
+    """The device called `name`, ignoring case as names are compared everywhere
+    (core/names.py). An exact match wins over rows that clash from before that
+    rule; two or more that differ only in case are not guessed between."""
+    exact = session.scalar(select(Device).where(Device.name == name))
+    if exact is not None:
+        return exact
+    key = name_key(name)
+    found = [
+        device
+        for device in session.scalars(select(Device).order_by(Device.id))
+        if name_key(device.name) == key
+    ]
+    if not found:
+        raise _NoSuchDevice(f"device {name!r} not found", missing=True)
+    if len(found) > 1:
+        names = ", ".join(repr(device.name) for device in found)
+        raise _NoSuchDevice(
+            f"{len(found)} devices match {name!r} ignoring case ({names}); give the exact name",
+            missing=False,
+        )
+    return found[0]
+
+
 def set_device(session, args) -> int:
-    device = session.scalar(select(Device).where(Device.name == args.name))
-    if device is None:
-        return _fail(f"device {args.name!r} not found")
+    try:
+        device = _find_device(session, args.name)
+    except _NoSuchDevice as exc:
+        return _fail(str(exc))
     options = (
         args.location,
         args.lan_ip,
@@ -174,8 +209,18 @@ def set_device(session, args) -> int:
     data = _validated(fields)
     if data is None:
         return 1
+    # Field names only, as the settings page records them; values never go
+    # into the audit trail.
+    changed = [
+        FIELD_LABELS[field]
+        for field, value in data.model_dump().items()
+        if getattr(device, field) != value
+    ]
+    if not changed:
+        print(f"nothing to change for {device.name!r}: it already has those settings")
+        return 0
     _apply(device, data)
-    record(session, CLI_ACTOR, AUDIT_DEVICE_UPDATED, device.name, "位址或探測埠")
+    record(session, CLI_ACTOR, AUDIT_DEVICE_UPDATED, device.name, "、".join(changed))
     session.commit()
     print(f"updated {device.name!r} ({device.network_location}): {_probe_summary(device)}")
     return 0
@@ -217,9 +262,10 @@ def _add_address_options(parser: argparse.ArgumentParser) -> None:
 
 
 def issue_token(session, args) -> int:
-    device = session.scalar(select(Device).where(Device.name == args.device))
-    if device is None:
-        return _fail(f"device {args.device!r} not found; run add-device first")
+    try:
+        device = _find_device(session, args.device)
+    except _NoSuchDevice as exc:
+        return _fail(f"{exc}; run add-device first" if exc.missing else str(exc))
     refusal = agent_refusal(device)
     if refusal is not None:
         return _fail(f"no agent token for {device.name!r}: {refusal}")
@@ -237,19 +283,31 @@ MIN_PREFIX_LENGTH = 6  # "dh_" plus three characters; an empty prefix matches ev
 
 def revoke_token(session, args) -> int:
     # `list` prints prefixes followed by "...": accept them pasted back as they are.
-    prefix = args.prefix.strip().rstrip(".…").strip()
-    if len(prefix) < MIN_PREFIX_LENGTH:
+    given = args.prefix.strip().rstrip(".…").strip()
+    if len(given) < MIN_PREFIX_LENGTH:
         return _fail(f"give at least {MIN_PREFIX_LENGTH} characters of the token prefix (see list)")
-    matches = session.scalars(
-        select(ApiToken)
-        .where(
-            ApiToken.token_prefix.startswith(prefix, autoescape=True),
-            ApiToken.revoked_at.is_(None),
-        )
-        .order_by(ApiToken.id)
-    ).all()
-    if not matches:
-        return _fail(f"no active token starts with {prefix!r}")
+    active = ApiToken.revoked_at.is_(None)
+    if len(given) > TOKEN_PREFIX_LENGTH:
+        # Longer than any stored prefix: the whole token, matched by its hash.
+        # It is a secret, so no message repeats more of it than a prefix.
+        shown = f"{given[:TOKEN_PREFIX_LENGTH]}..."
+        matches = session.scalars(
+            select(ApiToken).where(ApiToken.token_hash == hash_token(given), active)
+        ).all()
+        if not matches:
+            return _fail(
+                f"no active token is the one given ({shown}); give the whole token, "
+                f"or its prefix as `list` shows it"
+            )
+    else:
+        matches = session.scalars(
+            select(ApiToken)
+            .where(ApiToken.token_prefix.startswith(given, autoescape=True), active)
+            .order_by(ApiToken.id)
+        ).all()
+        if not matches:
+            return _fail(f"no active token starts with {given!r}")
+    prefix = given[:TOKEN_PREFIX_LENGTH]
     if len(matches) > 1:
         print(
             f"error: {len(matches)} tokens start with {prefix!r}, nothing revoked:", file=sys.stderr
@@ -367,9 +425,9 @@ def _keep_current(db_path: Path) -> list[str]:
     """
     if not db_path.exists():
         return []
-    aside = _sibling(db_path, f"{BEFORE_RESTORE}{datetime.now():%Y%m%d-%H%M%S}")
+    aside = _free_before_restore_name(db_path)
     tmp = aside.with_name(aside.name + ".tmp")
-    tmp.unlink(missing_ok=True)
+    remove_database_file(tmp)
     try:
         with closing(sqlite3.connect(db_path)) as live:
             busy = live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
@@ -386,35 +444,67 @@ def _keep_current(db_path: Path) -> list[str]:
     except sqlite3.DatabaseError as exc:
         print(f"warning: the current database cannot be read ({exc}); keeping its files as is")
     finally:
-        tmp.unlink(missing_ok=True)
+        remove_database_file(tmp)
     kept = []
     for suffix in ("", "-wal", "-shm"):
         old = _sibling(db_path, suffix)
         if old.exists():
             target = aside.with_name(aside.name + suffix)
-            shutil.copyfile(old, target)
+            _copy_private(old, target)
             fsync_file(target)
             kept.append(target.name)
     return kept
 
 
-def _before_restore_sets(db_path: Path) -> dict[str, list[Path]]:
-    """<database>.before-restore-<time> files by <time>; a set is the file plus
-    the -wal and -shm kept beside it when it was copied byte for byte."""
-    pattern = re.compile(re.escape(db_path.name + BEFORE_RESTORE) + r"(\d{8}-\d{6})(-wal|-shm)?")
-    sets: dict[str, list[Path]] = {}
+def _copy_private(source: Path, target: Path) -> None:
+    """shutil.copyfile, but readable by the owner only from the start, like
+    every other copy of the database (it holds token hashes)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    with source.open("rb") as src, os.fdopen(os.open(target, flags, 0o600), "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    try:
+        os.chmod(target, 0o600)  # a file that was already there keeps its mode otherwise
+    except OSError:
+        pass  # Windows takes no POSIX modes
+
+
+# <database>.before-restore-<time>[-<n>][-wal|-shm]: a second restore within
+# the same second gets "-2", and so on, instead of overwriting the first copy.
+def _before_restore_pattern(db_path: Path) -> re.Pattern[str]:
+    return re.compile(
+        re.escape(db_path.name + BEFORE_RESTORE) + r"(\d{8}-\d{6})(?:-(\d+))?(-wal|-shm)?"
+    )
+
+
+def _free_before_restore_name(db_path: Path) -> Path:
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+    serial = 1
+    while True:
+        name = db_path.name + BEFORE_RESTORE + stamp + ("" if serial == 1 else f"-{serial}")
+        aside = db_path.with_name(name)
+        if not any(_sibling(aside, s).exists() for s in ("", "-wal", "-shm", ".tmp")):
+            return aside
+        serial += 1
+
+
+def _before_restore_sets(db_path: Path) -> dict[tuple[str, int], list[Path]]:
+    """<database>.before-restore-<time> files by (<time>, serial); a set is the
+    file plus the -wal and -shm kept beside it when it was copied byte for byte."""
+    pattern = _before_restore_pattern(db_path)
+    sets: dict[tuple[str, int], list[Path]] = {}
     for path in db_path.parent.glob(db_path.name + BEFORE_RESTORE + "*"):
         match = pattern.fullmatch(path.name)
         if match and path.is_file():
-            sets.setdefault(match.group(1), []).append(path)
+            key = (match.group(1), int(match.group(2) or 1))
+            sets.setdefault(key, []).append(path)
     return sets
 
 
 def _prune_before_restore(db_path: Path, protected: set[Path]) -> list[str]:
     """Delete all but the newest BEFORE_RESTORE_KEEP sets. Returns the names removed.
 
-    Newest by the time in the name. A set holding a protected file (the one
-    just written, the backup just restored from) is never deleted.
+    Newest by the time (and serial) in the name. A set holding a protected
+    file (the one just written, the backup just restored from) is never deleted.
     """
     sets = _before_restore_sets(db_path)
     removed = []
@@ -472,7 +562,7 @@ def restore(settings: Settings, args) -> int:
         if problem is not None:
             return _fail(f"{backup.name} failed the integrity check, nothing changed: {problem}")
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        incoming.unlink(missing_ok=True)
+        remove_database_file(incoming)
         with closing(sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)) as source:
             copy_database(source, incoming)
         # Checked again as it will be used: the copy, not the source.
@@ -481,6 +571,15 @@ def restore(settings: Settings, args) -> int:
             return _fail(f"the copy of {backup.name} failed the integrity check: {problem}")
         if not _looks_like_devicehub(incoming):
             return _fail(f"{backup.name} is not a DeviceHub database, nothing changed")
+        revision = current_revision(incoming)
+        if revision is not None and not _known_revision(revision):
+            # The server could not start on it: it cannot upgrade, or go back
+            # from, a schema it does not know.
+            return _fail(
+                f"{backup.name} has database schema {revision}, which this version of "
+                f"DeviceHub does not know (it expects {head_revision()}); it was made by a "
+                "newer version, nothing changed. Update this checkout first (git pull, uv sync)."
+            )
         kept = _swap_in(incoming, db_path)
         # The restore is done; a failure to tidy up does not undo it.
         try:
@@ -494,7 +593,7 @@ def restore(settings: Settings, args) -> int:
     except (OSError, sqlite3.Error) as exc:
         return _fail(f"restore failed: {exc}")
     finally:
-        incoming.unlink(missing_ok=True)
+        remove_database_file(incoming)
         dblock.release(lock)
 
     if leftover:
@@ -548,6 +647,16 @@ def migrate(settings: Settings, _args) -> int:
     return 0
 
 
+def _known_revision(revision: str) -> bool:
+    """Whether this version of DeviceHub has the schema revision (so it can
+    upgrade from it). One made by a newer version is not known."""
+    try:
+        known = ScriptDirectory.from_config(alembic_config("sqlite://")).get_revision(revision)
+    except Exception:
+        known = None
+    return known is not None
+
+
 def _schema_problem(settings: Settings) -> str | None:
     """Why the other commands cannot use the database, or None when they can.
 
@@ -576,11 +685,7 @@ def _schema_problem(settings: Settings) -> str | None:
         return None
     if revision is None:
         return f"{db_path} has no schema version; it is not a DeviceHub database"
-    try:
-        known = ScriptDirectory.from_config(alembic_config("sqlite://")).get_revision(revision)
-    except Exception:
-        known = None
-    if known is None:
+    if not _known_revision(revision):
         return (
             f"the database schema is at {revision}, which this version of DeviceHub does not "
             f"know (it expects {head}); update this checkout (git pull, uv sync)"

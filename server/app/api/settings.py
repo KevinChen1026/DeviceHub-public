@@ -39,6 +39,7 @@ from app.models import (
     Device,
     Task,
 )
+from app.schemas.ids import INT64_MAX, RowId
 from app.schemas.settings import (
     AuditListOut,
     BackupRunOut,
@@ -189,7 +190,7 @@ def add_device(data: DeviceSettingsIn, request: Request, user: User) -> DeviceSe
     dependencies=[Depends(require_dashboard_write)],
 )
 def update_device(
-    device_id: int, data: DeviceSettingsReplace, request: Request, user: User
+    device_id: RowId, data: DeviceSettingsReplace, request: Request, user: User
 ) -> DeviceSettingsOut:
     """Replace the editable fields; the body must have every one of them (422
     naming each missing field otherwise). The monitor uses them from its next
@@ -242,7 +243,7 @@ def _monitoring_switched(state, device_id: int, was_enabled: bool, enabled: bool
     dependencies=[Depends(require_dashboard_write)],
 )
 def delete_device(
-    device_id: int,
+    device_id: RowId,
     request: Request,
     user: User,
     confirm_name: Annotated[str, Query(description="the device's name, to confirm")] = "",
@@ -250,8 +251,15 @@ def delete_device(
     """Delete a device with its history, tasks and tokens. Cannot be undone.
 
     The name has to be passed back, so a script cannot delete by id alone.
+
+    Takes TaskGuard.lock, which every task creator holds from looking for the
+    device to committing the task. Either the task is already there when this
+    looks (409, the device stays) or the device is already gone when the task
+    is created (404, nothing is sent). Without it a wake or power request could
+    hit the foreign key of a device deleted a moment before (500), or be sent
+    to one that was deleted a moment after.
     """
-    with request.app.state.session_factory() as session:
+    with request.app.state.taskguard.lock, request.app.state.session_factory() as session:
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
@@ -325,7 +333,7 @@ def list_tokens(request: Request, _user: User) -> TokenListOut:
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_dashboard_write)],
 )
-def issue_agent_token(device_id: int, request: Request, user: User) -> IssuedTokenOut:
+def issue_agent_token(device_id: RowId, request: Request, user: User) -> IssuedTokenOut:
     """A new agent token for the device. Older tokens keep working until revoked,
     so the agent can be switched over before the old one is turned off."""
     with request.app.state.session_factory() as session:
@@ -348,7 +356,7 @@ def issue_agent_token(device_id: int, request: Request, user: User) -> IssuedTok
     response_model=TokenOut,
     dependencies=[Depends(require_dashboard_write)],
 )
-def revoke_token(token_id: int, request: Request, user: User) -> TokenOut:
+def revoke_token(token_id: RowId, request: Request, user: User) -> TokenOut:
     """Stop accepting a token at once. Revoking twice keeps the first time."""
     with request.app.state.session_factory() as session:
         token = session.get(ApiToken, token_id)
@@ -375,7 +383,7 @@ def _removal_detail(token: ApiToken) -> str:
     response_model=TokensRemovedOut,
     dependencies=[Depends(require_dashboard_write)],
 )
-def remove_token(token_id: int, request: Request, user: User) -> TokensRemovedOut:
+def remove_token(token_id: RowId, request: Request, user: User) -> TokensRemovedOut:
     """Delete a token from the list. Only one that is revoked or was never used:
     a valid token that an agent has used has to be revoked first."""
     used = request.app.state.store.token_last_used()
@@ -428,7 +436,7 @@ def list_audit(
     _user: User,
     limit: Annotated[int, Query(ge=1, le=AUDIT_PAGE_MAX)] = 100,
     before: Annotated[
-        int | None, Query(ge=1, description="next_before of the previous page")
+        int | None, Query(ge=1, le=INT64_MAX, description="next_before of the previous page")
     ] = None,
 ) -> AuditListOut:
     """Newest first, one page at a time.

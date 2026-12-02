@@ -4,7 +4,7 @@ import logging
 import os
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from alembic import command
@@ -92,6 +92,17 @@ def copy_database(source: sqlite3.Connection, target: Path) -> None:
     fsync_file(target)
 
 
+def remove_database_file(path: Path) -> None:
+    """Delete a database file that is not in use, with whatever SQLite may
+    have left beside it. A leftover -journal or -wal would otherwise be taken
+    for part of the next file written under that name. Fails only when the
+    file itself cannot be deleted."""
+    for suffix in ("-journal", "-wal", "-shm"):
+        with suppress(OSError):
+            path.with_name(path.name + suffix).unlink()
+    path.unlink(missing_ok=True)
+
+
 def interrupted_restore(db_path: Path) -> list[Path]:
     """Files an interrupted restore left while the database itself is missing.
 
@@ -153,18 +164,37 @@ def current_revision(db_path: Path) -> str | None:
     return row[0] if row else None
 
 
-def _snapshot_before_upgrade(db_path: Path, revision: str) -> Path:
+def last_change(db_path: Path) -> float:
+    """When the data in the database last changed: the newer of the file's and
+    its -wal's modification times.
+
+    An empty -wal holds no data and does not count: opening a WAL database,
+    even read-only, can create one dated "now". Take this before opening any
+    connection to the database.
+    """
+    wal = db_path.with_name(db_path.name + "-wal")
+    times = [db_path.stat().st_mtime]
+    with suppress(FileNotFoundError):
+        info = wal.stat()
+        if info.st_size > 0:
+            times.append(info.st_mtime)
+    return max(times)
+
+
+def _snapshot_before_upgrade(db_path: Path, revision: str, changed_at: float | None = None) -> Path:
     """Copy the database aside before its schema changes from `revision`.
 
     A migration that keeps failing makes systemd restart the server every few
     seconds. An existing snapshot for the same revision that is newer than the
     database (and its -wal) is the same data, so it is kept instead of
     writing the whole database to the microSD card again on every attempt.
+    `changed_at` is last_change(db_path) from before anything opened the
+    database; it is read here when not given.
     """
+    if changed_at is None:
+        changed_at = last_change(db_path)
     target = db_path.with_name(db_path.name + BEFORE_UPGRADE + revision)
-    wal = db_path.with_name(db_path.name + "-wal")
-    newest_change = max(p.stat().st_mtime for p in (db_path, wal) if p.exists())
-    if target.is_file() and target.stat().st_mtime >= newest_change:
+    if target.is_file() and target.stat().st_mtime >= changed_at:
         return target
     tmp = db_path.with_name(db_path.name + ".before-upgrade.tmp")
     tmp.unlink(missing_ok=True)
@@ -172,16 +202,26 @@ def _snapshot_before_upgrade(db_path: Path, revision: str) -> Path:
         with closing(sqlite3.connect(db_path)) as source:
             copy_database(source, tmp)
         os.replace(tmp, target)
+        # Dated after the source connection closed: closing it may have moved
+        # what was in the -wal into the database file, which changes that
+        # file's time but not its data.
+        os.utime(target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     fsync_dir(db_path.parent)
-    old = sorted(
-        db_path.parent.glob(db_path.name + BEFORE_UPGRADE + "*"),
+    # The copy just written is always kept, whatever the clock said when the
+    # older ones were written; it takes one of the places.
+    others = sorted(
+        (
+            path
+            for path in db_path.parent.glob(db_path.name + BEFORE_UPGRADE + "*")
+            if path.name != target.name
+        ),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    for path in old[BEFORE_UPGRADE_KEEP:]:
+    for path in others[BEFORE_UPGRADE_KEEP - 1 :]:
         path.unlink(missing_ok=True)
     return target
 
@@ -192,15 +232,19 @@ def run_migrations(database_url: str) -> None:
     The caller holds the database lock (core/dblock.py). Each migration runs
     in its own transaction (alembic/env.py): one that fails leaves the schema
     at the previous revision. An existing database that is not at the latest
-    revision is first copied to <database>.before-upgrade-<revision>.
+    revision is first copied to <database>.before-upgrade-<revision>, beside
+    the real file when the path is a symbolic link.
     """
     db_path = sqlite_path(database_url)
     if db_path is not None:
+        db_path = db_path.resolve()
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Before current_revision() opens it (see last_change).
+        changed_at = last_change(db_path) if db_path.is_file() else None
         revision = current_revision(db_path)
         if revision is not None and revision != head_revision():
             try:
-                kept = _snapshot_before_upgrade(db_path, revision)
+                kept = _snapshot_before_upgrade(db_path, revision, changed_at)
             except (OSError, sqlite3.Error) as exc:
                 raise RuntimeError(
                     f"could not copy {db_path} aside before upgrading its schema, "

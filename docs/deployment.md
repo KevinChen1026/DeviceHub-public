@@ -141,7 +141,7 @@ cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-DESKTOP --location 
 cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-LAPTOP --tailscale kevin-laptop.<tailnet>.ts.net --probe-port 22
 ```
 
-`set-device` 至少要給 `--location`、`--lan-ip`、`--tailscale`、`--probe-port` 其中一個；`--lan-ip` 或 `--tailscale` 給空字串會清除該欄位（`home` 設備的 `--lan-ip`、`remote` 設備的 `--tailscale` 是必要的，不能清除）。設定在下一次檢查（15 秒內）生效，不需要重啟服務。`--probe-port 0` 會關閉探測。`devicehub-admin list` 會列出每台設備目前的探測目標。
+`set-device` 至少要給 `--location`、`--lan-ip`、`--tailscale`、`--probe-port`、`--power-control`、`--ssh-user` 其中一個；`--lan-ip`、`--tailscale` 或 `--ssh-user` 給空字串會清除該欄位（`home` 設備的 `--lan-ip`、`remote` 設備的 `--tailscale`、電源控制是 `ssh` 時的 `--ssh-user` 是必要的，不能清除）。設定在下一次檢查（15 秒內）生效，不需要重啟服務。`--probe-port 0` 會關閉探測。`devicehub-admin list` 會列出每台設備目前的探測目標。設備名稱不分大小寫，和設定頁一樣；操作紀錄只記改了哪些欄位，沒有任何改變時不記。
 
 Token 只顯示一次。在該設備的 `agents/windows/.env` 中設定：
 
@@ -203,11 +203,11 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 2. **收緊權限**
 
    ```powershell
-   icacls C:\powerctl /inheritance:r
    icacls C:\powerctl /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+   icacls C:\powerctl /inheritance:r
    ```
 
-   第一行移除從上層資料夾繼承來的權限，第二行只給 SYSTEM 與 Administrators 完全控制。**做之前先確認你目前的帳號是管理員**（`net localgroup Administrators` 看得到你的帳號），否則收緊之後你自己也改不了這個資料夾。
+   第一行明確給 SYSTEM 與 Administrators 完全控制，第二行再移除從上層資料夾繼承來的權限。**順序不要顛倒**：先移除繼承的話，第二行打錯或失敗時資料夾會暫時沒有任何人能存取。**做之前先確認你目前的帳號是管理員**（`net localgroup Administrators` 看得到你的帳號），否則收緊之後你自己也改不了這個資料夾。
 
 3. **看 SSH 使用者是不是管理員，決定要不要多給權限**
 
@@ -218,10 +218,11 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 
      ```powershell
      icacls C:\powerctl /grant "kevin:(OI)(CI)RX"
+     if (-not (Test-Path C:\powerctl\powerctl.log)) { New-Item -ItemType File C:\powerctl\powerctl.log }
      icacls C:\powerctl\powerctl.log /grant "kevin:M"
      ```
 
-     記錄檔寫不進去不會讓腳本失敗（記錄失敗會被吞掉），但事後查不到每次操作的紀錄，所以不要省略第二行。
+     第二行在記錄檔還不存在時（腳本還沒跑過）先建一個空檔：收緊後 SSH 使用者不能在資料夾裡新增檔案，而 `icacls` 也不能對不存在的檔案設定權限。不要改用 `New-Item -Force`，它會清空已經存在的記錄檔。記錄檔寫不進去不會讓腳本失敗（記錄失敗會被吞掉），但事後查不到每次操作的紀錄，所以不要省略最後一行。
 
 4. **SSH 使用者是管理員時，`authorized_keys` 的位置與權限**
 
@@ -258,8 +259,10 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 2. 記下桌機的主機金鑰。伺服器對主機金鑰一律嚴格檢查，沒記過的主機會被拒絕。**這一步要確認連到的真的是你的桌機**（在家裡的網路上做；指紋可以在桌機用 `ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub` 對照）：
 
    ```bash
-   ssh-keyscan -t ed25519 192.168.0.123 >> ~/devicehub/server/data/ssh/known_hosts
+   ssh-keyscan -t ed25519 <桌機的位址> >> ~/devicehub/server/data/ssh/known_hosts
    ```
+
+   `<桌機的位址>` 要和設定頁裡這台設備的位址**一字不差**：家中設備是「區網 IP」，外地設備是「Tailscale 位址」（伺服器就是用這個位址連 ssh）。`known_hosts` 是用位址比對的，換成同一台電腦的另一個位址或名稱也會被當成沒記過而拒絕；之後改了設備的位址，這一步要對新位址再做一次。確認有沒有記到：`ssh-keygen -F <桌機的位址> -f ~/devicehub/server/data/ssh/known_hosts`。
 
 3. 在 `.env` 加上（路徑換成實際位置）：
 
@@ -287,14 +290,14 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 1. **倒數（約 15 秒可取消）：** 桌機開始 20 秒倒數。畫面顯示還剩幾秒可以按「取消關機」。實際接受取消的窗口是 17 秒，告訴你的是 15 秒，多出的兩秒留給按下到指令抵達桌機的時間，這個落差是刻意的。
 2. **等待：** 過了取消窗口，等設備離線（最多 `DEVICEHUB_SHUTDOWN_TIMEOUT_S` 秒）。離線就成功。
 3. **被程式擋住：** 還在線代表有程式（例如有未存檔檔案）阻擋了關機。任務進入「等待確認」，畫面出現紅色的「強制關機（未存檔資料會遺失）」。**伺服器端只有你按了確認才會送出強制關機**。但這一步只在桌機的關機可以被程式擋住時才會發生，以目前的 `powerctl.ps1` 不會（見上面的已知問題），所以現在實際上沒有這道保護。確認時限 `DEVICEHUB_CONFIRM_WINDOW_S`（預設 300 秒），逾時就放棄，設備維持運作，可以重新關機。
-4. **取消：** 倒數中或被擋住時都可以按「取消關機」（它是對設備下的指令，不論關機是誰發起的）。結果只會是四種：已取消、沒有待處理的關機（太晚了，倒數已結束，關機照常進行，任務不會謊稱已取消）、失敗、逾時（結果不明）。
+4. **取消：** 倒數中或被擋住時都可以按「取消關機」（它是對設備下的指令，不論關機是誰發起的）。結果只會是五種：已取消、沒有待處理的關機（太晚了，倒數已結束，關機照常進行，任務不會謊稱已取消）、失敗、逾時（結果不明）、設備沒有回應（探測不到設備，沒有送出取消；只有設了探測埠的設備會這樣判斷，沒設的照樣送出）。
 
 倒數的 20 秒寫在桌機的 `powerctl.ps1`（`$ShutdownGraceSeconds`），伺服器端的常數在 `core/power.py` 的 `SHUTDOWN_GRACE_S`，**兩邊要一致**；有測試會比對這個數字，改了其中一邊測試會失敗。
 
 也可以用指令設定：
 
 ```bash
-uv run devicehub-admin set-device KEVIN-DESKTOP --power-control ssh --ssh-user kevin
+cd ~/devicehub && .venv/bin/devicehub-admin set-device KEVIN-DESKTOP --power-control ssh --ssh-user kevin
 ```
 
 ### 規則
@@ -438,9 +441,9 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
    cd ~/devicehub && .venv/bin/devicehub-admin restore server/data/backups/devicehub-20261114-0330.db
    ```
 
-   指令會先檢查備份檔的完整性，用 SQLite 的備份 API 把它複製成 `devicehub.db.restoring` 並再檢查一次；接著把目前的資料庫（包含 `-wal` 裡還沒寫回主檔的內容）完整複製到 `devicehub.db.before-restore-<時間>`，刪掉舊的 `-wal`、`-shm`，最後用一次改名把 `.restoring` 換成 `devicehub.db`，並印出它做了什麼。檢查沒過就什麼都不會動。
+   指令會先檢查備份檔的完整性，用 SQLite 的備份 API 把它複製成 `devicehub.db.restoring` 並再檢查一次；接著把目前的資料庫（包含 `-wal` 裡還沒寫回主檔的內容）完整複製到 `devicehub.db.before-restore-<時間>`，刪掉舊的 `-wal`、`-shm`，最後用一次改名把 `.restoring` 換成 `devicehub.db`，並印出它做了什麼。檢查沒過就什麼都不會動。比目前程式新的版本做出來的備份（schema 是這份程式不認得的版本）也會被拒絕，因為服務無法在它上面啟動；先更新程式再還原。同一秒內還原兩次時，第二份 `before-restore` 檔名後面會加 `-2`，不會蓋掉第一份。
 
-   `before-restore` 檔是單一、完整的檔案，可以單獨搬走或還原。只有目前的資料庫已經損壞、SQLite 讀不了的時候，才會原封不動地保留成 `before-restore-<時間>`、`…-wal`、`…-shm` 三個檔（指令會提示）；這三個要一起留著。
+   `before-restore` 檔是單一、完整的檔案，可以單獨搬走或還原。只有目前的資料庫已經損壞、SQLite 讀不了的時候，才會原封不動地保留成 `before-restore-<時間>`，連同當時還在的 `…-wal`、`…-shm`（指令會提示）；這幾個要一起留著，權限一樣只有擁有者能讀寫。
 
    還原中途被打斷（斷電、Ctrl+C）時，`devicehub.db` 不是原本的資料庫就是還原後的資料庫，不會不見；再執行一次同樣的 `restore` 即可，留下的 `devicehub.db.restoring` 會被清掉。
 
@@ -507,7 +510,8 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 | 症狀 | 檢查 |
 | --- | --- |
 | 服務無法啟動 | `journalctl -u devicehub-api -n 50 --no-pager` |
-| 啟動時出現 `DEVICEHUB_DEV_USER is set while DEVICEHUB_HOST is not a loopback address` | 清空 `.env` 的 `DEVICEHUB_DEV_USER` |
+| 啟動時出現 `DEVICEHUB_HOST='...' is not a loopback address` | `.env` 的 `DEVICEHUB_HOST` 不是 loopback。改回 `DEVICEHUB_HOST=127.0.0.1`（或刪掉這一行用預設值），再 `sudo systemctl restart devicehub-api`。伺服器只綁 loopback，外部一律經 `tailscale serve` 進來，沒有其他選項。訊息後面若還有 `DEVICEHUB_DEV_USER is set too`，也一併清空 `DEVICEHUB_DEV_USER` |
+| log 出現 `the system clock (...) is ... ahead of the time that has passed since the server started` | 系統時鐘在服務執行中往前跳了一大段（NTP 或 RTC 給了錯的時間）。保留期清理會改用實際經過的時間，不會因此刪掉資料。`timedatectl` 確認時間正確後重啟服務；在那之前資料只是保留得比較久 |
 | 瀏覽器顯示 401 | 請求沒有經過 `tailscale serve`（例如直接連 8000 埠） |
 | 瀏覽器顯示 403 | 登入帳號不在 `DEVICEHUB_ALLOWED_USERS`，見「找出登入帳號」 |
 | Agent 顯示 `server rejected the agent token` | Token 不是在 Pi 上發行的，或已被撤銷 |

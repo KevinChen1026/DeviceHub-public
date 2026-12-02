@@ -165,24 +165,56 @@ class SecurityHeaders:
 # ---------- validation errors ----------
 
 
-def _printable(value):
-    """`value` with every NaN or infinity replaced by its text."""
+# How deep an error's echo of the rejected input goes. The body limit allows
+# JSON nested thousands of levels deep; encoding that recursively overflows the
+# stack, which turned the 422 into a 500.
+_ECHO_DEPTH = 8
+_TOO_DEEP = "..."
+
+
+def _text(value: str) -> str:
+    """`value`, with a lone surrogate (U+D800 to U+DFFF) escaped: UTF-8 cannot hold it."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    return value
+
+
+def _printable(value, depth: int = 0):
+    """`value` as something JSON can carry, whatever the client sent.
+
+    Every NaN or infinity is replaced by its text, every lone surrogate is
+    escaped, and containers nested deeper than _ECHO_DEPTH are cut off.
+    """
+    if isinstance(value, str):
+        return _text(value)
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
-    if isinstance(value, dict):
-        return {key: _printable(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
-        return [_printable(item) for item in value]
+    if isinstance(value, dict | list | tuple):
+        if depth >= _ECHO_DEPTH:
+            return _TOO_DEEP
+        if isinstance(value, dict):
+            return {_printable_key(key): _printable(item, depth + 1) for key, item in value.items()}
+        return [_printable(item, depth + 1) for item in value]
     return value
+
+
+def _printable_key(key):
+    return _text(key) if isinstance(key, str) else key
 
 
 async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
     """FastAPI's 422 answer, safe for any input.
 
-    The errors echo the rejected input. A NaN or infinity in it (Python's JSON
-    parser accepts them) cannot be written as JSON, which turned the 422 into
-    a 500. Here they are sent as text; the shape stays {"detail": [...]}.
+    The errors echo the rejected input, and the input can be anything the JSON
+    parser accepts, so the echo is made safe first:
+    - NaN and infinity (Python's parser accepts them) cannot be written as JSON;
+      they are sent as text.
+    - A lone surrogate cannot be encoded as UTF-8; it is sent as an escape sequence.
+    - JSON nested thousands of levels deep overflows the stack when encoded; it
+      is cut off below _ECHO_DEPTH levels.
+    Each of these turned the 422 into a 500. The shape stays {"detail": [...]}.
     """
-    return JSONResponse(
-        status_code=422, content={"detail": _printable(jsonable_encoder(exc.errors()))}
-    )
+    errors = jsonable_encoder(_printable(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": _printable(errors)})

@@ -36,6 +36,13 @@ def make_settings(tmp_path, **overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_env_file(monkeypatch):
+    """Nor do code paths that build Settings() themselves (devicehub-admin,
+    the server's run()): tests set what they need with environment variables."""
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+
+
 @pytest.fixture
 def client(tmp_path):
     with TestClient(create_app(make_settings(tmp_path))) as test_client:

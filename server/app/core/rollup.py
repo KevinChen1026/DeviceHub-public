@@ -27,7 +27,9 @@ newer than the (late) clock counts as future and is rebuilt when time gets there
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -53,6 +55,9 @@ from app.models import (
 log = logging.getLogger(__name__)
 
 STEP_5M = 300
+# How far the wall clock may run ahead of the monotonic clock before retention
+# stops following it (Maintenance). NTP corrections are far smaller.
+CLOCK_JUMP_TOLERANCE = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -288,11 +293,47 @@ def apply_retention(session: Session, now: datetime, settings: Settings) -> int:
 
 
 class Maintenance:
-    """Runs rollups on every call and retention once per local day."""
+    """Runs rollups on every call and retention once per local day.
 
-    def __init__(self, settings: Settings) -> None:
+    Retention also guards against a wall clock that jumps far ahead while the
+    server runs (a bad NTP answer, an RTC set wrong). The rules above protect
+    raw rows and 5-minute rollups, but daily rollups, status history, the audit
+    trail, tasks and backup records have no coarser copy: deleted against a
+    clock that is D days ahead, D days of them are gone for good. So retention
+    never runs ahead of the time that really passed since this process first
+    ran: the wall time it saw then plus the monotonic time since, which no
+    change of the system clock moves. A clock that jumped ahead is logged as
+    an error and data simply stays longer until the server restarts.
+    """
+
+    def __init__(
+        self, settings: Settings, *, monotonic: Callable[[], float] = time.monotonic
+    ) -> None:
         self._settings = settings
         self._retention_day: date | None = None
+        self._monotonic = monotonic
+        # (wall clock, monotonic clock) at the first run.
+        self._anchor: tuple[datetime, float] | None = None
+
+    def _retention_now(self, now: datetime) -> datetime:
+        """`now`, or the time that really passed when the clock ran further."""
+        elapsed = self._monotonic()
+        if self._anchor is None:
+            self._anchor = (now, elapsed)
+            return now
+        wall, start = self._anchor
+        trusted = wall + timedelta(seconds=elapsed - start)
+        if now - trusted <= CLOCK_JUMP_TOLERANCE:
+            return now
+        log.error(
+            "the system clock (%s) is %s ahead of the time that has passed since the server "
+            "started; data is expired as of %s instead. Check the clock (timedatectl) and "
+            "restart the server once it is right.",
+            now.isoformat(),
+            now - trusted,
+            trusted.isoformat(),
+        )
+        return trusted
 
     def run(self, session_factory, now: datetime | None = None) -> MaintenanceResult:
         settings = self._settings
@@ -302,6 +343,7 @@ class Maintenance:
         # covers a flush that was retried.
         lag = timedelta(seconds=2 * settings.flush_interval_s + 30)
         today = now.astimezone(tz).date()
+        retention_now = self._retention_now(now) if self._retention_day != today else now
         with session_factory.begin() as session:
             # Everything before this is final, with or without data in it.
             final_until = _floor_5m(now - lag)
@@ -314,7 +356,7 @@ class Maintenance:
             session.flush()
             deleted = 0
             if self._retention_day != today:
-                deleted = apply_retention(session, now, settings)
+                deleted = apply_retention(session, retention_now, settings)
         # Only after the commit, so a failed run retries retention next tick.
         if self._retention_day != today:
             self._retention_day = today

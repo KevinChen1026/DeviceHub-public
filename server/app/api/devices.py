@@ -24,6 +24,7 @@ from app.schemas.device import (
     StatusChangeOut,
     StatusHistoryOut,
 )
+from app.schemas.ids import RowId
 from devicehub_shared import PROTOCOL_VERSION
 
 router = APIRouter(prefix="/api", tags=["devices"])
@@ -109,7 +110,7 @@ def list_devices(request: Request, _user: Annotated[str, Depends(require_user)])
 
 @router.get("/devices/{device_id}", response_model=DeviceDetailOut)
 def device_detail(
-    device_id: int, request: Request, _user: Annotated[str, Depends(require_user)]
+    device_id: RowId, request: Request, _user: Annotated[str, Depends(require_user)]
 ) -> DeviceDetailOut:
     state = request.app.state
     now = utcnow()
@@ -142,7 +143,7 @@ def device_detail(
 
 @router.get("/devices/{device_id}/status-history", response_model=StatusHistoryOut)
 def status_history(
-    device_id: int,
+    device_id: RowId,
     request: Request,
     _user: Annotated[str, Depends(require_user)],
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
@@ -168,7 +169,7 @@ def status_history(
 
 @router.get("/devices/{device_id}/metrics", response_model=MetricSeriesOut)
 def metrics_history(
-    device_id: int,
+    device_id: RowId,
     request: Request,
     _user: Annotated[str, Depends(require_user)],
     metric: Literal["cpu", "ram", "net_rx", "net_tx", "cpu_temp", "disk_write"] = "cpu",
@@ -194,7 +195,7 @@ def metrics_history(
 
 @router.get("/devices/{device_id}/disks", response_model=DisksOut)
 def disks(
-    device_id: int, request: Request, _user: Annotated[str, Depends(require_user)]
+    device_id: RowId, request: Request, _user: Annotated[str, Depends(require_user)]
 ) -> DisksOut:
     """Latest disk usage the agent reported."""
     with request.app.state.session_factory() as session:

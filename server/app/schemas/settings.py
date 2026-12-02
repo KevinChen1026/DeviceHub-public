@@ -14,9 +14,19 @@ DeviceType = Literal["desktop", "laptop", "nas", "raspberry_pi"]
 NetworkLocation = Literal["home", "remote"]
 PowerControl = Literal["none", "ssh"]
 
+# Patterns end in \Z, not $ (which also matches before a trailing newline), and
+# are ASCII-only: with IGNORECASE alone [a-z] also matches U+017F and U+212A.
 # One DNS label; a host name is one or more of them separated by dots.
-_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$", re.IGNORECASE)
-_MAC = re.compile(r"^[0-9a-f]{2}([:-]?)[0-9a-f]{2}(\1[0-9a-f]{2}){4}$", re.IGNORECASE)
+_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)\Z", re.IGNORECASE | re.ASCII)
+_MAC = re.compile(r"^[0-9a-f]{2}([:-]?)[0-9a-f]{2}(\1[0-9a-f]{2}){4}\Z", re.IGNORECASE | re.ASCII)
+# An IPv6 zone ID ("fe80::1%eth0") is passed to ssh and written to logs. Python
+# accepts any character after the %, so it is held to an interface name's: the
+# longest on Linux is 15 characters; Windows uses numbers.
+_ZONE_ID = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+# 39 for IPv6, the "%", up to 15 for the zone ID, and room to spare.
+ADDRESS_MAX_LENGTH = 64
+IPV4_MAX_LENGTH = 15
+MAC_MAX_LENGTH = 17  # AA:BB:CC:DD:EE:FF
 
 
 # Characters a name may not contain: controls and line breaks (Cc, Zl, Zp),
@@ -31,6 +41,41 @@ _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
 _HIDDEN_CHARS = frozenset("ᅟᅠㅤﾠ⠀")
 
 
+# Unicode's Default_Ignorable_Code_Point property, which Python does not expose:
+# characters a renderer draws as nothing. The ones in Cf and the fillers above
+# are refused outright; the rest (combining grapheme joiner, variation
+# selectors, Mongolian free variation selectors, Khmer inherent vowels, tag
+# characters) are Mn and stay allowed, because an emoji needs U+FE0F. They do
+# not count when two names are compared: "ab" and "a" + U+034F + "b" are the
+# same name.
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+# Marks that attach to the character before them.
+_COMBINING_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
+
+
+def _default_ignorable(char: str) -> bool:
+    code = ord(char)
+    return any(low <= code <= high for low, high in _DEFAULT_IGNORABLE)
+
+
 def normalize_name(value: str) -> str:
     """A device name as stored: NFC, without surrounding whitespace."""
     return unicodedata.normalize("NFC", value).strip()
@@ -43,12 +88,32 @@ def name_problem(value: str) -> str | None:
             if char in "\r\n  ":
                 return "名稱不能包含換行"
             return f"名稱不能包含看不見的字元或控制字元（U+{ord(char):04X}）"
+    if value and unicodedata.category(value[0]) in _COMBINING_CATEGORIES:
+        return f"名稱不能以組合字元開頭（U+{ord(value[0]):04X}）"
+    if value and not name_key(value):
+        return "名稱不能只有看不見的字元"
     return None
 
 
 def name_key(name: str) -> str:
-    """What two names must differ in to be different devices: case does not count."""
-    return normalize_name(name).casefold()
+    """What two names must differ in to be different devices: case does not
+    count, nor do characters that are drawn as nothing."""
+    visible = "".join(char for char in normalize_name(name) if not _default_ignorable(char))
+    return visible.casefold()
+
+
+def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """`value` as an address; ValueError when it is not one.
+
+    Unlike ipaddress.ip_address(), an IPv6 zone ID has to be a plain interface
+    name or number, so a value cannot carry a NUL, a newline or an "@" on to
+    ssh and the logs.
+    """
+    address = ipaddress.ip_address(value)
+    zone = getattr(address, "scope_id", None)
+    if zone is not None and not _ZONE_ID.fullmatch(zone):
+        raise ValueError(f"invalid IPv6 zone ID in {value!r}")
+    return address
 
 
 def _blank_to_none(value):
@@ -75,11 +140,11 @@ class DeviceSettingsIn(BaseModel):
     # home: same LAN as the Pi, probed on lan_ip, can be woken with WOL.
     # remote: only over Tailscale, probed on tailscale_address.
     network_location: NetworkLocation
-    lan_ip: str | None = None
+    lan_ip: str | None = Field(default=None, max_length=ADDRESS_MAX_LENGTH)
     tailscale_address: str | None = Field(default=None, max_length=255)
-    mac_address: str | None = None
+    mac_address: str | None = Field(default=None, max_length=MAC_MAX_LENGTH)
     # Where the magic packet is sent; empty uses DEVICEHUB_WOL_BROADCAST.
-    wol_broadcast: str | None = None
+    wol_broadcast: str | None = Field(default=None, max_length=IPV4_MAX_LENGTH)
     probe_port: int | None = Field(default=None, ge=1, le=65535)
     rdp_port: int | None = Field(default=None, ge=1, le=65535)
     wol_enabled: bool = False
@@ -123,15 +188,18 @@ class DeviceSettingsIn(BaseModel):
         if value is None:
             return None
         try:
-            address = ipaddress.ip_address(value)
+            address = parse_ip(value)
         except ValueError:
             raise ValueError("區網 IP 格式不正確，例如 192.168.0.123") from None
-        if address.is_unspecified:
-            raise ValueError("區網 IP 不能是 0.0.0.0 或 ::，請填設備實際的位址")
-        if address.is_multicast:
-            raise ValueError("區網 IP 不能是群播位址，請填設備實際的位址")
-        if address == ipaddress.IPv4Address("255.255.255.255"):
-            raise ValueError("區網 IP 不能是廣播位址 255.255.255.255，請填設備實際的位址")
+        # ::ffff:255.255.255.255 is the same address as 255.255.255.255.
+        mapped = getattr(address, "ipv4_mapped", None)
+        for candidate in (address, mapped) if mapped is not None else (address,):
+            if candidate.is_unspecified:
+                raise ValueError("區網 IP 不能是 0.0.0.0 或 ::，請填設備實際的位址")
+            if candidate.is_multicast:
+                raise ValueError("區網 IP 不能是群播位址，請填設備實際的位址")
+            if candidate == ipaddress.IPv4Address("255.255.255.255"):
+                raise ValueError("區網 IP 不能是廣播位址 255.255.255.255，請填設備實際的位址")
         return str(address)
 
     @field_validator("ssh_user")
@@ -147,9 +215,12 @@ class DeviceSettingsIn(BaseModel):
         if value is None:
             return None
         try:
-            return str(ipaddress.IPv4Address(value))
+            address = ipaddress.IPv4Address(value)
         except ValueError:
             raise ValueError("廣播位址格式不正確，例如 192.168.0.255") from None
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError("廣播位址不能是 0.0.0.0 或群播位址，例如 192.168.0.255")
+        return str(address)
 
     @field_validator("tailscale_address")
     @classmethod
@@ -157,7 +228,7 @@ class DeviceSettingsIn(BaseModel):
         if value is None:
             return None
         try:
-            return str(ipaddress.ip_address(value))
+            return str(parse_ip(value))
         except ValueError:
             pass
         labels = value.rstrip(".").split(".")
@@ -208,10 +279,10 @@ class DeviceSettingsReplace(DeviceSettingsIn):
     defaults are gone (tests/test_settings_put.py checks they stay in step).
     """
 
-    lan_ip: str | None
+    lan_ip: str | None = Field(max_length=ADDRESS_MAX_LENGTH)
     tailscale_address: str | None = Field(max_length=255)
-    mac_address: str | None
-    wol_broadcast: str | None
+    mac_address: str | None = Field(max_length=MAC_MAX_LENGTH)
+    wol_broadcast: str | None = Field(max_length=IPV4_MAX_LENGTH)
     probe_port: int | None = Field(ge=1, le=65535)
     rdp_port: int | None = Field(ge=1, le=65535)
     wol_enabled: bool

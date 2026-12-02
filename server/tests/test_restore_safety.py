@@ -6,6 +6,8 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
+import sys
 from contextlib import closing
 
 import pytest
@@ -265,6 +267,110 @@ def test_a_snapshot_is_not_rewritten_while_the_database_is_unchanged(tmp_path):
     assert first.stat().st_mtime_ns == written
 
 
+def _failing_upgrade(monkeypatch) -> None:
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("this migration always fails")
+
+    monkeypatch.setattr("app.database.command.upgrade", fail)
+
+
+def _backdate(*paths, seconds: int) -> None:
+    for path in paths:
+        if path.exists():
+            when = path.stat().st_mtime - seconds
+            os.utime(path, (when, when))
+
+
+def _wal_mode(path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+
+
+@pytest.mark.parametrize("rows_in_the_wal", [False, True])
+def test_a_migration_that_keeps_failing_copies_a_wal_database_once(
+    tmp_path, monkeypatch, rows_in_the_wal
+):
+    # P2-11: the read-only look at the schema revision left an empty -wal dated
+    # "now", so the snapshot always looked older than the database.
+    path = tmp_path / "devicehub.db"
+    if rows_in_the_wal:
+        # A killed server: committed rows only in the -wal.
+        source = tmp_path / "scratch" / "source.db"
+        _at(source, "0009")
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.executemany(
+                "INSERT INTO audit_log (occurred_at, actor, action, subject) "
+                "VALUES ('2026-11-14', 'cli', 'device_added', ?)",
+                [(str(i),) for i in range(5)],
+            )
+            conn.commit()
+            shutil.copyfile(source, path)
+            shutil.copyfile(f"{source}-wal", f"{path}-wal")
+        assert os.path.getsize(f"{path}-wal") > 0
+    else:
+        _at(path, "0009")
+        _wal_mode(path)
+    _failing_upgrade(monkeypatch)
+    snapshot = tmp_path / "devicehub.db.before-upgrade-0009"
+
+    with pytest.raises(RuntimeError, match="always fails"):
+        run_migrations(_url(path))
+    # systemd restarts it a few seconds later; file times are not that fine everywhere.
+    _backdate(path, path.with_name("devicehub.db-wal"), snapshot, seconds=30)
+    written = snapshot.stat().st_mtime_ns
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="always fails"):
+            run_migrations(_url(path))
+        assert snapshot.stat().st_mtime_ns == written
+    assert _audit_rows(snapshot) == (5 if rows_in_the_wal else 0)
+
+
+def test_a_changed_database_is_copied_again(tmp_path, monkeypatch):
+    path = tmp_path / "devicehub.db"
+    _at(path, "0009")
+    _wal_mode(path)
+    _failing_upgrade(monkeypatch)
+    snapshot = tmp_path / "devicehub.db.before-upgrade-0009"
+    with pytest.raises(RuntimeError):
+        run_migrations(_url(path))
+    _backdate(snapshot, seconds=30)
+    written = snapshot.stat().st_mtime_ns
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            "INSERT INTO audit_log (occurred_at, actor, action, subject) "
+            "VALUES ('2026-11-14', 'cli', 'device_added', 'x')"
+        )
+        conn.commit()
+    with pytest.raises(RuntimeError):
+        run_migrations(_url(path))
+
+    assert snapshot.stat().st_mtime_ns != written
+    assert _audit_rows(snapshot) == 1
+
+
+def test_the_snapshot_just_written_is_never_pruned(tmp_path):
+    # P3-23: older snapshots dated in the future (the clock was ahead) sort first.
+    path = tmp_path / "devicehub.db"
+    future = []
+    for i in range(2):
+        old = tmp_path / f"devicehub.db.before-upgrade-000{i}"
+        old.write_bytes(b"old")
+        when = old.stat().st_mtime + 86400 * (i + 1)
+        os.utime(old, (when, when))
+        future.append(old)
+    _at(path, "0009")
+
+    run_migrations(_url(path))
+
+    kept = sorted(p.name for p in tmp_path.glob("devicehub.db.before-upgrade-*"))
+    assert kept == ["devicehub.db.before-upgrade-0001", "devicehub.db.before-upgrade-0009"]
+    assert current_revision(tmp_path / "devicehub.db.before-upgrade-0009") == "0009"
+
+
 def test_admin_commands_do_not_upgrade_the_schema(db, capsys):
     _at(db, "0009")
     before = db.read_bytes()
@@ -364,6 +470,19 @@ def test_restore_is_refused_while_the_server_runs_through_a_link(db, tmp_path, c
     assert "server is running" in capsys.readouterr().err
 
 
+def test_the_snapshot_before_an_upgrade_lands_beside_the_real_file(tmp_path):
+    # P3-23: as the lock and `restore` see it, through the link.
+    real = tmp_path / "real" / "devicehub.db"
+    _at(real, "0009")
+    link = tmp_path / "linked" / "devicehub.db"
+    _link_or_skip(link, real)
+
+    run_migrations(_url(link))
+
+    assert current_revision(real.with_name("devicehub.db.before-upgrade-0009")) == "0009"
+    assert list(link.parent.glob("*before-upgrade*")) == []
+
+
 # ---------- older before-restore copies are pruned ----------
 
 
@@ -443,3 +562,104 @@ def test_a_failure_to_prune_does_not_fail_the_restore(db, tmp_path, capsys, monk
     monkeypatch.setattr(cli, "_prune_before_restore", broken)
     assert cli.main(["restore", str(backup)]) == 0
     assert "could not remove older before-restore files" in capsys.readouterr().out
+
+
+# ---------- P3-25: newer schema, the same second, an unreadable database ----------
+
+
+def test_restore_refuses_a_backup_from_a_newer_version(db, tmp_path, capsys):
+    run_migrations(_url(db))
+    before = db.read_bytes()
+    newer = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(newer))
+    with closing(sqlite3.connect(newer)) as conn:
+        conn.execute("UPDATE alembic_version SET version_num = '0099'")
+        conn.commit()
+
+    assert cli.main(["restore", str(newer)]) == 1
+
+    err = capsys.readouterr().err
+    assert "0099" in err and "nothing changed" in err
+    assert db.read_bytes() == before
+    assert _before_restore_names(db) == []
+    assert not db.with_name("devicehub.db.restoring").exists()
+
+
+class _FrozenNow(cli.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cli.datetime(2026, 11, 14, 12, 0, 0, tzinfo=tz)
+
+
+def test_two_restores_in_the_same_second_keep_both_databases(db, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "datetime", _FrozenNow)
+    run_migrations(_url(db))
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "INSERT INTO audit_log (occurred_at, actor, action, subject) "
+            "VALUES ('2026-11-14', 'cli', 'device_added', 'first')"
+        )
+        conn.commit()
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+    assert cli.main(["restore", str(backup)]) == 0
+
+    names = _before_restore_names(db)
+    assert names == [
+        "devicehub.db.before-restore-20261114-120000",
+        "devicehub.db.before-restore-20261114-120000-2",
+    ]
+    # The first one still holds the database as it was before both.
+    assert _audit_rows(db.with_name(names[0])) == 1
+    assert _audit_rows(db.with_name(names[1])) == 0
+
+
+def test_same_second_sets_are_pruned_newest_last(db, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "datetime", _FrozenNow)
+    run_migrations(_url(db))
+    oldest = _fake_set(db, "20261114-120000")
+    _fake_set(db, "20261114-120000-2")
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+
+    assert not oldest[0].exists()
+    assert _before_restore_names(db) == [
+        "devicehub.db.before-restore-20261114-120000-2",
+        "devicehub.db.before-restore-20261114-120000-3",
+    ]
+
+
+def test_an_unreadable_database_is_kept_byte_for_byte_and_private(db, tmp_path, capsys):
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(b"not a database at all" * 200)
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+
+    out = capsys.readouterr().out
+    assert "cannot be read" in out
+    (kept,) = _before_restore_names(db)
+    assert db.with_name(kept).read_bytes() == b"not a database at all" * 200
+    if sys.platform != "win32":
+        # Like every other copy of the database: it may hold token hashes.
+        assert stat.S_IMODE(db.with_name(kept).stat().st_mode) == 0o600
+
+
+def test_restore_clears_what_an_interrupted_copy_left_beside_its_files(db, tmp_path, capsys):
+    run_migrations(_url(db))
+    # A copy killed halfway leaves its rollback journal beside it; SQLite would
+    # take a leftover one for the next file of that name.
+    for name in ("devicehub.db.restoring", "devicehub.db.restoring-journal"):
+        db.with_name(name).write_bytes(b"left over")
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+
+    assert cli.main(["restore", str(backup)]) == 0
+
+    left = sorted(p.name for p in db.parent.iterdir())
+    assert not [n for n in left if "restoring" in n or n.endswith((".tmp", "-journal"))]
