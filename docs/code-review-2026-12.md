@@ -70,6 +70,23 @@ P2-15 定案後，0.6.0 會帶著不啟用的電源程式部署，所以**關機
 
 **進度（2026-12-02）**：第 1～3 輪的程式已完成並 commit（只有測試，未在實機執行）。P3-52 改為 `.gitattributes` 的 `* text=auto eol=lf`，不論 `core.autocrlf` 一律 LF。第 2 輪多修了兩處：主機名稱與 MAC 的格式檢查限定 ASCII，id 小於 1 改回 422；另有一處留給第 5 輪：`core/power.py` 送出 SSH 前，沒有再驗證資料庫裡既有位址的 zone ID。第 3 輪的實機測試清單見 `docs/agent-windows.md` 的驗收表與這次的 CHANGELOG。
 
+**第 5 輪進度（2026-12-02，因額度暫停）**：
+
+- 前端已完成：P3-10、P1-1、P2-1 前端、P2-5、P2-6、P3-9、P3-11～P3-13。
+- 伺服器只完成 P3-1 的兩項（任務不被覆寫、寫入失敗的任務提前結束），`taskguard.py` 另有尚未使用的 `TaskRecorder._retrying`，`powerlogic.py` 有尚未使用的 `for_log`。
+- 尚未開始：P2-3、P2-4、P2-1 伺服器端與 P3-3、P2-2、SSH 前重新驗證位址、P3-1 其餘（`_accept_force` 檢查執行者與期限、`_wait_any` 等待已取消的 waiter、期限估算）、P3-2、P3-4、P2-7、P2-8、P3-60、P3-8 的文字。P3-1 已完成的兩項還沒有專屬測試，要一起補。
+- 接手的設計（`power.py`）：
+  - 每個進行中的任務有一份記憶體紀錄 `_Run`：建立時取得的目標、abort 與 force 事件、目前階段、`force_sent`、進行中的 abort 數。
+  - abort 與 force 都用這份紀錄，不再重讀設備（P2-2）。
+  - 等待確認中，或強制關機指令送出之前的 abort 視為放棄：立即設事件，任務記為 `cancelled`／`aborted`，不論設備怎麼回應（P2-1）。
+  - `_accept_force` 在 abort 進行中或已設、沒有執行者、超過 `deadline_at` 時拒絕（P2-3、P3-1）。
+  - 送 `shutdown-force` 前再檢查 abort，然後才設 `force_sent`；強制關機的等待也聽 abort，記為 `cancelled`（P2-4）。
+  - 等待確認時繼續探測，設備離線就在鎖內記為成功（P3-3）。
+  - 建立後啟動、接受後送訊號這兩段用 `asyncio.shield`，並登記起來讓停止服務時能取消（P3-4）。
+  - `SshRunner.run`：`CancelledError` 時結束子程序；stdout／stderr 讀取上限約 16 KiB，log 經 `for_log`；送出前以 `parse_ip` 或主機名稱規則重新檢查位址（P3-2、位址重新驗證）。
+  - `settings.py` 的 PUT：有睡眠或關機任務時，在 `taskguard.lock` 內對 enabled、is_server、network_location、lan_ip、tailscale_address、probe_port、power_control、ssh_user 的變更回 409（P2-2）。
+- 要改文字的位置：`BLOCKED_MESSAGE`／`EXPIRED_MESSAGE`；規劃書 6.2、14.3 的完成標準、15.1；`.env.example` 約第 98～100 行；`powerctl.ps1` 第 14、142 行的註解；`bot.py` 的註解（第 6、51、396、414～416、467、504 行，只改註解）。
+
 每一輪都是：修改、`pytest`／`ruff`／JS 測試全過、`CHANGELOG.md` 未發版同步、commit 並 push。實機測試集中在第 4 輪與第 7 輪。
 
 | 輪 | 內容 | 為什麼排在這裡 |

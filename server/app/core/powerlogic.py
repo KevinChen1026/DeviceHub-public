@@ -10,11 +10,16 @@ Exit-code contract with powerctl.ps1 (abort):
 An older powerctl.ps1 answered exit 0 and "ok (nothing pending)"; that is read too.
 """
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 
 EXIT_ABORT_NOTHING_PENDING = 2
 NOTHING_PENDING_MARK = "nothing pending"
+
+# How much of what ssh printed goes into one log line.
+LOG_TEXT_MAX = 300
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 # How many probes in a row must fail before a device counts as offline. One
 # failure (a lost packet, a busy machine) does not.
@@ -76,6 +81,15 @@ def failure_message(label: str, result: SshResult) -> str:
     if result.timed_out:
         return f"{label}指令逾時，無法確認是否已生效，請看設備目前的狀態"
     return f"{label}指令沒有成功送出（SSH 連線或執行失敗，原因在伺服器記錄）"
+
+
+def for_log(text: str) -> str:
+    """What ssh printed, made safe for one log line: control characters (line
+    breaks included, so no line can be forged) become spaces, and it is cut."""
+    flat = _CONTROL_CHARS.sub(" ", text)
+    if len(flat) > LOG_TEXT_MAX:
+        return flat[:LOG_TEXT_MAX] + "..."
+    return flat
 
 
 class OfflineTracker:
