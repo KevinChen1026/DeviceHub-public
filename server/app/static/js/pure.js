@@ -547,3 +547,24 @@ export function taskResultText(task) {
   const waited = waitedSeconds(task);
   return `${task.result_message ?? ""}${waited === null ? "" : `（${waited} 秒）`}`;
 }
+
+/**
+ * True when the trend buttons already show exactly these devices, names included.
+ * `buttons` is what is on screen as [{id, name}] (id as a string); a rename must
+ * rebuild them, not only an added, removed or reordered device.
+ */
+export function trendButtonsCurrent(buttons, devices) {
+  return (
+    buttons.length === devices.length &&
+    devices.every((d, i) => buttons[i].id === String(d.id) && buttons[i].name === d.name)
+  );
+}
+
+/** Index of the bucket whose centre is closest to `at`; `times` are the bucket start times. */
+export function nearestBucket(times, at, centre) {
+  let index = 0;
+  for (let i = 1; i < times.length; i += 1) {
+    if (Math.abs(centre(times[i]) - at) < Math.abs(centre(times[index]) - at)) index = i;
+  }
+  return index;
+}

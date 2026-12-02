@@ -96,7 +96,7 @@
 - 換另一個管理員帳號來更新 Agent 時，安裝程式可能判定資料夾不安全而拒絕，要刪掉資料夾重貼 Token。
 - 時鐘小幅回撥時，彙整會多記一筆 error 並重建最近一格，資料不受影響。
 - Agent 在伺服器回應格式長期不符時每 40 秒重試並各記一行 warning。
-- `takes_agent`（`core/auth.py`）與 `_token_refusal`（`api/settings.py`）是同一條規則的兩份，之後可合併。
+- 已完成（`23dd61e`）：`takes_agent` 與 `_token_refusal` 原本是同一條規則的兩份，現在合併成 `core/auth.py` 的 `agent_refusal`，發行、驗證、監控共用。
 
 ---
 

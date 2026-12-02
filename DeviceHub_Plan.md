@@ -2,7 +2,7 @@
 
 ## 個人跨設備管理平台 --- 專案前期規劃書
 
-> 文件版本：2.2\
+> 文件版本：2.3\
 > 規劃階段：前期需求與系統設計\
 > 主要開發語言：Python\
 > 核心部署設備：Raspberry Pi 5\
@@ -26,6 +26,7 @@
 | 2.0  | 2026-11-17 | 第 14 節改以版本排程（0.6.0 穩定化、0.7.0 電源操作移入後端、0.8.0 通知、0.8.x Bot 薄殼、0.9.0 筆電與 NAS），已完成項目收成摘要，其餘列為不排程，並附舊 Phase 對照表；6.4 記下 Discord Bot 保留但較少使用的決定；3.3 加上預計版本；第 20 節更新下一步 |
 | 2.1  | 2026-12-02 | 定案 0.6.0／0.7.0 的分界（2026-12 審查 P2-15）：0.6.0 從 `main` 發版，包含 0.7.0 的電源操作程式但不啟用，0.7.0 在實機驗收後啟用；14.2 加上 2026-12 審查的修復與「確認未啟用」兩項；第 20 節同步 |
 | 2.2  | 2026-12-02 | 對齊 14.3 的決定（`shutdown /s /t 20` 隱含 `/f`，程式擋不住關機）：6.2、14.3 完成標準、15.1 不再描述「被程式阻擋」，改為「倒數結束後仍在線」才進入 AwaitingConfirmation（2026-12 審查 P3-60） |
+| 2.3  | 2026-12-03 | 第 9 節跟上 0.7.0 的實作（2026-12 審查 P3-62）：9.7 `tasks` 的 action 只有 wol／sleep／shutdown、`parent_task_id` 目前沒用到、成功判斷依據與錯誤代碼（含 `ssh_timeout`）改為實際的值；9.10 補上喚醒與電源操作的操作紀錄種類；14.3 說明桌機實測記載指的是已退回的試作版本 |
 
 ------------------------------------------------------------------------
 
@@ -996,7 +997,7 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | -------------- | ---- |
 | id             | 任務 ID（AUTOINCREMENT，刪除後不重用） |
 | device_id      | 目標設備 |
-| action         | 操作種類：wol / sleep / shutdown / shutdown_force / abort（後續：restart 等） |
+| action         | 操作種類：wol / sleep / shutdown（後續：restart 等）。取消與強制關機不是獨立的任務：它們作用在進行中的 shutdown 任務上，進度存在 `params` 的 `phase`（countdown / waiting / blocked / forcing）與 `phase_until`，取消與強制關機寫在操作紀錄（9.10） |
 | params         | JSON：操作參數 |
 | source         | web / discord / scheduler |
 | requested_by   | 發起者（Tailscale 登入身分、Discord 使用者 ID 或 scheduler） |
@@ -1005,9 +1006,9 @@ Agent 只與 API 溝通，不直接存取資料庫。電源操作經由 SSH forc
 | started_at     | 開始時間 |
 | deadline_at    | 逾時期限 |
 | completed_at   | 完成時間 |
-| parent_task_id | 上游任務（例如強制關機任務指向被阻擋的關機任務） |
-| success_reason | 成功判斷依據（例如 probe_port、agent_heartbeat、already_online、already_offline、went_offline） |
-| error_code     | 錯誤代碼（已使用：timeout、send_failed、interrupted、internal_error；Phase 3 預計：ssh_failed、blocked_by_app、confirmation_expired、aborted） |
+| parent_task_id | 上游任務（保留欄位，目前的程式沒有使用；強制關機是同一個 shutdown 任務的一個階段，不另建任務） |
+| success_reason | 成功判斷依據：喚醒為 probe_port、agent_heartbeat、already_online；睡眠與關機為 probe_offline、already_offline |
+| error_code     | 錯誤代碼：timeout、send_failed、interrupted、internal_error；電源操作另有 ssh_failed、ssh_timeout（ssh 逾時，結果不明，任務狀態為 timeout）、blocked_by_app（命令送出後設備仍在線；名稱沿用舊稱，桌機上其實沒有程式擋得住關機）、confirmation_expired、aborted（任務狀態 cancelled） |
 | result_message | 執行結果說明 |
 
 同一設備、同一操作若已有未結束的任務，不重複建立，直接回傳既有任務。
@@ -1068,7 +1069,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 | id          | 紀錄 ID |
 | occurred_at | 發生時間 |
 | actor       | 操作者：Tailscale 登入名稱，或 `cli`（`devicehub-admin`） |
-| action      | device_added / device_updated / device_deleted / token_issued / token_revoked / token_removed / backup_requested（0.5.0） |
+| action      | device_added / device_updated / device_deleted / token_issued / token_revoked / token_removed / backup_requested（0.5.0）；喚醒與電源操作（0.6.0 程式隨附、0.7.0 啟用）：wake_requested / sleep_requested / power_check / shutdown_requested / shutdown_aborted / shutdown_forced |
 | subject     | 對象的名稱（設備名稱；沒有設備的 Token 用 Token 名稱） |
 | detail      | 補充：新增的類型與位置、修改了哪些欄位名稱、Token 前綴與移除原因 |
 
@@ -1078,7 +1079,7 @@ Agent 與服務（Discord Bot）的身分憑證。
 -   只記欄位名稱，不記欄位值；不記 Token 本身，只有前綴。
 -   和變更寫在同一個交易裡，變更失敗就不會留下紀錄。
 -   保留 2 年（`DEVICEHUB_AUDIT_RETENTION_DAYS`），每天清理一次。
--   Phase 3 的睡眠、關機操作沿用這張表的做法。
+-   睡眠、關機等電源操作沿用這張表的做法（動作代號見上）；「誰按的」記在這裡，不只記在 `tasks`，因為設備刪除時 `tasks` 的紀錄會一併刪除。
 
 ## 9.11 backups
 
@@ -1514,7 +1515,7 @@ Pi：
 
 程式隨 0.6.0 部署但不啟用；0.7.0 的內容是實機驗收、systemd 沙箱、`powerctl.ps1` 移入 `deploy/windows/`，以及在 Pi 上放金鑰並開啟電源控制。0.7.0 發版時 CHANGELOG 記的是「啟用」與這段期間的修正，功能說明已在 0.6.0。
 
-分兩步交付：先做睡眠與控制通道檢查（驗證 SSH 通道與沙箱），再做關機、取消與強制關機。兩步的程式與測試都已完成（2026-11-30，假的 `ssh` 驗證，並在瀏覽器用假設備走過整個關機畫面），**尚未在桌機實測，也尚未套用 systemd 沙箱，`powerctl.ps1` 也還在 `power_bot/`**。
+分兩步交付：先做睡眠與控制通道檢查（驗證 SSH 通道與沙箱），再做關機、取消與強制關機。兩步的程式與測試都已完成（2026-11-30，假的 `ssh` 驗證，並在瀏覽器用假設備走過整個關機畫面），**尚未在桌機實測，也尚未套用 systemd 沙箱，`powerctl.ps1` 也還在 `power_bot/`**。下面「關機不是優雅關機」一項記的桌機實測，是後來退回的試作版本（選項 A）的結果；現行 `shutdown /s /t 20` 的完整流程（四種操作與 `powerctl.log` 對照）仍要靠最後的「實機驗收」。
 
 資料與設定：
 
@@ -1544,7 +1545,7 @@ Pi：
 部署：
 
 -   [ ] `powerctl.ps1` 移入 `deploy/windows/`，文件補上桌機端 `authorized_keys` 的設定步驟。
--   [ ] systemd 沙箱（`UMask=0077`、`NoNewPrivileges`、`ProtectSystem=strict` 加 `ReadWritePaths`、`ProtectHome`、`PrivateTmp`）；SSH 金鑰放在沙箱讀得到、家目錄以外的位置。在 Pi 上套用後驗證。
+-   [ ] systemd 沙箱的其餘部分（`UMask=0077`、`ProtectSystem=strict` 加 `ReadWritePaths`、`ProtectHome`；`NoNewPrivileges` 與 `PrivateTmp` 已在 unit 檔裡）；SSH 金鑰放在沙箱讀得到、家目錄以外的位置。在 Pi 上套用後驗證。
 
 測試：
 

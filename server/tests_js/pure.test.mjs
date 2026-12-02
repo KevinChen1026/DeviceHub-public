@@ -29,6 +29,7 @@ import {
   formatRate,
   historyChange,
   mergeAudit,
+  nearestBucket,
   niceMax,
   noteServerTime,
   parsePort,
@@ -48,6 +49,7 @@ import {
   taskResultText,
   taskSeconds,
   timeLabel,
+  trendButtonsCurrent,
   waitedSeconds,
   xTickLabels,
 } from "../app/static/js/pure.js";
@@ -561,5 +563,51 @@ describe("power tasks", () => {
     assert.equal(taskResultText(done("probe_offline", 30)), "已進入睡眠（30 秒）");
     assert.equal(taskResultText(done("already_offline", 0)), "已進入睡眠");
     assert.equal(taskResultText({ action: "wol", status: "cancelled", result_message: null }), "");
+  });
+});
+
+describe("trendButtonsCurrent", () => {
+  const shown = [
+    { id: "1", name: "DESKTOP" },
+    { id: "2", name: "LAPTOP" },
+  ];
+  const devices = [
+    { id: 1, name: "DESKTOP" },
+    { id: 2, name: "LAPTOP" },
+  ];
+
+  test("same devices in the same order and with the same names", () => {
+    assert.equal(trendButtonsCurrent(shown, devices), true);
+    assert.equal(trendButtonsCurrent([], []), true);
+  });
+
+  test("a rename is not current: the button text must be rebuilt", () => {
+    assert.equal(trendButtonsCurrent(shown, [devices[0], { id: 2, name: "LAPTOP-2" }]), false);
+  });
+
+  test("an added, removed or reordered device is not current", () => {
+    assert.equal(trendButtonsCurrent(shown, [...devices, { id: 3, name: "NAS" }]), false);
+    assert.equal(trendButtonsCurrent(shown, [devices[0]]), false);
+    assert.equal(trendButtonsCurrent(shown, [devices[1], devices[0]]), false);
+  });
+});
+
+describe("nearestBucket", () => {
+  const times = [0, 100, 200, 300];
+  const centre = (t) => t + 50;
+
+  test("picks the bucket whose centre is closest", () => {
+    assert.equal(nearestBucket(times, 40, centre), 0);
+    assert.equal(nearestBucket(times, 130, centre), 1);
+    assert.equal(nearestBucket(times, 249, centre), 2);
+  });
+
+  test("before the first and after the last bucket clamps to the ends", () => {
+    assert.equal(nearestBucket(times, -500, centre), 0);
+    assert.equal(nearestBucket(times, 9999, centre), 3);
+  });
+
+  test("a single bucket is always the answer", () => {
+    assert.equal(nearestBucket([0], 123, centre), 0);
   });
 });

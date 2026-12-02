@@ -91,8 +91,14 @@ sequenceDiagram
 | 任務中心 | 喚醒任務的歷史與結果 | 截圖 |
 | 設定頁 | 新增設備、發行 Token、操作紀錄、備份卡片 | 截圖 |
 | Agent 安裝程式 | 貼上位址與 Token 後安裝 | 錄影 |
-| 備份與還原 | 備份卡片、`devicehub-admin restore` | 終端機截圖 |
-| 安全防護 | 沒有身分時回 403、`/docs` 回 404 | 終端機或瀏覽器截圖 |
+| 備份與還原 | 備份卡片、`devicehub-admin restore` | 終端機截圖（還原指令與測試已有，但 Pi 上的實機還原演練還沒做，見第六段） |
+| 安全防護 | 沒有身分回 401、不在允許清單回 403、缺 CSRF 標頭回 403、`/docs` 回 404 | 終端機或瀏覽器截圖（見下方提醒） |
+
+截圖的提醒：
+
+- 「沒有身分」的畫面要在**沒有**設定 `DEVICEHUB_DEV_USER` 的環境拍（例如直接對本機埠發 `curl`，不帶 `Tailscale-User-Login` 標頭）。設了 `DEV_USER` 的話，沒有任何代理標頭的請求會直接通過，拍不出 401。
+- 三種拒絕不要混在一起寫：沒有身分是 401（`Tailscale identity required`），身分不在允許清單是 403（`user is not allowed`），變更請求缺少 `X-DeviceHub-Request` 標頭或跨站是 403。
+- 截圖前確認設備名稱、帳號、位址與 Token 都已遮掉。
 
 ### 2.4 狀態判斷（可以畫成表格或流程圖）
 
@@ -174,10 +180,11 @@ DeviceHub/
 
 1. `uv sync --all-packages`
 2. `.env` 設 `DEVICEHUB_DEV_USER=dev@localhost`
-3. `uv run devicehub-admin add-device ...`、`issue-token ...`
+3. 註冊本機這台並發行 Token（README 的範例是遠端筆電，加的是 Tailscale 名稱，探測目標在本機解析不到，狀態會變成「部分異常」，所以本機試跑請照下面這行）：
+   `uv run devicehub-admin add-device MY-PC --type desktop --location home --lan-ip 127.0.0.1 --probe-port 8000`，再 `uv run devicehub-admin issue-token MY-PC`
 4. `uv run devicehub-server` 與 `uv run devicehub-agent`
 
-**這條路徑已在乾淨環境驗證過（2026-11-30）**：用 `git clone` 到暫存目錄，照上面四步做，不到 15 秒裝完套件，伺服器與 Agent 啟動後設備在 20 秒內顯示為在線，Dashboard 顯示這台電腦真實的 CPU／RAM，`/health` 回 ok、`/docs` 回 404。要注意兩點：`devicehub-admin add-device` 要指定 `--probe-port`（例如伺服器自己的 8000），否則設備缺少網路探測；`issue-token` 印出的 Token 要手動貼進 `agents/windows/.env`，每個步驟都不能漏。喚醒與電源操作需要實機，只能靠截圖與錄影說明。交件前也要確認：不要把 `.env`、`server/data/`、真實 Token 放進上傳的檔案。
+**這條路徑已在乾淨環境驗證過（2026-11-30）**：用 `git clone` 到暫存目錄，照上面四步做，不到 15 秒裝完套件，伺服器與 Agent 啟動後設備在 20 秒內顯示為在線，Dashboard 顯示這台電腦真實的 CPU／RAM，`/health` 回 ok、`/docs` 回 404。要注意兩點：`add-device` 要用 `--location home --lan-ip 127.0.0.1` 並指定 `--probe-port`（伺服器自己的 8000），否則設備缺少網路探測；`issue-token` 印出的 Token 要手動貼進 `agents/windows/.env`，每個步驟都不能漏。喚醒與電源操作需要實機，只能靠截圖與錄影說明。交件前也要確認：不要把 `.env`、`server/data/`、真實 Token 放進上傳的檔案。
 
 ## 六、創新特色與未來展望
 
@@ -185,7 +192,7 @@ DeviceHub/
 
 - **安全設計**：只綁 loopback、身分來自 Tailscale、所有變更請求有 CSRF 防護、嚴格的 CSP、Token 只存雜湊。個人專案少見。
 - **保護 SD 卡**：心跳只進記憶體，每 60 秒批次寫入，並說明了評估過但不採用的方案（規劃書 4.4）。
-- **資料不遺失的設計**：備份有完整性檢查與 NAS 讀回比對、升級前自動快照、還原演練。
+- **資料不遺失的設計**：備份有完整性檢查與 NAS 讀回比對、升級前自動快照，還原有指令與自動測試。注意：在 Pi 上用真的備份做一次完整還原演練**還沒做**（規劃書 Phase 的待辦還沒勾），交件前若沒做完，這裡只能寫「有還原指令與測試」，不能寫成已經演練過。
 - **不依賴外部服務**：前端沒有 CDN，圖表自己用 SVG 畫。
 - **有系統地用 AI 開發**：規劃書、審查報告、規則檔、約 680 個測試與 CI。
 
@@ -193,8 +200,8 @@ DeviceHub/
 
 | 版本 | 內容 |
 |---|---|
-| 0.6.0 | 部署審查修復、實機驗證 |
-| 0.7.0 | 睡眠、關機、取消、強制關機從網頁執行 |
+| 0.6.0 | 部署審查修復、實機驗證（0.7.0 的電源操作程式隨附但不啟用） |
+| 0.7.0 | 睡眠、關機、取消、強制關機從網頁執行。**狀態**：程式已寫好，預計隨 0.6.0 一起發版，但**停用**（Pi 不設 SSH 金鑰，設備的電源控制維持「無」），也還沒在真的桌機上測過；實機驗收通過後才啟用。報告不能寫成「已完成」，也不是單純的未來工作 |
 | 0.8.0 | 事件、Discord 通知、Pi 當機的外部監控 |
 | 0.9.0 | 筆電休眠辨識、NAS（SNMP）監控 |
 | 之後 | GPU 溫度、手機版介面、簡易自動化規則 |

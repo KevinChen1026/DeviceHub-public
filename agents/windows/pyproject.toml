@@ -2,7 +2,7 @@
 name = "devicehub-agent"
 version = "0.5.2"
 description = "DeviceHub Windows agent: heartbeat and basic metrics"
-requires-python = ">=3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = [
     "devicehub-shared",
     "httpx>=0.27",

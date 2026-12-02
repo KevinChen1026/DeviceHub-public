@@ -10,7 +10,16 @@
 // stretched with it.
 
 import { el } from "./core.js";
-import { bucketCentre, bucketLabel, chartYMax, niceMax, statusSpans, timeLabel, xTickLabels } from "./pure.js";
+import {
+  bucketCentre,
+  bucketLabel,
+  chartYMax,
+  nearestBucket,
+  niceMax,
+  statusSpans,
+  timeLabel,
+  xTickLabels,
+} from "./pure.js";
 
 // Scales and clamping live in pure.js (unit-tested); re-exported for the pages.
 export { niceMax, statusSpans, timeLabel };
@@ -181,17 +190,14 @@ function attachHover(area, { series, start, span, centre, format, bucketS }) {
   function hide() {
     guide.hidden = true;
     tip.hidden = true;
+    if (shown && shown.area === area) shown = null;
   }
 
-  area.addEventListener("pointerleave", hide);
-  area.addEventListener("pointermove", (event) => {
+  function show(event) {
     const box = area.getBoundingClientRect();
     const ratio = (event.clientX - box.left) / box.width;
     const at = start + ratio * span;
-    let index = 0;
-    for (let i = 1; i < times.length; i += 1) {
-      if (Math.abs(centre(times[i]) - at) < Math.abs(centre(times[index]) - at)) index = i;
-    }
+    const index = nearestBucket(times, at, centre);
     const t = times[index];
     const left = ((centre(t) - start) / span) * box.width;
 
@@ -219,6 +225,33 @@ function attachHover(area, { series, start, span, centre, format, bucketS }) {
     // Keep the readout inside the chart: flip it to the left past the middle.
     tip.style.left = left > box.width / 2 ? "" : `${left + 10}px`;
     tip.style.right = left > box.width / 2 ? `${box.width - left + 10}px` : "";
+
+    // Only one readout at a time: a touch leaves it up until the next touch elsewhere.
+    if (shown && shown.area !== area) shown.hide();
+    shown = { area, hide };
+  }
+
+  // A tap on a touch screen sends pointerdown and pointerup but no pointermove,
+  // so the readout also opens on pointerdown. A touch ends with pointerleave
+  // right after the finger lifts, which must not close the readout it just
+  // opened; the mouse still closes it when it leaves. Horizontal drags scrub
+  // (touch-action: pan-y in the CSS); when the browser takes a gesture over
+  // for scrolling it sends pointercancel instead of pointerleave.
+  area.addEventListener("pointerdown", show);
+  area.addEventListener("pointermove", show);
+  area.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "touch") hide();
+  });
+  area.addEventListener("pointercancel", hide);
+}
+
+// The chart whose readout is open, so a touch anywhere else can close it. One
+// listener for all charts: charts are rebuilt on every refresh, a listener per
+// chart would pile up.
+let shown = null;
+if (typeof document !== "undefined") {
+  document.addEventListener("pointerdown", (event) => {
+    if (shown && !shown.area.contains(event.target)) shown.hide();
   });
 }
 

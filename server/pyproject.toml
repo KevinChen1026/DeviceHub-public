@@ -2,7 +2,7 @@
 name = "devicehub-server"
 version = "0.5.2"
 description = "DeviceHub central server (FastAPI, runs on the Raspberry Pi 5)"
-requires-python = ">=3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = [
     "devicehub-shared",
     "fastapi>=0.115",

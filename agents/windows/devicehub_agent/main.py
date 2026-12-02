@@ -2,7 +2,8 @@
 
 Development:  uv run devicehub-agent
 Installed:    python -m devicehub_agent --env-file <agent.env> --log-file <agent.log>
-              (started at boot as SYSTEM by deploy/windows/install-agent.ps1)
+              (started at boot as SYSTEM by the scheduled task the installer in
+              deploy/windows/setup creates; install-agent.ps1 is deprecated)
 """
 
 import argparse

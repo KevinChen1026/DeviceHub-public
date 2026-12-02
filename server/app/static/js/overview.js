@@ -19,6 +19,7 @@ import {
   syncChildren,
   timeoutSignal,
 } from "./core.js";
+import { trendButtonsCurrent } from "./pure.js";
 
 // Charts change slowly; the cards themselves poll every 5 s.
 const SLOW_MS = 60_000;
@@ -176,10 +177,8 @@ function renderTrendButtons() {
   }
   if (trendId !== before) trendToken += 1; // a chart still loading belongs to the old device
   if (!list.length) return trendId !== before;
-  const same =
-    trendDevices.childElementCount === list.length &&
-    list.every((d, i) => trendDevices.children[i].dataset.id === String(d.id));
-  if (!same) {
+  const shown = Array.from(trendDevices.children, (b) => ({ id: b.dataset.id, name: b.textContent }));
+  if (!trendButtonsCurrent(shown, list)) {
     trendDevices.replaceChildren(
       ...list.map((d) => {
         const button = el("button", { type: "button" }, d.name);

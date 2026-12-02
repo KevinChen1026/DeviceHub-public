@@ -454,7 +454,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 
 .chart-main { min-width: 0; }
 
-.chart-area { position: relative; }
+/* Vertical swipes still scroll the page; horizontal drags move the readout. */
+.chart-area { position: relative; touch-action: pan-y; }
 .chart-area svg { display: block; overflow: hidden; }
 
 .chart-x {
@@ -619,6 +620,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   padding: 2px;
   border: 1px solid var(--line-control);
   border-radius: var(--radius-control);
@@ -771,7 +774,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 }
 .form-actions { display: flex; gap: 8px; }
 
-.issue-controls { display: flex; gap: 8px; align-items: center; }
+.issue-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
+.issue-controls .select { min-width: 0; max-width: 100%; }
 .select {
   height: 32px;
   max-width: 220px;

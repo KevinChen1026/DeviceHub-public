@@ -2,7 +2,7 @@
 name = "devicehub-shared"
 version = "0.5.2"
 description = "Protocol schema and metrics collector shared by the DeviceHub server and agents"
-requires-python = ">=3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = ["pydantic>=2.9", "psutil>=6.1"]
 
 [build-system]
