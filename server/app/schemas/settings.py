@@ -116,6 +116,13 @@ def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     return address
 
 
+def valid_hostname(value: str) -> bool:
+    """Whether `value` is a host name: DNS labels separated by dots (one trailing
+    dot allowed), ASCII letters, digits and inner hyphens only."""
+    labels = value.removesuffix(".").split(".")
+    return all(_LABEL.match(label) for label in labels)
+
+
 def _blank_to_none(value):
     if isinstance(value, str):
         value = value.strip()
@@ -231,8 +238,7 @@ class DeviceSettingsIn(BaseModel):
             return str(parse_ip(value))
         except ValueError:
             pass
-        labels = value.rstrip(".").split(".")
-        if not all(_LABEL.match(label) for label in labels):
+        if not valid_hostname(value.rstrip(".")):
             raise ValueError("Tailscale 位址需為 IP 或主機名稱，例如 laptop.tail1234.ts.net")
         return value.rstrip(".").lower()
 

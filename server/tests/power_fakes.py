@@ -57,7 +57,8 @@ class FakeSsh:
         self.result = SshResult(0, "ok")
         self.results: dict[str, SshResult] = {}
         # Actions that do not take the device offline even though they work
-        # (a program blocks the shutdown). By default every one of OFFLINE_ACTIONS does.
+        # (the shutdown was cancelled on the device, or is slow). By default
+        # every one of OFFLINE_ACTIONS does.
         self.stays_up: set[str] = set()
         self.release = threading.Event()
         self.release.set()

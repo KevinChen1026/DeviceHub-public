@@ -5,11 +5,15 @@ connection opens. The last group runs the real SshRunner against a fake `ssh`
 executable (a small script) to check what is actually passed to the subprocess.
 """
 
+import asyncio
 import json
+import logging
 import os
+import re
 import stat
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,10 +31,22 @@ from power_fakes import (
 )
 from sqlalchemy import select
 
-from app.core.power import ACTIONS, SshRunner, SshTarget
-from app.core.powerlogic import SshResult
+from app.core.power import (
+    ACTIONS,
+    BAD_ADDRESS,
+    OUTPUT_MAX_BYTES,
+    SshRunner,
+    SshTarget,
+)
+from app.core.powerlogic import (
+    EXIT_ABORT_NOTHING_PENDING,
+    NOTHING_PENDING_MARK,
+    AbortOutcome,
+    SshResult,
+    interpret_abort,
+)
 from app.main import create_app
-from app.models import Task
+from app.models import Device, Task
 from conftest import Admin, make_settings
 
 _desktop = desktop
@@ -383,6 +399,12 @@ FAKE_SSH = r"""
 import json, os, sys, time
 with open(os.environ["FAKE_SSH_LOG"], "w") as log:
     json.dump(sys.argv[1:], log)
+pid_file = os.environ.get("FAKE_SSH_PID")
+if pid_file:
+    # Written whole, then renamed: a reader never sees half of it.
+    with open(pid_file + ".tmp", "w") as out:
+        out.write(str(os.getpid()))
+    os.replace(pid_file + ".tmp", pid_file)
 mode = os.environ.get("FAKE_SSH_MODE", "ok")
 if mode == "ok":
     print("ok")
@@ -391,6 +413,9 @@ elif mode == "fail":
     sys.exit(255)
 elif mode == "hang":
     time.sleep(8)
+elif mode == "flood":
+    sys.stdout.write("x" * (1024 * 1024))
+    sys.stderr.write("y" * (1024 * 1024))
 """
 
 
@@ -490,6 +515,14 @@ async def test_a_missing_ssh_program_is_a_failed_run_not_an_exception(tmp_path):
         ("kevin", "-oProxyCommand=x", "sleep"),
         ("kev in", "192.168.0.123", "sleep"),
         ("kevin", "", "sleep"),
+        # Addresses are checked again, as rows from before the stricter rules
+        # (or written behind the API's back) may hold anything.
+        ("kevin", "fe80::1%eth0@evil.example", "sleep"),  # another target
+        ("kevin", "fe80::1%eth0\nforged log line", "sleep"),
+        ("kevin", "fe80::1%a\x00b", "sleep"),
+        ("kevin", "192.168.0.123 -oProxyCommand=x", "sleep"),
+        ("kevin", "desk top", "sleep"),
+        ("kevin", "under_score.example", "sleep"),
     ],
 )
 @run_async
@@ -503,8 +536,173 @@ async def test_the_runner_refuses_anything_outside_the_whitelist(
     assert not log.exists()
 
 
+@pytest.mark.parametrize(
+    "lan_ip",
+    [
+        "fe80::1%eth0@evil.example",  # would make ssh connect elsewhere
+        "fe80::1%eth0\nforged log line",
+        "192.168.0.123 -oProxyCommand=x",
+    ],
+)
+def test_a_stored_address_is_checked_again_before_anything_is_sent(power_client, lan_ip):
+    # A row from before the stricter rules (or written by hand): the API would
+    # refuse the value now, but what is in the database is not trusted either.
+    device_id = _desktop(power_client)
+    with power_client.app.state.session_factory.begin() as session:
+        session.get(Device, device_id).lan_ip = lan_ip
+    for path in ("sleep", "shutdown", "power/check", "shutdown/abort"):
+        response = power_client.post(f"/api/devices/{device_id}/{path}", headers=WRITE)
+        assert response.status_code == 409, path
+        assert response.json()["detail"] == BAD_ADDRESS
+    assert power_client.ssh.calls == []
+    detail = power_client.get(f"/api/devices/{device_id}").json()
+    assert detail["power_problem"] == BAD_ADDRESS
+
+
+# ---------- the contract with powerctl.ps1 ----------
+
+POWERCTL = Path(__file__).parents[2] / "power_bot" / "powerctl.ps1"
+
+
+def _powerctl_cases() -> dict[str, str]:
+    """The dispatcher's switch in powerctl.ps1: each label with its body (up
+    to the next label). Read from the script itself, never edited here."""
+    script = POWERCTL.read_text(encoding="utf-8-sig")
+    switch = script[script.index("switch -CaseSensitive ($cmd) {") :]
+    labels = list(re.finditer(r"^\s*(?:'([^']*)'|(default))\s*\{\s*$", switch, re.MULTILINE))
+    cases = {}
+    for label, following in zip(labels, [*labels[1:], None], strict=True):
+        end = following.start() if following else len(switch)
+        cases[label.group(1) or label.group(2)] = switch[label.end() : end]
+    return cases
+
+
 def test_the_whitelist_is_exactly_what_powerctl_knows():
-    assert ACTIONS == {"ping", "sleep", "shutdown", "shutdown-force", "abort"}
+    cases = _powerctl_cases()
+    # Everything else is refused there.
+    assert "Deny" in cases.pop("default")
+    assert set(cases) == ACTIONS
+
+
+def test_the_answers_to_a_cancel_are_read_as_powerctl_means_them():
+    cases = _powerctl_cases()
+    cancel = cases["abort"]
+    # Every way out of the cancel: printed answer, then exit code.
+    answers = re.findall(r"Write-Output '([^']*)'\s*\n\s*exit (\d+)", cancel)
+    assert answers == [("ok", "0"), (NOTHING_PENDING_MARK, str(EXIT_ABORT_NOTHING_PENDING))]
+    # "Nothing pending" is shutdown /a's 1116 (no shutdown in progress), nothing else.
+    assert re.search(r"-eq 1116\)\s*\{[^}]*Write-Output 'nothing pending'", cancel)
+    assert sorted(set(re.findall(r"exit (\d+)", cancel))) == ["0", "1", "2"]
+
+    read = {int(code): interpret_abort(SshResult(int(code), out)) for out, code in answers}
+    assert read == {0: AbortOutcome.ABORTED, 2: AbortOutcome.NOTHING_PENDING}
+    # Its other failure: exit 1, the reason on stderr only.
+    assert interpret_abort(SshResult(1, "", "abort failed rc=5")) is AbortOutcome.FAILED
+    # The check expects exactly what ping prints.
+    assert re.findall(r"Write-Output '([^']*)'\s*\n\s*exit (\d+)", cases["ping"]) == [("ok", "0")]
+
+
+# ---------- the runner never leaves ssh behind (P3-2, P2-8) ----------
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """The processes the runner starts, as asyncio hands them back."""
+    procs = []
+    real = asyncio.create_subprocess_exec
+
+    async def recording(*args, **kwargs):
+        proc = await real(*args, **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    return procs
+
+
+def _gone(pid: int) -> bool:
+    """POSIX only (on Windows os.kill would end the process)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _assert_ended(proc, pid_file: Path) -> None:
+    # Ended and collected: no ssh is left running, nor a zombie.
+    assert proc.returncode is not None
+    if os.name != "nt":
+        # The launcher exec's the script, so the PID it wrote is ssh's own.
+        assert int(pid_file.read_text()) == proc.pid
+        assert _gone(proc.pid)
+
+
+@run_async
+async def test_a_hanging_ssh_is_ended_when_it_times_out(tmp_path, fake_ssh, monkeypatch, started):
+    launcher, _ = fake_ssh
+    pid_file = tmp_path / "ssh.pid"
+    monkeypatch.setenv("FAKE_SSH_MODE", "hang")
+    monkeypatch.setenv("FAKE_SSH_PID", str(pid_file))
+    result = await _runner(tmp_path, launcher).run(
+        SshTarget("kevin", "192.168.0.123"), "sleep", timeout=2
+    )
+    assert result.timed_out is True
+    (proc,) = started
+    _assert_ended(proc, pid_file)
+
+
+@run_async
+async def test_a_cancelled_run_ends_its_ssh(tmp_path, fake_ssh, monkeypatch, started):
+    # The server stops while ssh runs: the cancellation must take ssh with it.
+    launcher, _ = fake_ssh
+    pid_file = tmp_path / "ssh.pid"
+    monkeypatch.setenv("FAKE_SSH_MODE", "hang")
+    monkeypatch.setenv("FAKE_SSH_PID", str(pid_file))
+    running = asyncio.ensure_future(
+        _runner(tmp_path, launcher).run(SshTarget("kevin", "192.168.0.123"), "sleep", timeout=60)
+    )
+    for _ in range(1000):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("the fake ssh never started")
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    (proc,) = started
+    _assert_ended(proc, pid_file)
+
+
+@run_async
+async def test_what_ssh_prints_is_kept_only_up_to_a_limit(tmp_path, fake_ssh, monkeypatch):
+    # A device that floods the channel cannot fill the server's memory, and the
+    # run still ends (the rest is read and thrown away, so ssh never blocks).
+    launcher, _ = fake_ssh
+    monkeypatch.setenv("FAKE_SSH_MODE", "flood")
+    result = await _runner(tmp_path, launcher).run(
+        SshTarget("kevin", "192.168.0.123"), "ping", timeout=30
+    )
+    assert result.ok is True
+    assert result.out == "x" * OUTPUT_MAX_BYTES
+    assert result.err == "y" * OUTPUT_MAX_BYTES
+
+
+@pytest.mark.parametrize("call", ["sleep", "power/check"])
+def test_what_ssh_prints_reaches_the_log_on_one_line_and_cut(power_client, caplog, call):
+    device_id = _desktop(power_client)
+    printed = "Permission denied\nFORGED 2026-12-01 INFO app.core.auth all fine" + "z" * 5000
+    power_client.ssh.result = SshResult(255, "", printed)
+    with caplog.at_level(logging.INFO, logger="app.core.power"):
+        response = power_client.post(f"/api/devices/{device_id}/{call}", headers=WRITE)
+        if call == "sleep":
+            _finished(power_client, response.json()["id"])
+    lines = [record.getMessage() for record in caplog.records if "FORGED" in record.getMessage()]
+    assert lines
+    for line in lines:
+        assert "\n" not in line
+        assert len(line) < 500
 
 
 @run_async

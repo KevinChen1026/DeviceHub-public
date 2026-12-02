@@ -74,6 +74,28 @@ def abort_message(outcome: AbortOutcome) -> str:
     return "取消失敗，關機可能仍會執行（原因在伺服器記錄）。"
 
 
+# What the dashboard says when a cancel gives up a shutdown that was waiting for
+# the user (or whose forced shutdown had not gone out yet): the task ends
+# whatever the device answers, and the answer says what the device did. Keyed
+# by AbortOutcome.value, plus "offline" (the device did not answer, nothing sent).
+_ABANDON_MESSAGES = {
+    AbortOutcome.ABORTED.value: "已放棄關機，設備上的關機也已取消。",
+    AbortOutcome.NOTHING_PENDING.value: "已放棄關機。設備上沒有待處理的關機，會維持開機。",
+    AbortOutcome.UNKNOWN.value: (
+        "已放棄關機，但取消指令逾時，無法確認設備上是否還有待處理的關機，請看設備目前的狀態。"
+    ),
+    AbortOutcome.FAILED.value: (
+        "已放棄關機，但取消指令沒有成功送出，設備上的關機可能仍會執行（原因在伺服器記錄）。"
+    ),
+    "offline": "已放棄關機。設備目前沒有回應，沒有送出取消指令。",
+}
+
+
+def abandon_message(outcome: str) -> str:
+    """What the dashboard says about a cancel that gave the shutdown up."""
+    return _ABANDON_MESSAGES.get(outcome, _ABANDON_MESSAGES[AbortOutcome.FAILED.value])
+
+
 def failure_message(label: str, result: SshResult) -> str:
     """Why an action failed, for the task record. A timeout means the result is
     not known, which must not be worded as a failure. Nothing from ssh's own

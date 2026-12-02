@@ -24,8 +24,11 @@ from app.core.auth import (
 )
 from app.core.monitor import probe_target
 from app.core.names import clashing_name
+from app.core.taskguard import action_label
 from app.core.timeutil import utcnow
 from app.models import (
+    ACTION_SHUTDOWN,
+    ACTION_SLEEP,
     ACTIVE_TASK_STATUSES,
     AUDIT_DEVICE_ADDED,
     AUDIT_DEVICE_DELETED,
@@ -76,6 +79,19 @@ _FIELD_LABEL = {
     "power_control": "電源控制",
     "ssh_user": "SSH 使用者",
 }
+
+# What a running sleep or shutdown took from the device when it started: whether
+# it may be sent at all, where to, and how its going offline is seen.
+_POWER_FIELDS = (
+    "enabled",
+    "is_server",
+    "network_location",
+    "lan_ip",
+    "tailscale_address",
+    "probe_port",
+    "power_control",
+    "ssh_user",
+)
 
 # The partial unique index on devices.is_server (models/device.py).
 _SERVER_INDEX_COLUMN = "devices.is_server"
@@ -194,11 +210,20 @@ def update_device(
 ) -> DeviceSettingsOut:
     """Replace the editable fields; the body must have every one of them (422
     naming each missing field otherwise). The monitor uses them from its next
-    tick."""
-    with request.app.state.session_factory() as session:
+    tick.
+
+    409 for a change to where or how the server reaches the device while a
+    sleep or shutdown of it runs (see _refuse_while_powering). Under
+    TaskGuard.lock, which a task holds from reading the device to committing
+    itself: either the task exists when this looks, or it starts with the new
+    settings.
+    """
+    guard = request.app.state.taskguard
+    with guard.lock, request.app.state.session_factory() as session:
         device = session.get(Device, device_id)
         if device is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        _refuse_while_powering(guard, session, device, data)
         _check_name(session, data.name, device)
         _check_single_server(session, data, device_id)
         old_name = device.name
@@ -222,6 +247,25 @@ def update_device(
         out = _out(device)
     _monitoring_switched(request.app.state, device_id, was_enabled, data.enabled)
     return out
+
+
+def _refuse_while_powering(guard, session, device: Device, data: DeviceSettingsIn) -> None:
+    """409 when `data` changes a field a running sleep or shutdown of the device
+    depends on. Such a task keeps the target it started with (core/power.py), so
+    the change would not reach it, and a cancel would follow the old settings
+    while the page shows the new ones."""
+    if all(getattr(device, field) == getattr(data, field) for field in _POWER_FIELDS):
+        return
+    # One whose result could not be recorded would otherwise hold this until its deadline.
+    if guard.close_abandoned(session, device.id):
+        session.commit()
+    task = guard.active(session, device.id)
+    if task is not None and task.action in (ACTION_SLEEP, ACTION_SHUTDOWN):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"這台設備正在{action_label(task.action)}，等它結束再修改網路位置、位址、探測埠、"
+            "電源控制或監控設定",
+        )
 
 
 def _monitoring_switched(state, device_id: int, was_enabled: bool, enabled: bool) -> None:

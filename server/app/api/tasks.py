@@ -94,14 +94,16 @@ async def sleep_device(
 async def shutdown_device(
     device_id: RowId, request: Request, response: Response, user: User
 ) -> TaskOut:
-    """Shut a device down over the SSH control channel, gracefully.
+    """Shut a device down over the SSH control channel.
 
     A countdown of 20 seconds starts on the device; until about 17 seconds in,
-    POST .../shutdown/abort cancels it. A program with unsaved data can block
-    the shutdown: the task then waits (status awaiting_confirmation) for
-    POST .../shutdown/force. 202 with the new task; 200 with the unfinished one
-    when a shutdown of this device is already running; 409 when the device is
-    not set up for it or another task of it is running.
+    POST .../shutdown/abort cancels it. After the countdown Windows closes every
+    program. Should the device still run after it (cancelled on the device, or
+    slow), the task waits (status awaiting_confirmation) for POST
+    .../shutdown/force, or for .../shutdown/abort to give it up. 202 with the
+    new task; 200 with the unfinished one when a shutdown of this device is
+    already running; 409 when the device is not set up for it or another task
+    of it is running.
     """
     try:
         task, created = await request.app.state.power.request_shutdown(device_id, user, SOURCE_WEB)
@@ -121,11 +123,14 @@ async def shutdown_device(
     dependencies=[Depends(require_dashboard_write)],
 )
 async def abort_shutdown(device_id: RowId, request: Request, user: User) -> AbortOut:
-    """Cancel a shutdown that is counting down (or blocked), whoever started it.
+    """Cancel a shutdown that is counting down, whoever started it; or give up
+    one that waits for the user's decision (its task then ends as cancelled,
+    whatever the device answers).
 
-    Always a 200 with what happened: aborted, nothing_pending (too late: the
-    countdown is over), failed, unknown (timed out) or offline (the device does
-    not answer, so nothing was sent).
+    Always a 200 with what the device answered: aborted, nothing_pending (too
+    late: the countdown is over), failed, unknown (timed out) or offline (the
+    device does not answer, so nothing was sent). The message says whether the
+    shutdown was given up.
     """
     try:
         result = await request.app.state.power.abort(device_id, user)
@@ -145,8 +150,9 @@ async def abort_shutdown(device_id: RowId, request: Request, user: User) -> Abor
 async def force_shutdown(device_id: RowId, request: Request, user: User) -> TaskOut:
     """Confirm a forced shutdown. Unsaved data of the programs on the device is lost.
 
-    Only a shutdown that a program blocked (status awaiting_confirmation) can be
-    forced; 409 otherwise, a second click included.
+    Only a shutdown that waits for this decision (status awaiting_confirmation)
+    can be forced; 409 otherwise: a second click, a cancel under way, or the
+    time to decide over.
     """
     try:
         task = await request.app.state.power.confirm_force(device_id, user)
