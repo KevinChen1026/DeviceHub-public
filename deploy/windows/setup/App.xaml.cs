@@ -47,9 +47,14 @@ namespace DeviceHubSetup
 
             if (uninstall && RunningFromAppDir())
             {
-                // Uninstalling deletes the folder this exe runs from, so continue from a temp copy.
-                string copy = Path.Combine(Path.GetTempPath(), "DeviceHubSetup-uninstall.exe");
-                File.Copy(Process.GetCurrentProcess().MainModule.FileName, copy, overwrite: true);
+                // Uninstalling deletes the folder this exe runs from, so continue from a copy: in
+                // a new folder of its own that only administrators can change (see PrivateTemp),
+                // so a second uninstall started meanwhile gets its own copy too. A running exe
+                // cannot delete itself; Windows removes the copy at the next restart.
+                string dir = PrivateTemp.Create();
+                string copy = Path.Combine(dir, "DeviceHubSetup.exe");
+                File.Copy(Process.GetCurrentProcess().MainModule.FileName, copy);
+                PrivateTemp.DeleteAtRestart(dir);
                 Process.Start(new ProcessStartInfo(copy, "--uninstall") { UseShellExecute = false });
                 Shutdown();
                 return;
@@ -61,7 +66,9 @@ namespace DeviceHubSetup
 
         /// <summary>
         /// A bug must not leave a frozen or vanished window: say what happened, keep the
-        /// details in %TEMP%\DeviceHubSetup-error.log, and let the window carry on.
+        /// details in %TEMP%\DeviceHubSetup-error.log, and let the window carry on. With no
+        /// window open (it failed while starting), the app ends instead: otherwise it would
+        /// stay behind as an invisible elevated process.
         /// </summary>
         void OnUnexpectedError(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
         {
@@ -73,6 +80,7 @@ namespace DeviceHubSetup
                 $"安裝程式發生未預期的錯誤：{e.Exception.Message}\n\n詳細內容已存到 {log}",
                 "DeviceHub Agent 安裝程式", MessageBoxButton.OK, MessageBoxImage.Error);
             e.Handled = true;
+            if (Windows.Count == 0) Shutdown(1);
         }
 
         static bool RunningFromAppDir()

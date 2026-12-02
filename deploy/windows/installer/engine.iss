@@ -67,6 +67,19 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{commonappdata}\DeviceHub\python"
 Type: filesandordirs; Name: "{commonappdata}\DeviceHub\agent"
 
+[UninstallRun]
+; Normally the setup app has already removed the task before it runs this
+; uninstaller (then these do nothing). They are for an uninstall that bypasses it
+; (unins000.exe run directly, or a silent uninstall through QuietUninstallString,
+; e.g. winget): without them the SYSTEM task stays behind and the running agent
+; keeps its files locked. Like the setup app's 「保留設定」, agent.env and logs\
+; are kept and the token is not revoked; see docs/agent-windows.md.
+; Full paths: this runs elevated. Exit codes are not checked by Inno here.
+Filename: "{sys}\schtasks.exe"; Parameters: "/Change /TN ""\DeviceHub\DeviceHub Agent"" /Disable"; Flags: runhidden; RunOnceId: "DisableAgentTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/End /TN ""\DeviceHub\DeviceHub Agent"""; Flags: runhidden; RunOnceId: "EndAgentTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""\DeviceHub\DeviceHub Agent"" /F"; Flags: runhidden; RunOnceId: "DeleteAgentTask"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM devicehub-agent.exe"; Flags: runhidden; RunOnceId: "StopAgent"
+
 ; No [Dirs] entry for {commonappdata}\DeviceHub: Inno's Permissions can only add
 ; access, not turn off the inherited "Users may create files" from ProgramData.
 ; The setup app creates and locks that folder (SYSTEM + Administrators only,

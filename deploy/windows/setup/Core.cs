@@ -21,6 +21,10 @@ using System.Runtime.Serialization.Json;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
+// This app runs elevated from wherever it was downloaded to: native DLLs come from System32
+// only, never from the folder next to the exe.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace DeviceHubSetup
 {
     /// <summary>Where things live on this computer.</summary>
@@ -36,6 +40,13 @@ namespace DeviceHubSetup
         public static readonly string AgentExe = Path.Combine(AppDir, "devicehub-agent.exe");
         public static readonly string Uninstaller = Path.Combine(AppDir, "unins000.exe");
 
+        // Full paths: Windows looks for a bare program name in this exe's own folder first
+        // (Downloads, or the uninstall copy's folder), where a planted copy would run elevated.
+        public static readonly string Schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+        public static readonly string Explorer = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+
+        // Also named in [UninstallRun] of deploy/windows/installer/engine.iss.
         public const string TaskName = @"\DeviceHub\DeviceHub Agent";
         // Must match AppId in deploy/windows/installer/engine.iss.
         public const string UninstallKey =
@@ -76,7 +87,9 @@ namespace DeviceHubSetup
         public string ServerProblem;
         public DeviceInfo Device;
         public string TokenProblem;
-        // The server answered 401 or 403: the token itself is no good (not a passing network problem).
+        // DeviceHub itself answered 401 "invalid agent token": the token is no good (unknown,
+        // revoked or expired). Not set for a 403 (the token is valid, the device may not report
+        // now) or for a 401 from something in between.
         public bool TokenRejected;
         public bool Ok => ServerOk && Device != null;
     }
@@ -184,7 +197,10 @@ namespace DeviceHubSetup
             return result;
         }
 
-        /// <summary>The device a token belongs to; or why not, and whether the server rejected the token (401/403).</summary>
+        /// <summary>
+        /// The device a token belongs to; or why not, and whether DeviceHub rejected the token
+        /// itself (see CheckResult.TokenRejected).
+        /// </summary>
         public static async Task<(DeviceInfo, string, bool)> WhoAmIAsync(string url, string token)
         {
             try
@@ -193,9 +209,25 @@ namespace DeviceHubSetup
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 var response = await Http.SendAsync(request).ConfigureAwait(false);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
-                    return (null, "伺服器不接受這個 Token：可能貼錯了，或已經在「設定」頁撤銷。請重新發行一個再貼上。", true);
+                {
+                    // Only DeviceHub's own answer means the token is no good (as in RevokeAsync);
+                    // a 401 from something in between (a proxy asking for a login) says nothing about it.
+                    string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    if (body.Contains("invalid agent token"))
+                        return (null, "伺服器不接受這個 Token：可能貼錯了，或已經在「設定」頁撤銷。請重新發行一個再貼上。", true);
+                    return (null, "伺服器回應 HTTP 401，但不是 DeviceHub 的回應，可能是中間的代理要求登入。請確認網址是開 Dashboard 用的網址。", false);
+                }
                 if (response.StatusCode == HttpStatusCode.Forbidden)
-                    return (null, "這個 Token 所屬的設備已在「設定」頁停用。", true);
+                {
+                    // The token is valid, but its device may not report now (require_agent in
+                    // server/app/core/auth.py). A new token would get the same answer: keep this one.
+                    string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    if (body.Contains("device is disabled"))
+                        return (null, "這個 Token 所屬的設備已在 Dashboard「設定」頁停用。Token 仍然有效，不需要重新發行：重新啟用這台設備後再試一次。", false);
+                    if (body.Contains("does not use an agent"))
+                        return (null, "這個 Token 所屬的設備在 Dashboard 是 DeviceHub 伺服器或不使用 Agent 的類型，伺服器不接受它的回報。請確認貼的是這台電腦的 Token。", false);
+                    return (null, "伺服器拒絕這個 Token 回報（HTTP 403）。", false);
+                }
                 if (!response.IsSuccessStatusCode)
                     return (null, $"伺服器回應錯誤（HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}）。", false);
                 // Parse the UTF-8 bytes directly so Chinese device names come through intact.
@@ -365,9 +397,10 @@ namespace DeviceHubSetup
             {
                 stream.Write(bytes, 0, bytes.Length);
             }
-            if (File.Exists(Paths.EnvFile)) File.Delete(Paths.EnvFile);
-            // A move within the folder keeps the file's own access list.
-            File.Move(temp, Paths.EnvFile);
+            // One rename over the old name: there is never a moment without agent.env (a power
+            // cut in between would otherwise look like a new install). A move within the folder
+            // keeps the new file's own access list.
+            Native.MoveReplacing(temp, Paths.EnvFile);
         }
     }
 
@@ -390,10 +423,14 @@ namespace DeviceHubSetup
             new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
 
         // Rights that let someone change a file or folder, its contents or who may access it.
+        // On a folder WriteData and AppendData are "create files" and "create folders".
         const FileSystemRights ChangeRights =
             FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteExtendedAttributes |
             FileSystemRights.WriteAttributes | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
             FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+
+        // Generic rights, which an access entry can hold unmapped (FileSystemRights has no names for them).
+        const int GenericAll = 0x10000000, GenericWrite = 0x40000000, GenericRead = unchecked((int)0x80000000);
 
         /// <summary>
         /// Owners that only an administrator could have produced. The person running this app
@@ -405,7 +442,7 @@ namespace DeviceHubSetup
                             sid == WindowsIdentity.GetCurrent().User);
 
         /// <summary>The folder's access list: SYSTEM and Administrators only, owner Administrators, nothing inherited.</summary>
-        static DirectorySecurity LockedFolderSecurity()
+        public static DirectorySecurity LockedFolderSecurity()
         {
             var security = new DirectorySecurity();
             security.SetOwner(AdminsSid);
@@ -442,9 +479,12 @@ namespace DeviceHubSetup
         {
             try
             {
-                if (File.Exists(Paths.DataDir))
+                // The name itself, not what it points to: File.Exists and Directory.Exists follow
+                // links, so a junction to a folder that does not exist would look like "no folder yet".
+                var found = Native.TryInspect(Paths.DataDir);
+                if (found == null) return null;
+                if ((found.Value.Item1 & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0)
                     return Untrusted($"「{Paths.DataDir}」應該是資料夾，現在卻是一個檔案。");
-                if (!Directory.Exists(Paths.DataDir)) return null;
                 string problem = Check(Paths.DataDir, out bool _);
                 if (problem != null) return problem;
                 foreach (string entry in Directory.EnumerateFileSystemEntries(Paths.DataDir))
@@ -469,7 +509,11 @@ namespace DeviceHubSetup
             }
         }
 
-        /// <summary>One entry: not a link, a single name (files), a trusted owner; agent.env also not changeable by others.</summary>
+        /// <summary>
+        /// One entry: not a link, a single name (files), a trusted owner, and nobody else allowed
+        /// to change it (for a folder: also to add to it); agent.env, which holds the token, not
+        /// even readable by anyone else.
+        /// </summary>
         static string Check(string path, out bool isDir)
         {
             var (attributes, links) = Native.Inspect(path);
@@ -486,16 +530,33 @@ namespace DeviceHubSetup
             if (!TrustedOwner(owner))
                 return Untrusted($"「{path}」的擁有者是 {Name(owner)}，不是 SYSTEM 或系統管理員，可能是其他帳號搶先建立的。");
 
-            if (string.Equals(path, Paths.EnvFile, StringComparison.OrdinalIgnoreCase))
+            // Both what is set on the entry and what it inherits. Every entry this app or the old
+            // PowerShell install made gives others at most read access to folders and logs.
+            bool envFile = !isDir && string.Equals(path, Paths.EnvFile, StringComparison.OrdinalIgnoreCase);
+            FileSystemRights refused = envFile ? ChangeRights | FileSystemRights.ReadData : ChangeRights;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             {
-                foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-                {
-                    if (rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & ChangeRights) != 0 &&
-                        !TrustedOwner(rule.IdentityReference as SecurityIdentifier))
-                        return Untrusted($"「{path}」允許 {Name(rule.IdentityReference as SecurityIdentifier)} 修改。");
-                }
+                var sid = rule.IdentityReference as SecurityIdentifier;
+                if (rule.AccessControlType != AccessControlType.Allow || TrustedOwner(sid)) continue;
+                FileSystemRights granted = Rights(rule) & refused;
+                if (granted == 0) continue;
+                string what = (granted & ChangeRights) == 0 ? "讀取" : isDir ? "在裡面新增或修改內容" : "修改";
+                return Untrusted($"「{path}」允許 {Name(sid)} {what}。");
             }
             return null;
+        }
+
+        /// <summary>What an access entry allows, with generic rights spelled out as the specific ones they include.</summary>
+        static FileSystemRights Rights(FileSystemAccessRule rule)
+        {
+            var rights = rule.FileSystemRights;
+            int raw = (int)rights;
+            if ((raw & GenericAll) != 0) rights |= ChangeRights | FileSystemRights.ReadData;
+            if ((raw & GenericWrite) != 0)
+                rights |= FileSystemRights.WriteData | FileSystemRights.AppendData |
+                          FileSystemRights.WriteExtendedAttributes | FileSystemRights.WriteAttributes;
+            if ((raw & GenericRead) != 0) rights |= FileSystemRights.ReadData;
+            return rights;
         }
 
         static string Name(SecurityIdentifier sid)
@@ -515,8 +576,9 @@ namespace DeviceHubSetup
             if (problem != null) throw new InvalidOperationException(problem);
 
             // A new folder gets the locked access list as it is created, so there is no moment
-            // where other accounts can add to it.
-            if (!Directory.Exists(Paths.DataDir))
+            // where other accounts can add to it. (A link made in between is not followed here,
+            // and the check below refuses it.)
+            if (Native.TryInspect(Paths.DataDir) == null)
                 Directory.CreateDirectory(Paths.DataDir, LockedFolderSecurity());
             // If another account created it in between, CreateDirectory silently did nothing:
             // check the owner again before changing anything.
@@ -585,16 +647,89 @@ namespace DeviceHubSetup
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
 
+        const int ERROR_FILE_NOT_FOUND = 2;
+        const int ERROR_PATH_NOT_FOUND = 3;
+
         /// <summary>Attributes and hard-link count of the entry itself (a link is not followed).</summary>
-        public static (FileAttributes, uint) Inspect(string path)
+        public static (FileAttributes, uint) Inspect(string path) =>
+            TryInspect(path) ?? throw new Win32Exception(ERROR_FILE_NOT_FOUND);
+
+        /// <summary>
+        /// The same, or null when there is nothing at all by that name. A link whose target does
+        /// not exist is still something: its own attributes come back.
+        /// </summary>
+        public static (FileAttributes, uint)? TryInspect(string path)
         {
             using (var handle = CreateFileW(path, FILE_READ_ATTRIBUTES, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
                 FileMode.Open, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
             {
-                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return null;
+                    throw new Win32Exception(error);
+                }
                 if (!GetFileInformationByHandle(handle, out var info)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 return ((FileAttributes)info.FileAttributes, info.NumberOfLinks);
             }
+        }
+
+        const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+        const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
+        const uint MOVEFILE_WRITE_THROUGH = 0x8;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool MoveFileExW(string existing, string replacement, uint flags);
+
+        /// <summary>
+        /// Rename `source` to `target` in one step, replacing what is there by name (a file or a
+        /// link is replaced, never written through). .NET Framework's File.Move cannot overwrite.
+        /// </summary>
+        public static void MoveReplacing(string source, string target)
+        {
+            if (!MoveFileExW(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        /// <summary>Have Windows delete a file or an empty folder at the next restart (needs administrator rights).</summary>
+        public static bool DeleteAtRestart(string path) => MoveFileExW(path, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+
+    /// <summary>
+    /// Folders for what this elevated app runs or hands to an elevated tool: the Inno engine,
+    /// the task XML, the copy that runs the uninstall. Not %TEMP%: the same user can change
+    /// anything there without elevation, so a file could be swapped, or a DLL put next to an exe,
+    /// before it is used. Each folder is new, has a random name, lies in Windows\Temp (where
+    /// ordinary accounts can add but not delete or rename what others made) and has the
+    /// SYSTEM + Administrators only access list from the moment it exists.
+    /// </summary>
+    static class PrivateTemp
+    {
+        public static string Create()
+        {
+            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            string dir = Path.Combine(root, "DeviceHubSetup-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir, DataFolder.LockedFolderSecurity());
+            return dir;
+        }
+
+        /// <summary>Delete the folder now, or at the next restart when something in it is still in use. Never throws.</summary>
+        public static void Delete(string dir)
+        {
+            try { Directory.Delete(dir, recursive: true); }
+            catch (Exception) { DeleteAtRestart(dir); }
+        }
+
+        /// <summary>Delete the folder and the files in it at the next restart. Never throws.</summary>
+        public static void DeleteAtRestart(string dir)
+        {
+            try
+            {
+                // Windows works through the list in order: the files first, then the empty folder.
+                foreach (string file in Directory.EnumerateFiles(dir)) Native.DeleteAtRestart(file);
+                Native.DeleteAtRestart(dir);
+            }
+            catch (Exception) { }
         }
     }
 
@@ -612,7 +747,7 @@ namespace DeviceHubSetup
 
         public static bool Exists => Version != null || File.Exists(Paths.AgentExe) || TaskExists();
 
-        public static bool TaskExists() => Run("schtasks.exe", $"/Query /TN \"{Paths.TaskName}\"").Item1 == 0;
+        public static bool TaskExists() => Run(Paths.Schtasks, $"/Query /TN \"{Paths.TaskName}\"").Item1 == 0;
 
         public static (int, string) Run(string file, string args)
         {
@@ -635,11 +770,20 @@ namespace DeviceHubSetup
     /// <summary>The install and uninstall steps. Each throws with a readable message on failure.</summary>
     static class Agent
     {
-        /// <summary>Stop the running agent, new or old style. Returns false when none was installed.</summary>
-        public static bool Stop()
+        /// <summary>
+        /// Stop the running agent, new or old style. Returns false when none was installed.
+        /// Unless `disable` is false, the scheduled task is turned off first: its 5-minute
+        /// watchdog trigger would otherwise start the agent again while its files are being
+        /// replaced or removed. CreateTask turns it on again; after a failed install, Enable does.
+        /// </summary>
+        public static bool Stop(bool disable = true)
         {
             bool existed = Installed.TaskExists();
-            if (existed) Installed.Run("schtasks.exe", $"/End /TN \"{Paths.TaskName}\"");
+            if (existed)
+            {
+                if (disable) Installed.Run(Paths.Schtasks, $"/Change /TN \"{Paths.TaskName}\" /Disable");
+                Installed.Run(Paths.Schtasks, $"/End /TN \"{Paths.TaskName}\"");
+            }
             foreach (var p in Process.GetProcessesByName("devicehub-agent")) Kill(p);
             // The PowerShell-based install ran python.exe from ProgramData\DeviceHub.
             foreach (var p in Process.GetProcessesByName("python"))
@@ -656,24 +800,41 @@ namespace DeviceHubSetup
             try { p.Kill(); p.WaitForExit(5000); } catch { }
         }
 
-        /// <summary>Run the embedded Inno Setup engine silently: copies the program files.</summary>
-        public static void CopyFiles()
+        /// <summary>
+        /// Turn the scheduled task back on after Stop turned it off, when installing failed part
+        /// way: the agent that was there keeps being started at boot and by the watchdog. Never throws.
+        /// </summary>
+        public static void Enable()
         {
-            string engine = Path.Combine(Path.GetTempPath(), $"DeviceHubAgentEngine-{Guid.NewGuid():N}.exe");
-            string log = Path.Combine(Path.GetTempPath(), "DeviceHubAgentEngine.log");
-            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("DeviceHubAgentEngine.exe"))
-            {
-                if (resource == null) throw new InvalidOperationException("安裝程式不完整：缺少程式檔案。請重新下載安裝程式。");
-                using (var file = File.Create(engine)) resource.CopyTo(file);
-            }
             try
             {
+                if (Installed.TaskExists()) Installed.Run(Paths.Schtasks, $"/Change /TN \"{Paths.TaskName}\" /Enable");
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>
+        /// Run the embedded Inno Setup engine silently: copies the program files. Call after
+        /// DataFolder.Secure(): the engine's log goes into the locked logs\ folder.
+        /// </summary>
+        public static void CopyFiles()
+        {
+            string log = Path.Combine(Paths.LogDir, "setup-engine.log");
+            string dir = PrivateTemp.Create();
+            try
+            {
+                string engine = Path.Combine(dir, "DeviceHubAgentEngine.exe");
+                using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("DeviceHubAgentEngine.exe"))
+                {
+                    if (resource == null) throw new InvalidOperationException("安裝程式不完整：缺少程式檔案。請重新下載安裝程式。");
+                    using (var file = File.Create(engine)) resource.CopyTo(file);
+                }
                 var (code, _) = Installed.Run(engine, $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=\"{log}\"");
                 if (code != 0) throw new InvalidOperationException($"複製程式檔案失敗（代碼 {code}）。詳細記錄：{log}");
             }
             finally
             {
-                try { File.Delete(engine); } catch { }
+                PrivateTemp.Delete(dir);
             }
             // "Apps" -> Uninstall opens this app's own uninstall screen instead of the engine's.
             using (var key = Registry.LocalMachine.OpenSubKey(Paths.UninstallKey, writable: true))
@@ -727,22 +888,25 @@ namespace DeviceHubSetup
     </Exec>
   </Actions>
 </Task>";
-            string file = Path.Combine(Path.GetTempPath(), "devicehub-agent-task.xml");
-            File.WriteAllText(file, xml, Encoding.Unicode);
+            // schtasks reads the file as an administrator: nobody else may be able to swap it.
+            string dir = PrivateTemp.Create();
             try
             {
-                var (code, output) = Installed.Run("schtasks.exe", $"/Create /TN \"{Paths.TaskName}\" /XML \"{file}\" /F");
+                string file = Path.Combine(dir, "devicehub-agent-task.xml");
+                File.WriteAllText(file, xml, Encoding.Unicode);
+                // /F replaces the old task, which Stop disabled, with this enabled one.
+                var (code, output) = Installed.Run(Paths.Schtasks, $"/Create /TN \"{Paths.TaskName}\" /XML \"{file}\" /F");
                 if (code != 0) throw new InvalidOperationException("建立開機排程工作失敗：" + output.Trim());
             }
             finally
             {
-                try { File.Delete(file); } catch { }
+                PrivateTemp.Delete(dir);
             }
         }
 
         public static void Start()
         {
-            var (code, output) = Installed.Run("schtasks.exe", $"/Run /TN \"{Paths.TaskName}\"");
+            var (code, output) = Installed.Run(Paths.Schtasks, $"/Run /TN \"{Paths.TaskName}\"");
             if (code != 0) throw new InvalidOperationException("無法啟動 Agent：" + output.Trim());
         }
 
@@ -750,10 +914,11 @@ namespace DeviceHubSetup
         /// Stop the agent and start it again. A running agent may be sitting in a long retry
         /// delay after failures; a new process sends its first heartbeat right away. (A plain
         /// /Run is ignored while the task is running: MultipleInstancesPolicy IgnoreNew.)
+        /// No files change, so the task stays enabled (/Run refuses a disabled task).
         /// </summary>
         public static void Restart()
         {
-            Stop();
+            Stop(disable: false);
             Start();
         }
 
@@ -776,8 +941,9 @@ namespace DeviceHubSetup
             {
                 await Task.Delay(2000);
                 var (device, _, _) = await Server.WhoAmIAsync(settings.Url, settings.Token);
-                if (device?.SecondsSinceSeen != null &&
-                    DateTime.Now.AddSeconds(-device.SecondsSinceSeen.Value) >= since.AddSeconds(-1))
+                // Seen at or after `since` (1 s margin). Compared as seconds, not as a DateTime: an
+                // out-of-range value from the server must not throw (a NaN compares false).
+                if (device?.SecondsSinceSeen is double seen && seen <= (DateTime.Now - since).TotalSeconds + 1)
                     return device;
             }
             return null;
@@ -802,7 +968,7 @@ namespace DeviceHubSetup
 
         public static void RemoveTask()
         {
-            if (Installed.TaskExists()) Installed.Run("schtasks.exe", $"/Delete /TN \"{Paths.TaskName}\" /F");
+            if (Installed.TaskExists()) Installed.Run(Paths.Schtasks, $"/Delete /TN \"{Paths.TaskName}\" /F");
         }
 
         public static void RemoveFiles()

@@ -45,9 +45,11 @@
         </DockPanel>
       </Border>
 
-      <!-- Page content -->
+      <!-- Page content. Scrolls when a page has more than fits (e.g. several notes on the connect page). -->
       <Border Grid.Column="1" Padding="30,26,30,10">
-        <StackPanel x:Name="PageBody" />
+        <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+          <StackPanel x:Name="PageBody" />
+        </ScrollViewer>
       </Border>
     </Grid>
 

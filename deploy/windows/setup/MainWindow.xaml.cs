@@ -18,7 +18,7 @@ namespace DeviceHubSetup
         static readonly string[] InstallSteps = { "歡迎", "連線設定", "確認", "安裝", "完成" };
         static readonly string[] UpdateSteps = { "偵測到舊版", "更新", "完成" };
         static readonly string[] ReinstallSteps = { "沿用設定", "安裝", "完成" };
-        const string ExpiredNote = "這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。";
+        const string ExpiredNote = "這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或已過期）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。";
 
         // Install: a new computer. Update: this computer has saved settings to carry over, either
         // with the agent installed or (reinstalling) kept by an uninstall with 「保留設定」.
@@ -147,7 +147,7 @@ namespace DeviceHubSetup
                 button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 await Task.Delay(waitMs);
             }
-            const string expired = "這台電腦原本的 Token 已經不能用（已在「設定」頁撤銷或停用）。\n到 Dashboard 發行新的 Token，貼在下面；程式會一起更新。";
+            const string expired = ExpiredNote;
             try
             {
                 // New install: welcome -> connect -> verify -> ready, then back twice.
@@ -190,7 +190,9 @@ namespace DeviceHubSetup
 
         // ---------------------------------------------------------------- frame
 
+        // From System32 only (the assembly-wide default in Core.cs, repeated here where it is used).
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -257,6 +259,7 @@ namespace DeviceHubSetup
 
         void Page(string title, string lead = null)
         {
+            PageScroll.ScrollToTop();
             PageBody.Children.Clear();
             FootButtons.Children.Clear();
             FootNote.Text = "";
@@ -529,13 +532,14 @@ namespace DeviceHubSetup
             }
             else if (check.TokenRejected)
             {
-                // Only a 401/403 means the token itself is no good.
+                // Only DeviceHub's own 401 means the token itself is no good.
                 token = "";
                 ShowConnect(ExpiredNote);
             }
             else
             {
-                // Server unreachable or not answering properly: the token is probably still fine.
+                // Server unreachable, not answering properly, or refusing reports from this device
+                // for now (403, e.g. disabled): the token is probably still fine, keep it.
                 savedProblem = check.ServerOk ? check.TokenProblem : check.ServerProblem;
                 ShowUpdate();
             }
@@ -591,10 +595,15 @@ namespace DeviceHubSetup
             tokenInputs.Children.Add(shown);
             var tokenField = new Field("Agent Token", "Dashboard「設定 → Agent Token」發行，只顯示一次", tokenInputs, eye);
             Func<string> tokenText = () => (shown.Visibility == Visibility.Visible ? shown.Text : hidden.Password).Trim();
+            // Set while 顯示／隱藏 copies the token from one box to the other: the same token, so
+            // a confirmed check stays confirmed.
+            bool toggling = false;
             eye.Click += (s, e) =>
             {
                 bool show = shown.Visibility != Visibility.Visible;
-                if (show) shown.Text = hidden.Password; else hidden.Password = shown.Text;
+                toggling = true;
+                try { if (show) shown.Text = hidden.Password; else hidden.Password = shown.Text; }
+                finally { toggling = false; }
                 shown.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
                 hidden.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
                 eye.Content = show ? "隱藏" : "顯示";
@@ -654,8 +663,8 @@ namespace DeviceHubSetup
                 confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
             };
             urlBox.TextChanged += (s, e) => { refresh(); showUrlNote(null); };
-            hidden.PasswordChanged += (s, e) => refresh();
-            shown.TextChanged += (s, e) => refresh();
+            hidden.PasswordChanged += (s, e) => { if (!toggling) refresh(); };
+            shown.TextChanged += (s, e) => { if (!toggling) refresh(); };
             confirm.IsEnabled = urlBox.Text.Trim().Length > 0 && tokenText().Length > 0;
 
             confirm.Click += async (s, e) =>
@@ -745,7 +754,7 @@ namespace DeviceHubSetup
             string where = d.Location == "remote" ? "外地（經 Tailscale）" : d.Location == "home" ? "家中（與 Pi 同區網）" : null;
             var panel = new StackPanel();
             panel.Children.Add(Text("這個 Token 屬於", "#8DD3A6", 12));
-            panel.Children.Add(new TextBlock { Text = d.Name, FontSize = 16, FontWeight = FontWeights.SemiBold });
+            panel.Children.Add(new TextBlock { Text = d.Name, FontSize = 16, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             panel.Children.Add(Text(string.Join(" · ", new[] { type, where, $"協定 {d.Protocol}" }), "#A3AAB2", 12));
             var outer = new StackPanel();
             outer.Children.Add(Card(panel, "#2C4A36", "#151C17"));
@@ -790,7 +799,7 @@ namespace DeviceHubSetup
                     "伺服器暫時連不到時，原本的 Token 通常仍然有效，不需要重新發行。可以等連線恢復後按「重試」，" +
                     $"或直接沿用原本的設定{Verb}（未經確認）。", warn: true));
 
-            var deviceText = new TextBlock { FontSize = 13 };
+            var deviceText = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap };
             var rows = new System.Collections.Generic.List<(string, UIElement)>
             {
                 reinstalling ? Row("版本", Paths.Version, mono: true)
@@ -812,7 +821,7 @@ namespace DeviceHubSetup
             }
             else
             {
-                deviceText.Inlines.Add(new System.Windows.Documents.Run("未確認（連不到伺服器），沿用原本的 Token") { Foreground = Brush("#EBD3A2") });
+                deviceText.Inlines.Add(new System.Windows.Documents.Run("未確認，沿用原本的 Token") { Foreground = Brush("#EBD3A2") });
             }
             PageBody.Children.Add(Card(Rows(rows.ToArray())));
 
@@ -914,6 +923,8 @@ namespace DeviceHubSetup
             }
             catch (Exception ex)
             {
+                // Stop turned the old agent's task off; it must not stay off if this run ends here.
+                if (!demo) await Task.Run(() => Agent.Enable());
                 SetBusy(false);
                 current.Failed("失敗");
                 status.Text = ex.Message;
@@ -986,20 +997,32 @@ namespace DeviceHubSetup
             retry.Content = "重新啟動 Agent…";
             SetBusy(true);
             var since = DateTime.Now;
+            DeviceInfo reported = null;
+            // Started with `_ =`: an exception would vanish and leave the window busy for good.
             try
             {
-                await Task.Run(() => Agent.Restart());
+                try
+                {
+                    await Task.Run(() => Agent.Restart());
+                }
+                catch (Exception ex)
+                {
+                    ShowNoHeartbeat(ex.Message);
+                    return;
+                }
+                retry.Content = $"等待回報（最多 {waitSeconds} 秒）…";
+                reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since,
+                    TimeSpan.FromSeconds(waitSeconds));
             }
-            catch (Exception ex)
+            catch (Exception)
+            {
+                // Could not tell whether it reported: the same page as no report.
+                reported = null;
+            }
+            finally
             {
                 SetBusy(false);
-                ShowNoHeartbeat(ex.Message);
-                return;
             }
-            retry.Content = $"等待回報（最多 {waitSeconds} 秒）…";
-            var reported = await Agent.WaitForHeartbeatAsync(new AgentSettings { Url = url, Token = token }, since,
-                TimeSpan.FromSeconds(waitSeconds));
-            SetBusy(false);
             if (reported != null) { device = reported; ShowDone(DateTime.Now); } else ShowNoHeartbeat();
         }
 
@@ -1062,7 +1085,7 @@ namespace DeviceHubSetup
         void OpenDashboard()
         {
             // Through Explorer, so the browser does not start with this app's administrator rights.
-            try { Process.Start("explorer.exe", url); } catch { }
+            try { Process.Start(Paths.Explorer, url); } catch { }
         }
 
         // ---------------------------------------------------------------- uninstall
