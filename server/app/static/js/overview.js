@@ -3,6 +3,7 @@
 
 import { legend, lineChart, statusSpans } from "./chart.js";
 import {
+  FETCH_TIMEOUT_MS,
   TYPE_LABEL,
   ageLabel,
   el,
@@ -16,6 +17,7 @@ import {
   statusPill,
   statusReason,
   syncChildren,
+  timeoutSignal,
 } from "./core.js";
 
 // Charts change slowly; the cards themselves poll every 5 s.
@@ -222,7 +224,7 @@ function renderTrendNow() {
 }
 
 async function getJson(url) {
-  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  const response = await fetch(url, { headers: { Accept: "application/json" }, signal: timeoutSignal(FETCH_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }

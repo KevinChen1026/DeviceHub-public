@@ -1,4 +1,4 @@
-// Unit tests for the DOM-free logic in static/js/pure.js. Run: node --test server/tests_js
+// Unit tests for the DOM-free logic in static/js/pure.js. Run: node --test server/tests_js/*.test.mjs
 // (needs Node 18+). Dates are built from local-time parts so the tests do not depend on the time zone.
 
 import assert from "node:assert/strict";
@@ -7,6 +7,12 @@ import { beforeEach, describe, test } from "node:test";
 import {
   AUDIT_EMPTY,
   HttpError,
+  PowerRequestError,
+  SHUTDOWN_BLOCKED_TEXT,
+  SHUTDOWN_HINT,
+  TASK_ACTIVE,
+  UNSURE_CANCEL_MS,
+  abortLabel,
   actorLabel,
   applyAuditPage,
   bucketCentre,
@@ -26,13 +32,23 @@ import {
   niceMax,
   noteServerTime,
   parsePort,
+  powerBusy,
+  powerFailureNote,
+  powerFields,
+  powerOutcomeUnknown,
   ramPercent,
   resetServerTime,
   secondsSince,
+  secondsUntil,
   serverNow,
+  shutdownText,
+  shutdownUnsure,
   statusSpans,
+  taskActive,
+  taskResultText,
   taskSeconds,
   timeLabel,
+  waitedSeconds,
   xTickLabels,
 } from "../app/static/js/pure.js";
 
@@ -384,5 +400,166 @@ describe("audit list", () => {
   test("a reload that returns an empty page keeps what is loaded", () => {
     const state = applyAuditPage(applyAuditPage(AUDIT_EMPTY, page([2, 1], null), "first"), page([], null), "first");
     assert.deepEqual(ids(state), [2, 1]);
+  });
+});
+
+describe("settings form: power fields and error labels", () => {
+  test("the SSH user is sent only while SSH is the control", () => {
+    assert.deepEqual(powerFields("ssh", "kevin"), { power_control: "ssh", ssh_user: "kevin" });
+    // A hidden field can still hold text typed before the control was switched off.
+    assert.deepEqual(powerFields("none", "x".repeat(80)), { power_control: "none", ssh_user: null });
+  });
+
+  test("the power fields have Chinese labels", () => {
+    const body = { detail: [{ loc: ["body", "ssh_user"], msg: "Value error, 格式不正確", type: "value_error" }] };
+    assert.deepEqual(errorMessages(422, body), ["SSH 使用者：格式不正確"]);
+  });
+
+  test("pydantic's English length and choice errors are put in Chinese", () => {
+    const long = { loc: ["body", "ssh_user"], msg: "String should have at most 64 characters", type: "string_too_long", ctx: { max_length: 64 } };
+    const choice = { loc: ["body", "power_control"], msg: "Input should be 'none' or 'ssh'", type: "literal_error" };
+    assert.deepEqual(errorMessages(422, { detail: [long, choice] }), [
+      "SSH 使用者太長（最多 64 個字元）",
+      "電源控制的值不正確",
+    ]);
+  });
+});
+
+describe("chartYMax with very small rates", () => {
+  test("a rate far below 1 B/s still gets three different labels", () => {
+    const format = (v) => `${Math.round(v)} B/s`;
+    const max = chartYMax({ series: [{ points: [{ t: 0, avg: 0.005 }] }], format, emptyMax: 1000 });
+    assert.equal(new Set([max, max / 2, 0].map(format)).size, 3, `max=${max}`);
+  });
+});
+
+describe("power tasks", () => {
+  const now = Date.parse("2026-12-02T10:00:00Z");
+  const after = (seconds) => new Date(now + seconds * 1000).toISOString();
+  const shutdown = (fields) => ({ id: 1, action: "shutdown", status: "running", phase: "countdown", phase_until: after(12), ...fields });
+  const awaiting = (fields) => shutdown({ status: "awaiting_confirmation", phase: "blocked", phase_until: after(240), ...fields });
+
+  test("active statuses", () => {
+    assert.deepEqual([...TASK_ACTIVE].sort(), ["awaiting_confirmation", "pending", "running"]);
+    assert.equal(taskActive(null), false);
+    assert.equal(taskActive({ status: "awaiting_confirmation" }), true);
+    assert.equal(taskActive({ status: "cancelled" }), false);
+  });
+
+  test("busy while any of the three has a task running or a request is out", () => {
+    const done = [{ status: "succeeded" }, null, { status: "failed" }];
+    assert.equal(powerBusy(done, false, false), false);
+    assert.equal(powerBusy([done[0], { status: "running" }, null]), true);
+    assert.equal(powerBusy([null, null, { status: "awaiting_confirmation" }]), true);
+    // A request sent and not yet answered: every other button waits as well.
+    assert.equal(powerBusy(done, false, true), true);
+    assert.equal(powerBusy([], false, false, false, false, true), true);
+  });
+
+  test("secondsUntil rounds up and never goes below zero", () => {
+    assert.equal(secondsUntil(after(12.2), now), 13);
+    assert.equal(secondsUntil(after(-5), now), 0);
+    assert.equal(secondsUntil(null, now), null);
+  });
+
+  test("a shutdown whose ssh timed out is unsure for 30 s only", () => {
+    const timedOut = { status: "timeout", error_code: "ssh_timeout", completed_at: after(0) };
+    assert.equal(shutdownUnsure(timedOut, now + UNSURE_CANCEL_MS - 1), true);
+    assert.equal(shutdownUnsure(timedOut, now + UNSURE_CANCEL_MS), false);
+    assert.equal(shutdownUnsure({ ...timedOut, error_code: "ssh_failed" }, now), false);
+    assert.equal(shutdownUnsure({ ...timedOut, completed_at: null }, now), false);
+    assert.equal(shutdownUnsure(null, now), false);
+  });
+
+  test("shutdown text per phase", () => {
+    assert.equal(shutdownText(null, null, now), SHUTDOWN_HINT);
+    assert.equal(shutdownText(shutdown(), null, now), "關機倒數中，還有 12 秒可以取消。");
+    assert.equal(shutdownText(shutdown({ phase_until: after(-1) }), null, now), "已超過可取消時間，關機執行中…");
+    assert.equal(shutdownText(shutdown({ phase: "waiting", phase_until: null }), null, now), "已超過可取消時間，等待設備關機…");
+    assert.equal(shutdownText(shutdown({ phase: "forcing" }), null, now), "正在強制關機…");
+    assert.equal(shutdownText(shutdown({ phase: null }), null, now), "正在送出關機指令…");
+  });
+
+  test("a finished shutdown is a record, not a line of text", () => {
+    assert.equal(shutdownText({ status: "succeeded", phase: null }, null, now), null);
+  });
+
+  test("a note (the answer to a click) replaces the line while the task runs", () => {
+    assert.equal(shutdownText(shutdown(), "已經來不及取消", now), "已經來不及取消");
+    assert.equal(shutdownText(null, "無法關機：x", now), "無法關機：x");
+  });
+
+  test("awaiting confirmation: neutral wording, no claim that a program blocks it", () => {
+    const text = shutdownText(awaiting(), null, now);
+    assert.ok(text.startsWith(SHUTDOWN_BLOCKED_TEXT));
+    assert.ok(text.endsWith(" 還有 240 秒可以決定。"));
+    assert.ok(!text.includes("阻擋"));
+    assert.ok(text.includes("倒數結束後設備仍在運作"));
+  });
+
+  test("awaiting confirmation keeps the warning and appends the note", () => {
+    const text = shutdownText(awaiting(), "無法強制關機：HTTP 409", now);
+    assert.ok(text.startsWith(SHUTDOWN_BLOCKED_TEXT));
+    assert.ok(text.endsWith("還有 240 秒可以決定。 無法強制關機：HTTP 409"));
+    // Without a deadline there is no countdown to show, but the note still follows.
+    assert.equal(shutdownText(awaiting({ phase_until: null }), "x", now), `${SHUTDOWN_BLOCKED_TEXT} x`);
+  });
+
+  test("cancelling while awaiting reads as giving up", () => {
+    assert.equal(abortLabel(shutdown(), false), "取消關機");
+    assert.equal(abortLabel(awaiting(), false), "放棄關機");
+    assert.equal(abortLabel(shutdown(), true), "取消中…");
+    assert.equal(abortLabel(awaiting(), true), "放棄中…");
+    assert.equal(abortLabel(null, false), "取消關機");
+  });
+
+  test("a refused request says why; a lost one says it is not known", () => {
+    assert.equal(powerFailureNote("關機", new PowerRequestError("設備忙碌中", 409)), "無法關機：設備忙碌中");
+    assert.equal(powerFailureNote("關機", new PowerRequestError("沒有收到回應")), "關機結果不明，正在確認");
+    // A proxy's 5xx may hide a task the server did create.
+    assert.equal(powerFailureNote("睡眠", new PowerRequestError("HTTP 502", 502)), "睡眠結果不明，正在確認");
+    assert.equal(powerOutcomeUnknown(new PowerRequestError("x", 422)), false);
+    assert.equal(powerOutcomeUnknown(new Error("signal timed out")), true);
+  });
+
+  test("the wait is shown only when the device had to change state", () => {
+    const task = (success_reason) => ({
+      status: "succeeded",
+      success_reason,
+      started_at: after(0),
+      completed_at: after(42),
+    });
+    assert.equal(waitedSeconds(task("probe_port")), 42);
+    assert.equal(waitedSeconds(task("probe_offline")), 42);
+    assert.equal(waitedSeconds(task("already_online")), null);
+    assert.equal(waitedSeconds(task("already_offline")), null);
+    assert.equal(waitedSeconds({ ...task("probe_port"), status: "failed" }), null);
+    assert.equal(waitedSeconds({ ...task("probe_port"), completed_at: null }), null);
+  });
+
+  test("task list: running tasks are described by what they do", () => {
+    const run = (action, fields = {}) => ({ action, status: "running", ...fields });
+    assert.equal(taskResultText(run("wol")), "等待設備上線…");
+    assert.equal(taskResultText(run("sleep")), "睡眠指令處理中，等待設備離線…");
+    assert.equal(taskResultText(run("shutdown", { phase: "countdown" })), "關機倒數中，可以到設備頁取消");
+    assert.equal(taskResultText(run("shutdown", { phase: "waiting" })), "等待設備關機…");
+    assert.equal(taskResultText(run("shutdown", { phase: "forcing" })), "正在強制關機…");
+    assert.equal(taskResultText(run("shutdown", { phase: null })), "正在送出關機指令…");
+    const asking = taskResultText(run("shutdown", { status: "awaiting_confirmation", phase: "blocked" }));
+    assert.equal(asking, "倒數結束後設備仍在運作，請到設備頁決定");
+  });
+
+  test("task list: finished tasks show the result, with the wait only when there was one", () => {
+    const done = (success_reason, completed) => ({
+      action: "sleep",
+      status: "succeeded",
+      success_reason,
+      result_message: "已進入睡眠",
+      started_at: after(0),
+      completed_at: after(completed),
+    });
+    assert.equal(taskResultText(done("probe_offline", 30)), "已進入睡眠（30 秒）");
+    assert.equal(taskResultText(done("already_offline", 0)), "已進入睡眠");
+    assert.equal(taskResultText({ action: "wol", status: "cancelled", result_message: null }), "");
   });
 });

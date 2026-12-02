@@ -694,6 +694,8 @@ a.button { display: inline-flex; align-items: center; margin-top: 6px; color: va
 .button.is-danger { color: #e7a39b; }
 .button.is-danger:hover { border-color: #7a4a45; }
 .row-actions .button + .button { margin-left: 6px; }
+/* The power buttons wrap in the narrow side column: space them both ways. */
+.power-actions { display: flex; flex-wrap: wrap; gap: 8px 6px; }
 
 /* A card that is closed until asked for (操作紀錄). */
 .collapsible > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; cursor: pointer; list-style: none; }

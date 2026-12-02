@@ -2,12 +2,23 @@
 // readings, history chart, status changes, disks and connection details.
 
 import { legend, lineChart, statusSpans } from "./chart.js";
-import { historyChange } from "./pure.js";
+import {
+  PowerRequestError,
+  abortLabel,
+  historyChange,
+  powerBusy,
+  powerFailureNote,
+  powerOutcomeUnknown,
+  shutdownText,
+  shutdownUnsure,
+  taskActive,
+  waitedSeconds,
+} from "./pure.js";
 import {
   AGENT_LABEL,
+  FETCH_TIMEOUT_MS,
   REASON_TEXT,
   STATUS_LABEL,
-  TASK_ACTIVE,
   TYPE_LABEL,
   ageLabel,
   clock,
@@ -28,7 +39,7 @@ import {
   statusPill,
   statusReason,
   syncChildren,
-  taskSeconds,
+  timeoutSignal,
 } from "./core.js";
 
 // History, chart and disks change slowly; the live part polls every 5 s.
@@ -370,7 +381,8 @@ function renderNetChart(rx, tx, changes) {
 }
 
 async function getJson(url) {
-  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  // A request that never answers (a phone that changed networks) must end.
+  const response = await fetch(url, { headers: { Accept: "application/json" }, signal: timeoutSignal(FETCH_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
@@ -533,10 +545,16 @@ async function loadSlow() {
   }
 }
 
-// ---------- wake ----------
+// ---------- remote power: wake, sleep, shutdown ----------
+// One state for the three actions. They exclude one another (the server runs
+// one power task per device), so every button follows the same busy rule
+// (powerBusy in pure.js) and every change redraws all of them (renderPower).
 
-// While a wake runs the task is polled this often; otherwise with the slow load.
+// While a task runs it is polled this often; otherwise with the slow load.
 const WAKE_POLL_MS = 2000;
+// A power request may wait for an SSH round trip on the server (its timeout is 20 s).
+const POWER_POST_MS = 30_000;
+const WRITE_HEADERS = { "X-DeviceHub-Request": "1" };
 
 const wakeButton = document.getElementById("wake");
 const wakeStatus = document.getElementById("wake-status");
@@ -549,6 +567,8 @@ let wakeTimer = null;
 let wakeSending = false;
 // How long a failed wake's message stays up.
 const WAKE_ERROR_MS = 10_000;
+// Numbers the task lists: an answer to an older request must not overwrite a newer one.
+let loadSeq = 0;
 
 function setWakeError(message) {
   clearTimeout(wakeErrorTimer);
@@ -556,13 +576,34 @@ function setWakeError(message) {
   if (message) {
     wakeErrorTimer = setTimeout(() => {
       wakeError = null;
-      renderWake();
+      renderPower();
     }, WAKE_ERROR_MS);
   }
 }
 
 function wakeActive() {
-  return wakeTask !== null && TASK_ACTIVE.has(wakeTask.status);
+  return taskActive(wakeTask);
+}
+
+/** A task of any of the three actions has not ended. */
+function powerActive() {
+  return wakeActive() || sleepActive() || shutdownActive();
+}
+
+/** No button offers another action while one runs or is being sent. */
+function powerIsBusy() {
+  return powerBusy([wakeTask, sleepTask, shutdownTask], wakeSending, sleepSending, shutdownSending, abortSending, forceSending);
+}
+
+function renderPower() {
+  renderWake();
+  renderSleep();
+  renderShutdown();
+}
+
+/** Whole seconds since `iso` by the server's clock; 0 for a task that has not started. */
+function secondsRunning(iso) {
+  return iso ? Math.max(0, Math.round((serverNow() - new Date(iso)) / 1000)) : 0;
 }
 
 function renderWake() {
@@ -570,9 +611,8 @@ function renderWake() {
   wakeButton.hidden = !device?.wol_enabled;
   wakeStatus.hidden = !device?.wol_enabled;
   const active = wakeActive();
-  const busy = active || wakeSending;
-  wakeButton.disabled = busy;
-  wakeButton.textContent = busy ? "喚醒中…" : "喚醒";
+  wakeButton.disabled = powerIsBusy();
+  wakeButton.textContent = active || wakeSending ? "喚醒中…" : "喚醒";
 
   if (wakeError) {
     setText(wakeStatus, wakeError);
@@ -580,33 +620,39 @@ function renderWake() {
     setText(wakeStatus, "送出 Wake-on-LAN 封包，並等到設備真的上線才算成功。");
   } else if (active) {
     // The server's clock, so a wrong phone clock does not skew the countdown.
-    const waited = Math.max(0, Math.round((serverNow() - new Date(wakeTask.started_at)) / 1000));
-    const limit = Math.round((new Date(wakeTask.deadline_at) - new Date(wakeTask.started_at)) / 1000);
+    const waited = secondsRunning(wakeTask.started_at);
+    const limit =
+      wakeTask.started_at && wakeTask.deadline_at
+        ? Math.round((new Date(wakeTask.deadline_at) - new Date(wakeTask.started_at)) / 1000)
+        : null;
     syncChildren(
       wakeStatus,
       "封包已送出，等待設備上線… ",
-      el("span", { className: "num" }, `${Math.min(waited, limit)} / ${limit} 秒`),
+      el("span", { className: "num" }, limit === null ? `${waited} 秒` : `${Math.min(waited, limit)} / ${limit} 秒`),
     );
   } else {
-    const took = taskSeconds(wakeTask);
+    const took = waitedSeconds(wakeTask);
     const parts = [el("span", { className: "num" }, dayClock(wakeTask.completed_at ?? wakeTask.requested_at)), ` · ${wakeTask.result_message ?? ""}`];
-    if (wakeTask.status === "succeeded" && wakeTask.success_reason !== "already_online" && took !== null) {
-      parts.push("，花了 ", el("span", { className: "num" }, `${took} 秒`));
-    }
+    if (took !== null) parts.push("，花了 ", el("span", { className: "num" }, `${took} 秒`));
     syncChildren(wakeStatus, ...parts);
   }
 }
 
 function scheduleWake() {
   clearTimeout(wakeTimer);
-  if (wakeActive() || sleepActive() || shutdownActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
+  if (powerActive()) wakeTimer = setTimeout(loadWake, WAKE_POLL_MS);
 }
 
-/** Latest wake of this device. */
+/** The latest wake, sleep and shutdown of this device. True when the server answered. */
 async function loadWake() {
-  const wasActive = wakeActive() || sleepActive() || shutdownActive();
+  const seq = ++loadSeq;
+  const wasActive = powerActive();
+  let answered = false;
   try {
     const body = await getJson(`/api/tasks?device_id=${deviceId}&limit=20`);
+    answered = true;
+    // A newer request, or an answer to a click, has been made since this one was sent.
+    if (seq !== loadSeq) return true;
     noteServerTime(body.server_time);
     wakeTask = body.tasks.find((task) => task.action === "wol") ?? null;
     sleepTask = body.tasks.find((task) => task.action === "sleep") ?? null;
@@ -617,31 +663,51 @@ async function loadWake() {
   } catch {
     // Keep what is shown; the live poll reports a lost connection.
   }
-  renderWake();
-  renderSleep();
-  renderShutdown();
+  renderPower();
   scheduleWake();
   // The device just came up, went to sleep or off (or did not): the status record has news.
-  if (wasActive && !wakeActive() && !sleepActive() && !shutdownActive()) loadSlow();
+  if (wasActive && !powerActive()) loadSlow();
+  return answered;
+}
+
+/**
+ * A power request failed. Say why, or that it is not known whether the server
+ * did it (a lost answer), and ask the server what became of it right away:
+ * a shutdown that is counting down must show its cancel button now, not at the
+ * next minute's refresh. `latest` reads the action's newest task and `beforeId`
+ * is the id it had before the click; both only for a request that creates a task.
+ */
+async function failedPower(label, error, setNote, latest = null, beforeId = null) {
+  setNote(powerFailureNote(label, error));
+  renderPower();
+  const answered = await loadWake();
+  if (!answered || !powerOutcomeUnknown(error)) return;
+  // The page now shows what the server has, which replaces "not known".
+  const task = latest?.();
+  const started = Boolean(task) && (beforeId === null || task.id > beforeId);
+  setNote(latest && !started ? `${label}沒有送出，可以再試一次` : null);
+  renderPower();
 }
 
 wakeButton.addEventListener("click", async () => {
-  if (wakeSending) return;
+  if (powerIsBusy()) return;
+  const before = wakeTask?.id ?? null;
   wakeSending = true;
   setWakeError(null);
-  renderWake();
+  renderPower();
+  let failure = null;
   try {
-    const response = await fetch(`${api}/wake`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
-    const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    const body = await postPower("/wake");
+    loadSeq += 1; // newer than any task list still on its way
     wakeTask = body;
   } catch (error) {
-    setWakeError(`無法喚醒：${error.message}`);
+    failure = error;
   } finally {
     wakeSending = false;
   }
-  renderWake();
+  renderPower();
   scheduleWake();
+  if (failure) await failedPower("喚醒", failure, setWakeError, () => wakeTask, before);
 });
 
 // ---------- sleep and control-channel check (SSH power control, plan 6.2) ----------
@@ -665,13 +731,13 @@ function setSleepError(message) {
   if (message) {
     sleepErrorTimer = setTimeout(() => {
       sleepError = null;
-      renderSleep();
+      renderPower();
     }, WAKE_ERROR_MS);
   }
 }
 
 function sleepActive() {
-  return sleepTask !== null && TASK_ACTIVE.has(sleepTask.status);
+  return taskActive(sleepTask);
 }
 
 function renderSleep() {
@@ -684,8 +750,7 @@ function renderSleep() {
 
   const active = sleepActive();
   const problem = device.sleep_problem;
-  const busy = active || sleepSending || wakeActive() || wakeSending || shutdownActive() || shutdownSending;
-  sleepButton.disabled = busy || Boolean(problem);
+  sleepButton.disabled = powerIsBusy() || Boolean(problem);
   sleepButton.title = problem ?? "";
   sleepButton.textContent = active || sleepSending ? "睡眠中…" : "睡眠";
   checkButton.disabled = checking || Boolean(device.power_problem);
@@ -699,8 +764,7 @@ function renderSleep() {
   } else if (!sleepTask) {
     setText(sleepStatus, "經 SSH 送出睡眠指令，並等到設備真的離線才算成功。");
   } else if (active) {
-    const waited = Math.max(0, Math.round((serverNow() - new Date(sleepTask.started_at)) / 1000));
-    syncChildren(sleepStatus, "睡眠指令處理中，等待設備離線… ", el("span", { className: "num" }, `${waited} 秒`));
+    syncChildren(sleepStatus, "睡眠指令處理中，等待設備離線… ", el("span", { className: "num" }, `${secondsRunning(sleepTask.started_at)} 秒`));
   } else {
     syncChildren(
       sleepStatus,
@@ -715,37 +779,39 @@ function renderSleep() {
 }
 
 sleepButton.addEventListener("click", async () => {
-  if (sleepSending) return;
+  if (powerIsBusy()) return;
   // Sleeping a machine ends what is running on it, and any remote session.
   if (!window.confirm(`讓「${device.name}」進入睡眠？\n正在使用它的遠端桌面會中斷。`)) return;
+  const before = sleepTask?.id ?? null;
   sleepSending = true;
   setSleepError(null);
-  renderSleep();
+  renderPower();
+  let failure = null;
   try {
-    const response = await fetch(`${api}/sleep`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
-    const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    const body = await postPower("/sleep");
+    loadSeq += 1;
     sleepTask = body;
   } catch (error) {
-    setSleepError(`無法睡眠：${error.message}`);
+    failure = error;
   } finally {
     sleepSending = false;
   }
-  renderSleep();
+  renderPower();
   scheduleWake();
+  if (failure) await failedPower("睡眠", failure, setSleepError, () => sleepTask, before);
 });
 
 checkButton.addEventListener("click", async () => {
   if (checking) return;
   checking = true;
   renderSleep();
+  // The server's clock, like every other time on this page.
+  const result = (ok, message) => ({ ok, message, at: new Date(serverNow()).toISOString() });
   try {
-    const response = await fetch(`${api}/power/check`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
-    const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
-    checkResult = { ok: body.ok, message: body.message, at: new Date().toISOString() };
+    const body = await postPower("/power/check");
+    checkResult = result(body.ok, body.message);
   } catch (error) {
-    checkResult = { ok: false, message: `無法檢查：${error.message}`, at: new Date().toISOString() };
+    checkResult = result(false, `無法檢查：${error.message}`);
   } finally {
     checking = false;
   }
@@ -765,9 +831,6 @@ let shutdownErrorTimer = null;
 let shutdownSending = false;
 let abortSending = false;
 let forceSending = false;
-// How long a ssh timeout of the shutdown command may leave the cancel button up:
-// the countdown could be running on the device without the task knowing.
-const UNSURE_CANCEL_MS = 30_000;
 
 /** A message that stays for a while (an answer to a click), then goes. */
 function setShutdownNote(message) {
@@ -776,51 +839,13 @@ function setShutdownNote(message) {
   if (message) {
     shutdownErrorTimer = setTimeout(() => {
       shutdownError = null;
-      renderShutdown();
+      renderPower();
     }, WAKE_ERROR_MS);
   }
 }
 
 function shutdownActive() {
-  return shutdownTask !== null && TASK_ACTIVE.has(shutdownTask.status);
-}
-
-/** The shutdown command may have gone out although the task could not tell. */
-function shutdownUnsure() {
-  if (shutdownTask === null || shutdownTask.error_code !== "ssh_timeout" || !shutdownTask.completed_at) return false;
-  return serverNow() - new Date(shutdownTask.completed_at) < UNSURE_CANCEL_MS;
-}
-
-/** Whole seconds until `iso`, by the server's clock; null without one. */
-function secondsUntil(iso) {
-  if (!iso) return null;
-  return Math.max(0, Math.ceil((new Date(iso) - serverNow()) / 1000));
-}
-
-function shutdownText() {
-  const task = shutdownTask;
-  // The answer to a click (e.g. "too late to cancel") stays up for a few seconds
-  // and is not wiped by the next poll, but a shutdown waiting for the user's
-  // decision is always shown: the forced-shutdown button belongs to its warning.
-  if (shutdownError && task?.status !== "awaiting_confirmation") return shutdownError;
-  if (!task) return "經 SSH 送出關機指令，設備有 20 秒倒數，可以在倒數中取消。";
-  if (task.status === "awaiting_confirmation") {
-    const left = secondsUntil(task.phase_until);
-    return [
-      "關機被程式阻擋（可能有未存檔的檔案）。強制關機會直接結束所有程式，未存檔的內容會遺失。",
-      left === null ? null : ` 還有 ${left} 秒可以決定。`,
-    ].filter(Boolean).join("");
-  }
-  if (TASK_ACTIVE.has(task.status)) {
-    if (task.phase === "countdown") {
-      const left = secondsUntil(task.phase_until);
-      return left > 0 ? `關機倒數中，還有 ${left} 秒可以取消。` : "已超過可取消時間，關機執行中…";
-    }
-    if (task.phase === "waiting") return "已超過可取消時間，等待設備關機…";
-    if (task.phase === "forcing") return "正在強制關機…";
-    return "正在送出關機指令…";
-  }
-  return null; // finished: shown as a record below
+  return taskActive(shutdownTask);
 }
 
 function renderShutdown() {
@@ -829,20 +854,20 @@ function renderShutdown() {
   shutdownStatus.hidden = !viaSsh;
   const active = shutdownActive();
   const awaiting = shutdownTask?.status === "awaiting_confirmation";
-  abortButton.hidden = !viaSsh || !(active || shutdownUnsure());
+  abortButton.hidden = !viaSsh || !(active || shutdownUnsure(shutdownTask));
   forceButton.hidden = !viaSsh || !awaiting;
   if (!viaSsh) return;
 
   const problem = device.sleep_problem;
-  const busy = active || shutdownSending || sleepActive() || wakeActive() || wakeSending;
-  shutdownButton.disabled = busy || Boolean(problem);
+  shutdownButton.disabled = powerIsBusy() || Boolean(problem);
   shutdownButton.title = problem ?? "";
   shutdownButton.textContent = active || shutdownSending ? "關機中…" : "關機";
-  abortButton.disabled = abortSending || Boolean(device.power_problem);
-  abortButton.textContent = abortSending ? "取消中…" : "取消關機";
-  forceButton.disabled = forceSending;
+  // Cancelling and forcing exclude each other: both at once is a race on the server.
+  abortButton.disabled = abortSending || forceSending || Boolean(device.power_problem);
+  abortButton.textContent = abortLabel(shutdownTask, abortSending);
+  forceButton.disabled = forceSending || abortSending;
 
-  const text = shutdownText();
+  const text = shutdownText(shutdownTask, shutdownError);
   if (text !== null) {
     setText(shutdownStatus, text);
   } else if (problem) {
@@ -856,77 +881,100 @@ function renderShutdown() {
   }
 }
 
-/** POST to a power route; the parsed body, or an Error with the server's reason. */
+/** POST to a power route; the parsed body, or a PowerRequestError (with `status` when the server answered). */
 async function postPower(path) {
-  const response = await fetch(`${api}${path}`, { method: "POST", headers: { "X-DeviceHub-Request": "1" } });
+  let response;
+  try {
+    response = await fetch(`${api}${path}`, {
+      method: "POST",
+      headers: WRITE_HEADERS,
+      signal: timeoutSignal(POWER_POST_MS),
+    });
+  } catch {
+    throw new PowerRequestError("沒有收到回應");
+  }
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`);
+  if (!response.ok) {
+    throw new PowerRequestError(typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`, response.status);
+  }
+  if (body === null) throw new PowerRequestError("回應內容無法讀取");
   return body;
 }
 
 shutdownButton.addEventListener("click", async () => {
-  if (shutdownSending) return;
+  if (powerIsBusy()) return;
   // The most serious button here: confirmed first, and what is at stake is said.
+  // The desktop's shutdown closes every program when the countdown ends; only
+  // cancelling during the countdown saves the unsaved work.
   const ok = window.confirm(
-    `關閉「${device.name}」？\n\n設備會先倒數 20 秒，倒數中可以取消。\n有未存檔資料的程式可能會擋住關機，那時會再問你要不要強制關機。`,
+    `關閉「${device.name}」？\n\n設備會先倒數 20 秒，倒數中可以取消。倒數結束後會直接關閉所有程式，未存檔的資料會遺失，請先存檔。`,
   );
   if (!ok) return;
+  const before = shutdownTask?.id ?? null;
   shutdownSending = true;
   setShutdownNote(null);
-  renderShutdown();
+  renderPower();
+  let failure = null;
   try {
-    shutdownTask = await postPower("/shutdown");
+    const body = await postPower("/shutdown");
+    loadSeq += 1;
+    shutdownTask = body;
   } catch (error) {
-    setShutdownNote(`無法關機：${error.message}`);
+    failure = error;
   } finally {
     shutdownSending = false;
   }
-  renderShutdown();
+  renderPower();
   scheduleWake();
+  if (failure) await failedPower("關機", failure, setShutdownNote, () => shutdownTask, before);
 });
 
 abortButton.addEventListener("click", async () => {
-  if (abortSending) return;
+  if (abortSending || forceSending) return;
   abortSending = true;
-  renderShutdown();
+  renderPower();
+  let failure = null;
   try {
     const body = await postPower("/shutdown/abort");
     // Not "cancelled" unless it really was: the server words the answer.
     setShutdownNote(body.message);
   } catch (error) {
-    setShutdownNote(`無法取消：${error.message}`);
+    failure = error;
   } finally {
     abortSending = false;
   }
-  renderShutdown();
-  loadWake();
+  renderPower();
+  if (failure) await failedPower("取消", failure, setShutdownNote);
+  else loadWake();
 });
 
 forceButton.addEventListener("click", async () => {
-  if (forceSending) return;
+  if (forceSending || abortSending) return;
   const ok = window.confirm(
     `強制關閉「${device.name}」？\n\n會直接結束設備上所有的程式，沒有存檔的內容會遺失，無法復原。`,
   );
   if (!ok) return;
   forceSending = true;
-  renderShutdown();
+  renderPower();
+  let failure = null;
   try {
-    shutdownTask = await postPower("/shutdown/force");
+    const body = await postPower("/shutdown/force");
+    loadSeq += 1;
+    shutdownTask = body;
     setShutdownNote(null);
   } catch (error) {
-    setShutdownNote(`無法強制關機：${error.message}`);
+    failure = error;
   } finally {
     forceSending = false;
   }
-  renderShutdown();
+  renderPower();
   scheduleWake();
+  if (failure) await failedPower("強制關機", failure, setShutdownNote);
 });
 
 // Counts the wait up between polls.
 setInterval(() => {
-  if (wakeActive()) renderWake();
-  if (sleepActive()) renderSleep();
-  if (shutdownActive() || shutdownUnsure()) renderShutdown();
+  if (powerActive() || shutdownUnsure(shutdownTask)) renderPower();
 }, 1000);
 
 // ---------- wiring ----------
@@ -955,9 +1003,7 @@ function render(d) {
   renderStats(d);
   renderRdp(d);
   renderInfo(d);
-  renderWake();
-  renderSleep();
-  renderShutdown();
+  renderPower();
 }
 
 function markRange() {
@@ -991,12 +1037,19 @@ document.getElementById("rdp-copy").addEventListener("click", async (event) => {
   }, 2000);
 });
 
-document.getElementById("refresh").addEventListener("click", loadSlow);
+document.getElementById("refresh").addEventListener("click", () => {
+  loadSlow();
+  loadWake();
+});
+// A tab that was hidden has missed its timers: ask again the moment it is seen.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") loadWake();
+});
 
 startPolling(render, { url: api });
 loadSlow();
 loadWake();
 setInterval(loadSlow, SLOW_MS);
 setInterval(() => {
-  if (!wakeActive()) loadWake();
+  if (!powerActive()) loadWake();
 }, SLOW_MS);

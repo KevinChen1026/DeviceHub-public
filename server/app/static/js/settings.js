@@ -5,7 +5,7 @@
 // what an address looks like.
 
 import { TYPE_LABEL, el, formatDateTime, syncChildren, timeoutSignal, watchServerHealth } from "./core.js";
-import { AUDIT_EMPTY, actorLabel, applyAuditPage, errorMessages, fileSize, parsePort } from "./pure.js";
+import { AUDIT_EMPTY, actorLabel, applyAuditPage, errorMessages, fileSize, parsePort, powerFields } from "./pure.js";
 
 // This page does not poll the API; keep the sidebar light honest with a light /health check.
 watchServerHealth();
@@ -219,8 +219,8 @@ function payload() {
     wol_enabled: home && field("wol_enabled").checked,
     enabled: field("enabled").checked,
     is_server: field("is_server").checked,
-    power_control: field("power_control").value,
-    ssh_user: field("ssh_user").value,
+    // The SSH user is sent only while SSH is the control (the field is hidden otherwise).
+    ...powerFields(field("power_control").value, field("ssh_user").value),
   };
 }
 

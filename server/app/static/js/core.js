@@ -13,6 +13,7 @@ import {
 export {
   REASON_TEXT,
   STATUS_LABEL,
+  TASK_ACTIVE,
   clock,
   dayClock,
   formatAge,
@@ -36,7 +37,7 @@ const POLL_MS = 5000;
 
 // A request that gets no answer (a phone that changed networks mid-request)
 // would otherwise hang for minutes and keep the offline banner from showing.
-const FETCH_TIMEOUT_MS = 10000;
+export const FETCH_TIMEOUT_MS = 10000;
 
 /** An AbortSignal that fires after `ms`; falls back for browsers without AbortSignal.timeout. */
 export function timeoutSignal(ms) {
@@ -74,8 +75,6 @@ export const TASK_STATUS_LABEL = {
 // Pill colours reuse the device ones: green for success, amber for what needs a
 // look, neutral while it runs.
 const TASK_TONE = { succeeded: "online", failed: "partial", timeout: "partial", cancelled: "unknown" };
-
-export const TASK_ACTIVE = new Set(["pending", "running", "awaiting_confirmation"]);
 
 export function taskPill(status) {
   return el("span", { className: `pill ${TASK_TONE[status] ?? ""}` }, TASK_STATUS_LABEL[status] ?? status);
@@ -269,7 +268,7 @@ export function startPolling(render, { url = "/api/devices" } = {}) {
     if (!fetchedAt) return;
     const elapsed = (Date.now() - fetchedAt) / 1000;
     for (const node of document.querySelectorAll("[data-age]")) {
-      node.textContent = formatAge(Number(node.dataset.age) + elapsed);
+      setText(node, formatAge(Number(node.dataset.age) + elapsed));
     }
   }
 
