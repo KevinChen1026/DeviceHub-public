@@ -233,11 +233,12 @@ async function loadTrend() {
   const token = ++trendToken;
   const api = `/api/devices/${trendId}`;
   try {
-    const [cpu, ram, history] = await Promise.all([
+    const [cpu, ram] = await Promise.all([
       getJson(`${api}/metrics?metric=cpu&range=${trendRange}`),
       getJson(`${api}/metrics?metric=ram&range=${trendRange}`),
-      getJson(`${api}/status-history?limit=200`),
     ]);
+    // Every change in the chart's range, so long ranges shade correctly.
+    const history = await getJson(`${api}/status-history?since=${encodeURIComponent(cpu.start)}`);
     if (token !== trendToken) return;
     const shaded = statusSpans(history.changes, cpu.start, cpu.end, ["offline"]);
     const device = devices.find((d) => d.id === trendId);

@@ -31,6 +31,7 @@ from pathlib import Path
 
 from alembic.script import ScriptDirectory
 from pydantic import ValidationError
+from sqlalchemy import exc as sa_exc
 from sqlalchemy import select
 
 from app.api.settings import _FIELD_LABEL as FIELD_LABELS
@@ -628,14 +629,20 @@ def migrate(settings: Settings, _args) -> int:
         leftovers = interrupted_restore(db_path)
         if leftovers:
             return _fail(interrupted_restore_message(db_path, leftovers))
-        before, head = current_revision(db_path), head_revision()
+        try:
+            before, head = current_revision(db_path), head_revision()
+        except (sqlite3.DatabaseError, sa_exc.DatabaseError) as exc:
+            return _fail(f"{db_path} is not a readable database, nothing changed: {exc}")
         if before == head:
             print(f"the schema is already at {head}")
             return 0
         try:
             run_migrations(settings.database_url)
         except Exception as exc:
-            now = current_revision(db_path)
+            try:
+                now = current_revision(db_path)
+            except (sqlite3.DatabaseError, sa_exc.DatabaseError):
+                now = None
             return _fail(f"upgrade failed, the schema is still at {now or 'nothing'}: {exc}")
     finally:
         dblock.release(lock)
@@ -670,7 +677,12 @@ def _schema_problem(settings: Settings) -> str | None:
     leftovers = interrupted_restore(db_path)
     if leftovers:
         return interrupted_restore_message(db_path, leftovers)
-    if not has_tables(db_path):
+    try:
+        tables = has_tables(db_path)
+        revision = current_revision(db_path) if tables else None
+    except (sqlite3.DatabaseError, sa_exc.DatabaseError) as exc:
+        return f"{db_path} is not a readable database (damaged?); restore a backup: {exc}"
+    if not tables:
         try:
             lock = dblock.acquire(db_path)
         except dblock.DatabaseInUse:
@@ -680,7 +692,7 @@ def _schema_problem(settings: Settings) -> str | None:
         finally:
             dblock.release(lock)
         return None
-    revision, head = current_revision(db_path), head_revision()
+    head = head_revision()
     if revision == head:
         return None
     if revision is None:

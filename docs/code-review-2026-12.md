@@ -71,8 +71,7 @@ P2-15 定案後，0.6.0 會帶著不啟用的電源程式部署，所以**關機
 **進度（2026-12-02）**：第 1～3 輪的程式已完成並 commit（只有測試，未在實機執行）。P3-52 改為 `.gitattributes` 的 `* text=auto eol=lf`，不論 `core.autocrlf` 一律 LF。第 2 輪多修了兩處：主機名稱與 MAC 的格式檢查限定 ASCII，id 小於 1 改回 422；另有一處留給第 5 輪：`core/power.py` 送出 SSH 前，沒有再驗證資料庫裡既有位址的 zone ID。第 3 輪的實機測試清單見 `docs/agent-windows.md` 的驗收表與這次的 CHANGELOG。
 
 **第 8 輪與零散項（2026-12-03）**：完成 P2-9、P3-14～P3-21、P3-37、P3-53、P3-55、P3-62、P3-63、P2-17、P2-18，以及第 5 輪留下的喚醒缺口。還沒做：
-- 前端圖表改用 `status-history?since=`：`device.js` 的 `loadSensor`（約 473 行）、`loadSlow`（約 535 行）與 `overview.js` 的 `loadTrend`（約 239 行），`since` 要用 `encodeURIComponent`，歷程表格維持 `limit=`。
-- 備份、資料庫、API 的零散項：P3-26～P3-29、P3-36、P3-38、P3-39；測試 P3-56～P3-58；`_end_abort` 加鎖的專屬測試。
+- ~~前端圖表改用 `status-history?since=`~~、~~P3-26～P3-29、P3-36、P3-38、P3-39、P3-56～P3-58、`_end_abort` 加鎖的測試~~：2026-12-03 完成（只有測試；備份權限的測試只在 Linux 執行）。
 - P3-59（交件前更新數字）。
 - 實機：第 4 輪與第 7 輪。
 

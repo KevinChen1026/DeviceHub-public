@@ -22,6 +22,9 @@ TOKEN_PREFIX_LENGTH = 10
 TAILSCALE_LOGIN_HEADER = "Tailscale-User-Login"
 
 
+TOKEN_NAME_MAX = 64  # ApiToken.name
+
+
 def generate_token() -> str:
     return "dh_" + secrets.token_urlsafe(32)
 
@@ -39,7 +42,8 @@ def new_agent_token(device: Device) -> tuple[ApiToken, str]:
     row = ApiToken(
         token_type=TOKEN_TYPE_AGENT,
         device_id=device.id,
-        name=f"agent:{device.name}",
+        # Device names go up to 64 characters; the column holds 64.
+        name=f"agent:{device.name}"[:TOKEN_NAME_MAX],
         token_hash=hash_token(token),
         token_prefix=token[:TOKEN_PREFIX_LENGTH],
     )

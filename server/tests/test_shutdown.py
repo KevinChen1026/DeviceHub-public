@@ -10,6 +10,7 @@ that "blocked", the phase's name.
 
 import asyncio
 import contextlib
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -449,10 +450,83 @@ def test_a_task_that_was_closed_meanwhile_is_never_forced(power_client):
         task = session.get(Task, task_id)
         task.status = "failed"
         task.error_code = "interrupted"
-    time.sleep(0.6)
+    # The runner has gone through the end of the time to decide (0.3 s) and
+    # ended; only then is "never forced" a statement about what it did.
+    _runner_done(power_client, task_id)
     assert "shutdown-force" not in power_client.ssh.actions
     with power_client.app.state.session_factory() as session:
         assert session.get(Task, task_id).status == "failed"
+
+
+def _bare_run() -> power_module._Run:
+    return power_module._Run(
+        task_id=1,
+        device_id=1,
+        action="shutdown",
+        name="DESKTOP",
+        target=None,  # type: ignore[arg-type]
+    )
+
+
+def test_end_abort_waits_for_the_lock(power_client):
+    # Deterministic: with the lock held elsewhere, the count must not move.
+    power = power_client.app.state.power
+    run = _bare_run()
+    run.aborts_in_flight = 1
+    finished_ = threading.Event()
+    outcome = []
+
+    def end():
+        outcome.append(power._end_abort(run, took_effect=True))
+        finished_.set()
+
+    with power._create_lock:
+        worker = threading.Thread(target=end)
+        worker.start()
+        assert not finished_.wait(0.3)  # blocked on the lock
+        assert run.aborts_in_flight == 1 and not run.cancelled
+    assert finished_.wait(10)
+    worker.join(10)
+    assert (run.aborts_in_flight, run.cancelled, outcome) == (0, True, [True])
+
+
+def test_concurrent_abort_completions_keep_the_count_consistent(power_client):
+    power = power_client.app.state.power
+    run = _bare_run()
+    count = 400
+    run.aborts_in_flight = count
+    wakes = []
+    start = threading.Barrier(8)
+
+    def end_many():
+        start.wait(10)
+        for _ in range(count // 8):
+            # Yield inside the read-modify-write window if it were unlocked.
+            wakes.append(power._end_abort(run, took_effect=True))
+
+    original_sleep_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=end_many) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+    finally:
+        sys.setswitchinterval(original_sleep_interval)
+
+    assert run.aborts_in_flight == 0
+    assert run.cancelled
+    # Exactly one completion is told to wake the runner.
+    assert wakes.count(True) == 1 and len(wakes) == count
+
+
+def test_end_abort_that_did_not_take_effect_changes_only_the_count(power_client):
+    power = power_client.app.state.power
+    run = _bare_run()
+    run.aborts_in_flight = 2
+    assert power._end_abort(run, took_effect=False) is False
+    assert (run.aborts_in_flight, run.cancelled) == (1, False)
 
 
 def test_a_restart_closes_a_shutdown_that_was_waiting(power_client):

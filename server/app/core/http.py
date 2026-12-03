@@ -55,6 +55,9 @@ class BodySizeLimit:
             except ValueError:
                 await _plain(send, 400, "invalid Content-Length")
                 return
+            if length < 0:
+                await _plain(send, 400, "invalid Content-Length")
+                return
             if length > self.max_bytes:
                 _log_refused(scope, f"Content-Length {length}")
                 await _plain(send, 413, f"request body larger than {self.max_bytes} bytes")
@@ -80,6 +83,10 @@ class BodySizeLimit:
             nonlocal response_started
             if message["type"] == "http.response.start":
                 response_started = True
+                if exceeded:
+                    # The rest of the body was never read: the connection
+                    # cannot carry another request.
+                    MutableHeaders(scope=message)["Connection"] = "close"
             await send(message)
 
         try:

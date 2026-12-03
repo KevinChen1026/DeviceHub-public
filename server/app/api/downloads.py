@@ -138,6 +138,17 @@ def download_installer(request: Request, _user: Annotated[str, Depends(require_u
     if latest is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no agent installer has been uploaded")
     _, path = latest
+    try:
+        # Stat here: FileResponse would do it while sending, where a file
+        # replaced or removed since the listing is a 500.
+        stat_result = path.stat()
+    except OSError:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "no agent installer has been uploaded"
+        ) from None
     return FileResponse(
-        path, media_type="application/vnd.microsoft.portable-executable", filename=path.name
+        path,
+        media_type="application/vnd.microsoft.portable-executable",
+        filename=path.name,
+        stat_result=stat_result,
     )

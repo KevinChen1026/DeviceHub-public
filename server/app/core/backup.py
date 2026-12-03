@@ -65,6 +65,8 @@ TMP_NAME = "devicehub-backup.tmp"
 STALE_AFTER = timedelta(hours=26)
 # After a failed scheduled backup, wait this long before trying again.
 RETRY_AFTER = timedelta(hours=1)
+# A backup record this far ahead of the clock was written under a wrong clock.
+CLOCK_TOLERANCE = timedelta(minutes=5)
 # How often the loop looks whether the daily backup is due.
 TICK_S = 60
 
@@ -274,7 +276,13 @@ def copy_backup(
     tmp = copy_dir / (source.name + ".tmp")
     final = copy_dir / source.name
     try:
+        # Created private before any content is written: a mode set afterwards
+        # would leave the data readable under the default umask in between.
+        # copyfile then overwrites the file in place and keeps its mode.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        os.close(os.open(tmp, flags, 0o600))
         shutil.copyfile(source, tmp)
+        # A share may ignore the mode given above; Windows has no such modes.
         _chmod(tmp, 0o600)
         fsync_file(tmp)
         if tmp.stat().st_size != source.stat().st_size:
@@ -289,7 +297,12 @@ def copy_backup(
     # Shares do not all support syncing a directory; the file itself is synced.
     with suppress(OSError):
         fsync_dir(copy_dir)
-    prune(copy_dir, keep, protect=final)
+    # The copy is complete and checked; failing to tidy up the share is not a
+    # failed copy.
+    try:
+        prune(copy_dir, keep, protect=final)
+    except OSError:
+        log.warning("could not remove old backup copies in %s", copy_dir, exc_info=True)
 
 
 class BackupService:
@@ -558,6 +571,9 @@ class BackupService:
                 .where(
                     Backup.status == BACKUP_SUCCEEDED,
                     Backup.started_at >= local_midnight(today, settings.tz),
+                    # A backup dated ahead of the clock was made while the
+                    # clock was wrong; it is not today's backup.
+                    Backup.started_at <= now + CLOCK_TOLERANCE,
                 )
                 .limit(1)
             )

@@ -468,10 +468,9 @@ async function loadSensor() {
   const key = sensor;
   const spec = SENSORS[key];
   try {
-    const [series, history] = await Promise.all([
-      getJson(`${api}/metrics?metric=${key}&range=${range}`),
-      getJson(`${api}/status-history?limit=500`),
-    ]);
+    // The shading needs every change in the chart's range, so ask from its start.
+    const series = await getJson(`${api}/metrics?metric=${key}&range=${range}`);
+    const history = await getJson(`${api}/status-history?since=${encodeURIComponent(series.start)}`);
     if (token !== sensorToken) return;
     document.getElementById("sensor-title").textContent = `${spec.title} · ${RANGE_TITLE[range]}`;
     document.getElementById("sensor-legend").replaceChildren(
@@ -536,8 +535,11 @@ async function loadSlow() {
       getJson(`${api}/disks`),
     ]);
     if (token !== slowToken) return;
-    renderChart(cpu, ram, history.changes);
-    renderNetChart(rx, tx, history.changes);
+    // The table shows the newest changes; the charts need every change in their range.
+    const spans = await getJson(`${api}/status-history?since=${encodeURIComponent(cpu.start)}`);
+    if (token !== slowToken) return;
+    renderChart(cpu, ram, spans.changes);
+    renderNetChart(rx, tx, spans.changes);
     renderHistory(history.changes);
     renderDisks(disks);
   } catch {

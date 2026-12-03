@@ -1,4 +1,5 @@
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +9,17 @@ from app import cli
 from app.config import Settings
 from app.database import make_engine, make_session_factory
 from app.models import ApiToken, AuditLog, Device
+
+
+@contextmanager
+def _session(settings):
+    """A session on the CLI's database; the engine is disposed afterwards."""
+    engine = make_engine(settings.database_url)
+    try:
+        with make_session_factory(engine)() as session:
+            yield session
+    finally:
+        engine.dispose()
 
 
 def test_times_are_converted_by_the_real_local_timezone_rules():
@@ -83,7 +95,7 @@ def test_add_device_needs_a_location(tmp_path, monkeypatch, capsys):
 
 def _device(tmp_path, name: str) -> Device:
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         return session.scalar(select(Device).where(Device.name == name))
 
 
@@ -116,7 +128,7 @@ def test_cli_changes_are_recorded_in_the_audit_trail(tmp_path, monkeypatch, caps
     run_cli(tmp_path, monkeypatch, "revoke-token", prefix)
 
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         rows = session.scalars(select(AuditLog).order_by(AuditLog.id)).all()
     assert [(r.actor, r.action, r.subject) for r in rows] == [
         ("cli", "device_added", "PC"),
@@ -132,7 +144,7 @@ def _add(tmp_path, monkeypatch, name, *extra) -> int:
 
 def _count(tmp_path, model) -> int:
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         return len(session.scalars(select(model)).all())
 
 
@@ -190,7 +202,7 @@ def test_no_token_for_a_nas_or_the_server_device(tmp_path, monkeypatch, capsys):
     assert "no agent token" in capsys.readouterr().err
 
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         _add(tmp_path, monkeypatch, "PI", "--location", "home", "--lan-ip", "10.0.0.6")
         session.scalar(select(Device).where(Device.name == "PI")).is_server = True
         session.commit()
@@ -214,7 +226,7 @@ def test_revoke_token_refuses_an_empty_or_short_prefix(tmp_path, monkeypatch, ca
     for prefix in ("", "...", "dh_", "dh_A"):
         assert run_cli(tmp_path, monkeypatch, "revoke-token", prefix) == 1
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         assert session.scalar(select(ApiToken)).revoked_at is None
 
 
@@ -227,7 +239,7 @@ def test_revoke_token_accepts_a_pasted_prefix_with_dots(tmp_path, monkeypatch, c
     assert listed.endswith("...")
     assert run_cli(tmp_path, monkeypatch, "revoke-token", listed) == 0
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         assert session.scalar(select(ApiToken)).revoked_at is not None
     assert token.startswith(listed.removesuffix("..."))
 
@@ -238,14 +250,14 @@ def test_revoke_token_lists_an_ambiguous_prefix_and_revokes_nothing(tmp_path, mo
     capsys.readouterr()
     # Both tokens share "dh_" + some characters only by chance, so force the match.
     settings = Settings(_env_file=None, db_path=tmp_path / "cli.db")
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         for token in session.scalars(select(ApiToken)):
             token.token_prefix = "dh_SAMEPRE"
         session.commit()
     assert run_cli(tmp_path, monkeypatch, "revoke-token", "dh_SAME") == 1
     err = capsys.readouterr().err
     assert err.count("dh_SAMEPRE...") == 2
-    with make_session_factory(make_engine(settings.database_url))() as session:
+    with _session(settings) as session:
         assert all(t.revoked_at is None for t in session.scalars(select(ApiToken)))
 
 

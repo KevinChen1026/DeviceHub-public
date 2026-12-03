@@ -131,6 +131,16 @@ def test_the_hash_is_computed_off_the_event_loop(tmp_path, monkeypatch):
     assert seen == ["worker thread"]
 
 
+def test_an_installer_removed_after_listing_is_a_404_not_a_500(tmp_path, monkeypatch):
+    folder = tmp_path / "dl"
+    folder.mkdir()
+    gone = folder / "DeviceHub-Agent-Setup-1.0.0.exe"  # never written
+    monkeypatch.setattr(downloads, "latest_installer", lambda _dir: ("1.0.0", gone))
+    with _client(tmp_path) as client:
+        response = client.get("/downloads/agent-installer")
+    assert response.status_code == 404
+
+
 def test_an_installer_removed_while_being_described_is_not_offered(tmp_path, monkeypatch):
     folder = tmp_path / "dl"
     folder.mkdir()

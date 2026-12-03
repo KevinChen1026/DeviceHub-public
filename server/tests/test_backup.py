@@ -1,8 +1,11 @@
 """Daily database backups: snapshots, pruning, the second copy, scheduling,
 the 設定 page's API, and `devicehub-admin restore` (plan 11.5)."""
 
+import os
 import socket
 import sqlite3
+import stat
+import sys
 import threading
 import time
 from contextlib import closing
@@ -1018,3 +1021,100 @@ def test_a_copy_left_copying_by_a_crash_is_failed_at_the_next_start(tmp_path):
         (row,) = rows(second)
     assert (row.status, row.copy_status) == (BACKUP_SUCCEEDED, COPY_FAILED)
     assert row.error_message == backup_module.COPY_UNFINISHED
+
+
+# ---------- P3-26, P3-27, P3-29, P3-58 ----------
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+
+
+def test_a_prune_error_on_the_share_does_not_fail_a_finished_copy(
+    client, tmp_path, monkeypatch, caplog
+):
+    nas = tmp_path / "nas"
+    nas.mkdir()
+
+    def broken(*_args, **_kwargs):
+        raise PermissionError("share is read-only for deletes")
+
+    real_prune = backup_module.prune
+
+    def prune(directory, keep, protect=None):
+        if directory == nas:
+            return broken()
+        return real_prune(directory, keep, protect)
+
+    monkeypatch.setattr(backup_module, "prune", prune)
+    service = make_service(
+        client, Clock(local(2026, 11, 14, 3, 30)), is_mount=lambda _p: True, backup_copy_dir=nas
+    )
+
+    row, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+
+    assert (row.status, row.copy_status, row.error_message) == (
+        BACKUP_SUCCEEDED,
+        COPY_SUCCEEDED,
+        None,
+    )
+    assert (nas / row.file_name).is_file()
+    assert "could not remove old backup copies" in caplog.text
+
+
+@posix_only
+def test_the_copy_is_never_readable_by_others_even_while_written(client, tmp_path, monkeypatch):
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    source = snapshot(
+        client.app.state.settings.db_path, tmp_path / "local", datetime(2026, 11, 14, 3, 30)
+    )
+    modes = []
+    real_fsync = backup_module.fsync_file
+
+    def watching(path):
+        modes.append(stat.S_IMODE(path.stat().st_mode))
+        real_fsync(path)
+
+    monkeypatch.setattr(backup_module, "fsync_file", watching)
+    old = os.umask(0)  # the loosest umask: only the creation mode protects the file
+    try:
+        backup_module.copy_backup(source, nas, 5, is_mount=lambda _p: True)
+    finally:
+        os.umask(old)
+
+    assert modes == [0o600]
+    assert stat.S_IMODE((nas / source.name).stat().st_mode) == 0o600
+
+
+@posix_only
+def test_backup_directory_is_700_and_files_are_600(client):
+    service = make_service(client, Clock(local(2026, 11, 14, 3, 30)))
+
+    row, _ = service.run(BACKUP_SCHEDULED, BACKUP_SCHEDULER)
+
+    directory = backup_dir(client)
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE((directory / row.file_name).stat().st_mode) == 0o600
+
+
+def test_a_backup_dated_in_the_future_does_not_count_as_todays(client):
+    clock = Clock(local(2026, 11, 15, 3, 30))
+    service = make_service(client, clock)
+    assert service.run_if_due() is not None  # made while the clock was a day ahead
+
+    clock.now = local(2026, 11, 14, 3, 31)  # the clock is corrected
+    fresh = make_service(client, clock)  # nothing remembered in memory
+    assert fresh.due() is True
+    assert fresh.run_if_due() is not None
+
+    # And that one counts: not due again today.
+    clock.now = local(2026, 11, 14, 20, 0)
+    assert make_service(client, clock).due() is False
+
+
+def test_a_backup_a_moment_ahead_of_the_clock_still_counts(client):
+    clock = Clock(local(2026, 11, 14, 3, 30))
+    service = make_service(client, clock)
+    assert service.run_if_due() is not None
+
+    clock.now -= timedelta(minutes=2)  # small step back, inside the tolerance
+    assert make_service(client, clock).due() is False

@@ -43,6 +43,28 @@ def _reporter_with(handler) -> Reporter:
     return reporter
 
 
+def test_reporter_initialization_sets_up_the_client():
+    # The helper above swaps the client out, so build one the way the agent does.
+    reporter = Reporter("http://devicehub.test:8000/", "dh_secret", timeout_s=7)
+    try:
+        client = reporter._client
+        assert str(client.base_url) == "http://devicehub.test:8000"
+        assert client.headers["Authorization"] == "Bearer dh_secret"
+        assert client.timeout == httpx.Timeout(7)
+        assert client.follow_redirects is False
+    finally:
+        reporter.close()
+    assert reporter._client.is_closed
+
+
+def test_reporter_default_timeout_is_ten_seconds():
+    reporter = Reporter("http://devicehub.test", "dh_secret")
+    try:
+        assert reporter._client.timeout == httpx.Timeout(10)
+    finally:
+        reporter.close()
+
+
 @pytest.mark.parametrize("status_code", [401, 403])
 def test_rejected_token_is_reported_as_fatal(status_code):
     reporter = _reporter_with(lambda request: httpx.Response(status_code))

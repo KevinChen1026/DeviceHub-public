@@ -96,7 +96,7 @@ def _page_paths(client, admin) -> list[str]:
 def test_no_page_uses_anything_the_policy_blocks(client, admin):
     for path in _page_paths(client, admin):
         response = client.get(path)
-        assert response.status_code in (200, 404), path
+        assert response.status_code == (404 if path == "/no-such-page" else 200), path
         assert "text/html" in response.headers["content-type"]
         audit = _Audit()
         audit.feed(response.text)
@@ -154,11 +154,9 @@ def test_body_over_the_limit_is_refused_before_authentication(client):
 
 def test_chunked_body_over_the_limit_is_cut_off(client, admin):
     token = admin.issue_token(admin.add_device("LAPTOP"))
-    sent = []
 
     def chunks():
         for _ in range(64):
-            sent.append(1)
             yield b" " * 4096
 
     response = client.post(
@@ -167,6 +165,20 @@ def test_chunked_body_over_the_limit_is_cut_off(client, admin):
         headers={**bearer(token), "Content-Type": "application/json"},
     )
     assert response.status_code == 413
+    # The body was cut off, so the connection cannot carry another request.
+    assert response.headers["Connection"] == "close"
+
+
+def test_declared_oversize_body_closes_the_connection(client):
+    response = client.post(HEARTBEAT, content=b"x" * (64 * 1024 + 1))
+    assert response.status_code == 413
+    assert response.headers["Connection"] == "close"
+
+
+def test_negative_content_length_is_a_400(client):
+    response = client.post(HEARTBEAT, content=b"{}", headers={"Content-Length": "-1"})
+    assert response.status_code == 400
+    assert response.headers["Connection"] == "close"
 
 
 def test_largest_legitimate_heartbeat_fits(client, admin):
@@ -251,7 +263,40 @@ def test_dev_user_does_not_apply_to_proxied_requests(client, header, caplog):
 
 
 def test_dev_user_still_works_for_direct_requests(client):
-    assert client.get("/api/devices").status_code == 200
+    response = client.get("/api/devices")
+    assert response.status_code == 200
+    assert isinstance(response.json()["devices"], list)
+
+
+@pytest.mark.parametrize("value", [" me@example.com ", "\tme@example.com\n"])
+def test_dev_user_is_stripped(value):
+    assert Settings(_env_file=None, dev_user=value).dev_user == "me@example.com"
+    # A blank value stays "not set": it must not become a user named " ".
+    assert Settings(_env_file=None, dev_user="   ").dev_user == ""
+
+
+def test_stripped_dev_user_is_the_identity(tmp_path):
+    settings = make_settings(tmp_path, dev_user="  me@example.com ")
+    with TestClient(create_app(settings)) as stripped:
+        assert stripped.get("/api/devices").status_code == 200
+
+
+# ---------- the CSRF check on dashboard writes ----------
+
+
+@pytest.mark.parametrize("site", ["same-site", "cross-site", "", "bogus", "Same-Origin", "none, x"])
+def test_writes_with_a_foreign_sec_fetch_site_are_refused(client, site):
+    headers = {**WRITE, "Sec-Fetch-Site": site}
+    response = client.post("/api/settings/devices", json={}, headers=headers)
+    assert response.status_code == 403, site
+    assert client.get("/api/settings/devices").json()["devices"] == []
+
+
+@pytest.mark.parametrize("site", ["same-origin", "none"])
+def test_writes_from_the_dashboard_itself_pass_the_csrf_check(client, site):
+    # An empty body is then refused for its content (422), not for its origin.
+    headers = {**WRITE, "Sec-Fetch-Site": site}
+    assert client.post("/api/settings/devices", json={}, headers=headers).status_code == 422
 
 
 def test_tailscale_identity_still_works_with_proxy_headers(tmp_path):
@@ -353,3 +398,18 @@ def test_unit_file_limits_memory():
     text = unit.read_text(encoding="utf-8")
     assert re.search(r"^MemoryMax=\d+M$", text, re.M)
     assert "TimeoutStopSec=20" in text
+
+
+def test_agent_token_name_fits_its_column(client, admin):
+    from sqlalchemy import select
+
+    from app.core.auth import new_agent_token
+    from app.models import ApiToken, Device
+
+    device_id = admin.add_device("N" * 64)
+    admin.issue_token(device_id)
+    with client.app.state.session_factory() as session:
+        names = session.scalars(select(ApiToken.name)).all()
+        assert names and all(len(n) <= 64 for n in names)
+        row, _ = new_agent_token(session.get(Device, device_id))
+    assert row.name == ("agent:" + "N" * 64)[:64]

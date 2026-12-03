@@ -663,3 +663,58 @@ def test_restore_clears_what_an_interrupted_copy_left_beside_its_files(db, tmp_p
 
     left = sorted(p.name for p in db.parent.iterdir())
     assert not [n for n in left if "restoring" in n or n.endswith((".tmp", "-journal"))]
+
+
+# ---------- P3-26..P3-28, P3-56 ----------
+
+
+def test_restore_removes_the_old_wal_and_shm_before_the_swap(db, tmp_path, monkeypatch):
+    backup = tmp_path / "devicehub-20261114-0330.db"
+    run_migrations(_url(backup))
+    # The live database has rows that are only in its -wal, and an -shm too.
+    _with_rows_only_in_the_wal(db, 3, tmp_path)
+    db.with_name("devicehub.db-shm").write_bytes(b"\0" * 32768)
+    seen: list[tuple[bool, bool]] = []
+    real_move = cli._move
+
+    def watching(source, target):
+        wal, shm = (db.with_name(f"devicehub.db{suffix}") for suffix in ("-wal", "-shm"))
+        if target == db.resolve():
+            seen.append((wal.exists(), shm.exists()))
+        real_move(source, target)
+
+    monkeypatch.setattr(cli, "_move", watching)
+    assert cli.main(["restore", str(backup)]) == 0
+
+    # Both were gone by the time the restored file took the live name.
+    assert seen == [(False, False)]
+    assert not db.with_name("devicehub.db-wal").exists()
+    assert not db.with_name("devicehub.db-shm").exists()
+    assert _audit_rows(db) == 0
+    kept = sorted(db.parent.glob("devicehub.db.before-restore-*"))
+    assert [_audit_rows(p) for p in kept if not p.name.endswith(("-wal", "-shm"))] == [3]
+
+
+def _corrupt(path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"this is not a database file " * 200)
+
+
+def test_migrate_reports_a_corrupt_database_without_a_traceback(db, capsys):
+    _corrupt(db)
+    before = db.read_bytes()
+
+    assert cli.main(["migrate"]) == 1
+
+    err = capsys.readouterr().err
+    assert "not a readable database" in err and "Traceback" not in err
+    assert db.read_bytes() == before
+
+
+def test_other_commands_report_a_corrupt_database_without_a_traceback(db, capsys):
+    _corrupt(db)
+
+    assert cli.main(["list"]) == 1
+
+    err = capsys.readouterr().err
+    assert "not a readable database" in err and "Traceback" not in err

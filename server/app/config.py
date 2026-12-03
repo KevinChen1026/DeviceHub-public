@@ -143,6 +143,12 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("dev_user")
+    @classmethod
+    def _strip_dev_user(cls, value: str) -> str:
+        # `DEVICEHUB_DEV_USER= ` (blank with a space) must stay "not set".
+        return value.strip()
+
     @field_validator("backup_time")
     @classmethod
     def _backup_time(cls, value: str) -> str:
