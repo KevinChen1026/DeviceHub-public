@@ -561,7 +561,7 @@ def test_a_stored_address_is_checked_again_before_anything_is_sent(power_client,
 
 # ---------- the contract with powerctl.ps1 ----------
 
-POWERCTL = Path(__file__).parents[2] / "power_bot" / "powerctl.ps1"
+POWERCTL = Path(__file__).parents[2] / "deploy" / "windows" / "powerctl.ps1"
 
 
 def _powerctl_cases() -> dict[str, str]:

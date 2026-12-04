@@ -21,6 +21,21 @@ MemoryHigh=384M
 MemoryMax=512M
 NoNewPrivileges=true
 PrivateTmp=true
+# Sandbox (plan 14.3). The whole file system is read-only to the server except
+# its data directory (database, backups, downloads, the SSH key) and the NAS
+# copy directory. Home stays readable, not hidden: the program and its venv
+# live in /home/kevin/devicehub. A "-" path may be missing (no NAS set up).
+# If DEVICEHUB_DB_PATH, DEVICEHUB_BACKUP_DIR or DEVICEHUB_BACKUP_COPY_DIR point
+# elsewhere, add those directories here.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/kevin/devicehub/server/data -/mnt/nas-devicehub
+UMask=0077
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

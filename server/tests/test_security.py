@@ -400,6 +400,27 @@ def test_unit_file_limits_memory():
     assert "TimeoutStopSec=20" in text
 
 
+def test_unit_file_sandboxes_the_server_but_lets_it_write_its_data():
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "deploy" / "systemd" / "devicehub-api.service").read_text(encoding="utf-8")
+    settings = dict(
+        line.split("=", 1) for line in text.splitlines() if "=" in line and line[0].isalpha()
+    )
+    assert settings["ProtectSystem"] == "strict"
+    assert settings["ProtectHome"] == "read-only"
+    assert settings["UMask"] == "0077"
+    writable = settings["ReadWritePaths"].split()
+    # The default database, backup and download directories, and the SSH key
+    # .env.example suggests, all sit in server/data.
+    app_dir = settings["WorkingDirectory"]
+    assert f"{app_dir}/server/data" in writable
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    key = re.search(r"^# DEVICEHUB_SSH_KEY_PATH=(\S+)$", example, re.M)
+    assert key and key.group(1).startswith(f"{app_dir}/server/data/")
+    # The NAS copy directory is optional: "-" lets the unit start without it.
+    assert all(p.startswith(("/", "-/")) for p in writable)
+
+
 def test_agent_token_name_fits_its_column(client, admin):
     from sqlalchemy import select
 

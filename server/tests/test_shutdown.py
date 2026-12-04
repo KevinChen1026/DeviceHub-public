@@ -103,7 +103,9 @@ def test_the_countdown_matches_the_one_in_powerctl():
     # would make the cancel window wrong.
     from pathlib import Path
 
-    script = (Path(__file__).parents[2] / "power_bot" / "powerctl.ps1").read_text(encoding="utf-8")
+    script = (Path(__file__).parents[2] / "deploy" / "windows" / "powerctl.ps1").read_text(
+        encoding="utf-8"
+    )
     assert f"$ShutdownGraceSeconds = {SHUTDOWN_GRACE_S}" in script
 
 
@@ -112,7 +114,7 @@ def test_powerctl_keeps_its_file_format():
     # BOM-less file as ANSI and the Chinese comments and messages break.
     from pathlib import Path
 
-    raw = (Path(__file__).parents[2] / "power_bot" / "powerctl.ps1").read_bytes()
+    raw = (Path(__file__).parents[2] / "deploy" / "windows" / "powerctl.ps1").read_bytes()
     bom = bytes([0xEF, 0xBB, 0xBF])
     lf = bytes([10])
     crlf = bytes([13, 10])

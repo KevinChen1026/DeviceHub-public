@@ -6,7 +6,7 @@
 
 MVP 後程式碼審查（`docs/code-review-2026-11.md`）的第一、二優先修復。升級步驟與注意事項見該文件的「修復狀態」。
 
-**預計以 0.6.0 發版。** 下面「0.7.0：睡眠、關機與控制通道檢查」一段的程式也包含在 0.6.0 裡，但**不啟用**：Pi 不設 `DEVICEHUB_SSH_KEY_PATH`（沒有金鑰時電源操作一律被拒絕），設備的電源控制維持「無」。0.7.0 在桌機實機驗收後才啟用（規劃書第 14 節開頭的分界說明）。API 的變更不受「不啟用」影響，0.6.0 起就生效，例如 `PUT /api/settings/devices/{id}` 多了必填的 `power_control` 與 `ssh_user`。
+**預計以 0.7.0 發版，0.6.0 跳過**（2026-12-04 決定，規劃書第 14 節開頭）：原本 0.6.0 的穩定化與 0.7.0 的電源操作在一次實機驗收（`docs/acceptance-0.7.0.md`）後一起發，電源控制同時啟用。API 的變更例如 `PUT /api/settings/devices/{id}` 多了必填的 `power_control` 與 `ssh_user`。
 
 ### 2026-12 程式碼審查的修復（`docs/code-review-2026-12.md`）
 
@@ -153,7 +153,10 @@ Dashboard（0.7.0 的電源介面，第 5 輪前端）：
 
 ### 0.7.0：睡眠、關機與控制通道檢查（開發中）
 
-電源操作移入後端（規劃書 14.3）。設備頁可以讓設備睡眠、關機、取消關機、強制關機，並檢查 SSH 控制通道。`power_bot` 沒有改動，兩邊的任務狀態互相看不到（0.8.x 才會合併）。**只有單元與整合測試（假的 `ssh`）與在瀏覽器用假設備走過畫面，還沒有在桌機上實測，systemd 沙箱也還沒套用。**
+電源操作移入後端（規劃書 14.3）。設備頁可以讓設備睡眠、關機、取消關機、強制關機，並檢查 SSH 控制通道。`power_bot` 沒有改動，兩邊的任務狀態互相看不到（0.8.x 才會合併）。**只有單元與整合測試（假的 `ssh`）與在瀏覽器用假設備走過畫面，現行流程還沒有在桌機上完整實測（驗收清單 `docs/acceptance-0.7.0.md`）。**
+
+- **systemd 沙箱**：服務檔加上 `ProtectSystem=strict`、`ProtectHome=read-only`、`UMask=0077`、只開放 `server/data` 與 `/mnt/nas-devicehub` 可寫，以及幾項核心保護。更新後要重新複製服務檔並 `daemon-reload`；`.env` 把資料庫、備份或複本目錄指到別處時，要把該目錄加進 `ReadWritePaths`（`docs/deployment.md`「沙箱」）。**尚未在 Pi 上套用。**
+- `powerctl.ps1` 從 `power_bot/` 移到 `deploy/windows/`，內容沒有改；桌機端的設定步驟（含 `authorized_keys` 那一行與從 Pi 驗證）寫進 `docs/deployment.md` 第 9 節。
 
 - **睡眠**：`POST /api/devices/{id}/sleep`，建立任務、經 SSH 送出 `sleep`，等到設備離線（連續兩次探測失敗）才算成功。已離線就不送指令；逾時記為「結果不明」而不是失敗；指令送出但設備仍在回應記為 `blocked_by_app`。
 - **檢查控制通道**：`POST /api/devices/{id}/power/check` 送 `ping`，確認回的是 powerctl 的 `ok`。若 ssh 連得上但回的不是 `ok`，代表 `authorized_keys` 沒有綁 forced command，會明確警告。

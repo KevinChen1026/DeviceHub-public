@@ -100,6 +100,14 @@ systemctl status devicehub-api --no-pager
 curl -s http://127.0.0.1:8000/health
 ```
 
+### 沙箱
+
+服務檔（0.7.0 起）讓伺服器只能寫自己的資料目錄：`ProtectSystem=strict` 讓整個檔案系統唯讀，`ProtectHome=read-only` 讓家目錄唯讀（程式與 venv 在 `~/devicehub`，所以不能整個藏起來），`ReadWritePaths` 只開放 `~/devicehub/server/data`（資料庫、備份、安裝程式下載、SSH 金鑰）與 `/mnt/nas-devicehub`（NAS 複本，沒有這個目錄也能啟動）。新檔案的權限一律只有擁有者能讀寫（`UMask=0077`）。
+
+- `.env` 把 `DEVICEHUB_DB_PATH`、`DEVICEHUB_BACKUP_DIR`、`DEVICEHUB_BACKUP_COPY_DIR` 指到別的目錄時，要把那個目錄加進服務檔的 `ReadWritePaths`，否則寫入會被拒絕（`Read-only file system`）。
+- 改過服務檔後要重新複製並 `sudo systemctl daemon-reload`，再重啟服務。
+- 查看實際生效的沙箱：`systemd-analyze security devicehub-api`。
+
 ## 6. 透過 Tailscale 提供 HTTPS
 
 ```bash
@@ -185,7 +193,33 @@ Dashboard 的設備頁可以讓桌機睡眠或關機，做法沿用 `power_bot` 
 
 ### 桌機端
 
-照 `power_bot/powerctl.ps1` 檔尾的「安裝說明」做（`powercfg /hibernate off`、`C:\powerctl\powerctl.ps1`、`authorized_keys` 那一行、`administrators_authorized_keys` 的 ACL）。**公鑰要用下一步在 Pi 上為 DeviceHub 另外產生的那把**，不要與 `power_bot` 共用同一把：之後 Bot 改成呼叫後端時，才能單獨撤掉舊的。
+腳本在 repo 的 `deploy/windows/powerctl.ps1`（0.7.0 以前在 `power_bot/`，內容相同）。以下在**桌機**上做，第 2 步以後用系統管理員身分開啟 PowerShell。
+
+1. **關掉休眠**，否則睡眠會變成休眠，也順帶關掉快速啟動（S5 關機後才喚醒得了）：
+
+   ```powershell
+   powercfg /hibernate off
+   ```
+
+2. **放腳本**：把 `deploy/windows/powerctl.ps1` **整個檔案複製**到 `C:\powerctl\powerctl.ps1`（要保持 UTF-8 含 BOM、CRLF，見下面的提醒）。已經有舊版的話直接覆蓋；`powerctl.log` 留著。
+
+3. **`authorized_keys` 加一行**：公鑰用下面「Pi 端」第 1 步為 DeviceHub 另外產生的那把，**不要與 `power_bot` 共用**，之後 Bot 改成呼叫後端時才能單獨撤掉舊的。SSH 使用者是管理員時（`net localgroup Administrators` 看得到他），檔案是 `C:\ProgramData\ssh\administrators_authorized_keys`，不是 `~\.ssh\authorized_keys`（放錯會出現「金鑰明明對卻一直要密碼」）。內容是**單獨一行**，`ssh-ed25519 AAAA...` 換成 Pi 印出的公鑰：
+
+   ```
+   command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\powerctl\powerctl.ps1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,no-pty ssh-ed25519 AAAA... devicehub@pi5
+   ```
+
+   `command=` 讓這把金鑰只能執行 `powerctl.ps1`，拿不到 shell；後面幾個 `no-` 關掉轉送與終端機。用 `administrators_authorized_keys` 時要照下一節第 4 步收緊它的權限，否則 sshd 會拒絕使用。
+
+4. **從 Pi 驗證**（位址與使用者換成實際的；`-i` 指定 DeviceHub 的金鑰）：
+
+   ```bash
+   ssh -i ~/devicehub/server/data/ssh/id_ed25519_power -o UserKnownHostsFile=~/devicehub/server/data/ssh/known_hosts kevin@<桌機的位址> ping
+   ```
+
+   應回 `ok`。把最後的 `ping` 換成 `whoami` 應回 `denied` 且結束碼 1；不加指令應回 `denied`、不給 shell。三個都對，才代表 `command=` 確實綁上了。
+
+5. **S5 關機後要能喚醒**：BIOS 開啟 Wake on Magic Packet、網卡內容的電源管理允許喚醒（快速啟動已在第 1 步關掉）。
 
 ### 桌機端的檔案權限
 
@@ -522,6 +556,7 @@ cd ~/devicehub && .venv/bin/devicehub-admin migrate
 | 更新後服務起不來，log 裡是 migration 錯誤 | schema 仍停在升級前的版本，沒有半套。修好後重啟；要退回舊版見「更新版本」，升級前的資料庫在 `devicehub.db.before-upgrade-<版本>` |
 | 設定頁「備份」顯示複本失敗、不是掛載點 | NAS 沒有掛上：`findmnt /mnt/nas-devicehub`、`sudo mount -a`，再按「立即備份」 |
 | 改了 `.env` 之後服務一直重啟（`systemctl status` 顯示 `activating (auto-restart)`） | `.env` 有打錯的值（例如數字欄位填了文字、`DEVICEHUB_BACKUP_TIME` 格式不對），伺服器一啟動就結束。服務檔是 `Restart=always`、`RestartSec=5`，沒有設重啟次數上限，所以每 5 秒重試一次、永遠不會停在 failed。`journalctl -u devicehub-api -n 50 --no-pager` 看最近的錯誤（會指出是哪個設定值）；想先讓它停下來就 `sudo systemctl stop devicehub-api`，改好 `.env` 再 `sudo systemctl start devicehub-api` |
+| log 出現 `Read-only file system` 或 `Permission denied`（寫資料庫、備份、複本時） | 寫入的目錄不在服務檔的 `ReadWritePaths` 裡（見「沙箱」）。把那個目錄加進去，`sudo cp` 服務檔、`sudo systemctl daemon-reload`、重啟服務 |
 | `restore` 說伺服器還在執行 | `sudo systemctl stop devicehub-api`；確定已停止卻還是被拒絕，表示有別的程式佔用 `DEVICEHUB_PORT` |
 
 ## 已知限制
